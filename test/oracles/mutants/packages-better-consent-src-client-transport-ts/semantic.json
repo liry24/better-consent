@@ -1,0 +1,10 @@
+[
+    {
+        "id": "client-transport-skip-origin-check",
+        "source": "packages/better-consent/src/client-transport.ts",
+        "find": "            target.origin === base.origin &&",
+        "replace": "            true &&",
+        "intent": "relative baseURL accepts requests targeting external origins",
+        "author": "better-consent oracle suite"
+    }
+]

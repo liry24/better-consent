@@ -1,0 +1,10 @@
+[
+    {
+        "id": "signup-skip-require-on-omitted",
+        "source": "packages/better-consent/src/signup.ts",
+        "find": "                if (mode === 'require' && activeRequired.length > 0) {",
+        "replace": "                if (false && mode === 'require' && activeRequired.length > 0) {",
+        "intent": "signup require mode skips validation when consent payload is omitted",
+        "author": "better-consent oracle suite"
+    }
+]

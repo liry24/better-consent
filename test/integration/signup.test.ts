@@ -1,0 +1,156 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as z from 'zod'
+
+import type { ConsentContextInput } from '../../packages/better-consent/src/index'
+import { setupConsent } from '../utils'
+
+const cleanups: (() => void)[] = []
+afterEach(() => {
+    for (const close of cleanups.splice(0).toReversed()) close()
+})
+
+describe('signup simultaneous consent integration', () => {
+    it('enforces consent during HTTP and direct auth.api signUpEmail without creating orphan users or leaking existing emails', async () => {
+        const afterHook = vi.fn<() => void>()
+        const app = await setupConsent(
+            {
+                documents: {
+                    terms: { version: '1.0', revision: 't1' },
+                    marketing: { version: '1.0', required: false, revocable: true },
+                },
+                context: ({ body, headers }: ConsentContextInput) => ({
+                    channel: typeof body?.channel === 'string' ? body.channel : (headers.get('x-channel') ?? 'web'),
+                }),
+                fields: {
+                    source: { type: 'string', validate: z.enum(['signup', 'api']) },
+                    resolvedChannel: {
+                        type: 'string',
+                        input: false,
+                        resolve: ({ context }) => context.channel,
+                    },
+                },
+                signup: { mode: 'require' },
+                hooks: {
+                    accept: {
+                        after: (event) => {
+                            expect(event.userId).toBeTruthy()
+                            afterHook()
+                        },
+                    },
+                },
+            },
+            {
+                emailAndPassword: { enabled: true, requireEmailVerification: true },
+            },
+        )
+        cleanups.push(app.close)
+
+        // Missing consent rejects before createUser
+        const missingHttp = await app.request('/sign-up/email', {
+            body: {
+                name: 'No Consent',
+                email: 'nocon@example.com',
+                password: 'password1234',
+            },
+        })
+        expect(missingHttp.status).toBe(400)
+        expect(await missingHttp.json()).toMatchObject({
+            code: 'CONSENT_REQUIRED',
+            missingDocuments: ['terms'],
+        })
+        expect(app.database.prepare('SELECT COUNT(*) as c FROM user').get()).toEqual({ c: 0 })
+
+        // Mismatched revision rejects before createUser
+        const badRevision = await app.request('/sign-up/email', {
+            body: {
+                name: 'Bad Rev',
+                email: 'badrev@example.com',
+                password: 'password1234',
+                consent: [{ document: 'terms', version: '1.0', revision: 'wrong', fields: { source: 'signup' } }],
+            },
+        })
+        expect(badRevision.status).toBe(409)
+        expect(app.database.prepare('SELECT COUNT(*) as c FROM user').get()).toEqual({ c: 0 })
+
+        // Valid HTTP signup records both consent rows atomically
+        const okHttp = await app.request('/sign-up/email', {
+            body: {
+                name: 'Alice',
+                email: 'alice@example.com',
+                password: 'password1234',
+                channel: 'ios',
+                consent: [
+                    { document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } },
+                    { document: 'marketing', version: '1.0', fields: { source: 'signup' } },
+                ],
+            },
+        })
+        expect(okHttp.status).toBe(200)
+        const okJson = (await okHttp.json()) as { user: { id: string } }
+        const aliceStatus = await app.auth.api.getUserConsentStatus({ body: { userId: okJson.user.id } })
+        expect(aliceStatus.needsConsent).toBe(false)
+        expect(aliceStatus.documents.find((d) => d.document === 'marketing')?.accepted).toBe(true)
+        const aliceRows = await app.auth.api.listUserConsents({ body: { userId: okJson.user.id } })
+        expect(aliceRows.records[0]).toMatchObject({ resolvedChannel: 'ios', source: 'signup' })
+        expect(afterHook).toHaveBeenCalledTimes(1)
+
+        // Duplicate email with requireEmailVerification returns synthetic 200 and creates 0 extra consent rows
+        const dupHttp = await app.request('/sign-up/email', {
+            body: {
+                name: 'Alice Clone',
+                email: 'alice@example.com',
+                password: 'password1234',
+                consent: [{ document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } }],
+            },
+        })
+        expect(dupHttp.status).toBe(200)
+        expect(app.database.prepare('SELECT COUNT(*) as c FROM consent').get()).toEqual({ c: 2 })
+        expect(afterHook).toHaveBeenCalledTimes(1)
+
+        // Direct server auth.api.signUpEmail call without ctx.request
+        const directBody = {
+            name: 'Bob',
+            email: 'bob@example.com',
+            password: 'password1234',
+            consent: [{ document: 'terms', version: '1.0', revision: 't1', fields: { source: 'api' } }],
+        } as unknown as NonNullable<Parameters<typeof app.auth.api.signUpEmail>[0]>['body']
+        const direct = await app.auth.api.signUpEmail({
+            headers: new Headers({ 'x-channel': 'cli' }),
+            body: directBody,
+        })
+        expect(direct.user.email).toBe('bob@example.com')
+        const bobRows = await app.auth.api.listUserConsents({ body: { userId: direct.user.id } })
+        expect(bobRows.records).toHaveLength(1)
+        expect(bobRows.records[0]).toMatchObject({ source: 'api', resolvedChannel: 'cli' })
+    })
+
+    it('supports signup accept mode without blocking signups that omit consent', async () => {
+        const app = await setupConsent({
+            documents: { terms: { version: '1' } },
+            signup: { mode: 'accept', field: 'agreedPolicies' },
+        })
+        cleanups.push(app.close)
+
+        const withoutConsent = await app.request('/sign-up/email', {
+            body: { name: 'Skip', email: 'skip@example.com', password: 'password1234' },
+        })
+        expect(withoutConsent.status).toBe(200)
+        const skipUser = (await withoutConsent.json()) as { user: { id: string } }
+        const status = await app.auth.api.getUserConsentStatus({ body: { userId: skipUser.user.id } })
+        expect(status.needsConsent).toBe(true)
+
+        const withConsent = await app.request('/sign-up/email', {
+            body: {
+                name: 'Opted',
+                email: 'opted@example.com',
+                password: 'password1234',
+                agreedPolicies: [{ document: 'terms', version: '1' }],
+            },
+        })
+        expect(withConsent.status).toBe(200)
+        const optedUser = (await withConsent.json()) as { user: { id: string } }
+        expect((await app.auth.api.getUserConsentStatus({ body: { userId: optedUser.user.id } })).needsConsent).toBe(
+            false,
+        )
+    })
+})

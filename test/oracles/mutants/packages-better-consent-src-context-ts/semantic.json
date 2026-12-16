@@ -1,0 +1,10 @@
+[
+    {
+        "id": "context-shared-cache-key-leak",
+        "source": "packages/better-consent/src/context.ts",
+        "find": "        if (resolveCache.key) {",
+        "replace": "        if (false && resolveCache.key) {",
+        "intent": "resolveCache ignores bucket key and shares one default bucket across contexts",
+        "author": "better-consent oracle suite"
+    }
+]

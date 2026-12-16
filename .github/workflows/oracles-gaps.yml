@@ -1,0 +1,123 @@
+name: Oracle gaps
+
+# Runs the oracle gap check (`vp run oracles:gaps`), which mutates the oracle-owned source and reports every mutant
+# that no oracle law rejects. It runs weekly over every owned module, on demand for chosen sources, and on pull
+# requests only for the owned sources they change.
+
+on:
+    schedule:
+        - cron: '0 18 * * 0'
+    workflow_dispatch:
+        inputs:
+            source:
+                description: 'Comma-separated owned sources to check, e.g. `packages/better-consent/src/service.ts`; blank checks every owned module'
+                required: false
+                default: ''
+            seed:
+                description: 'Seed for the baseline and every mutant run'
+                required: false
+                default: '20261208'
+    pull_request:
+        paths:
+            - 'packages/better-consent/src/**/*.ts'
+            - 'test/oracles/**'
+
+permissions: {}
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.number || github.sha }}
+    cancel-in-progress: true
+
+env:
+    # Every source file that an oracle in test/oracles owns. Keep in sync with the `owns` lists there.
+    OWNED_SOURCES: |
+        packages/better-consent/src/wire.ts
+        packages/better-consent/src/fields.ts
+        packages/better-consent/src/lifecycle.ts
+        packages/better-consent/src/context.ts
+        packages/better-consent/src/releases.ts
+        packages/better-consent/src/service.ts
+        packages/better-consent/src/enforce.ts
+        packages/better-consent/src/signup.ts
+        packages/better-consent/src/client-transport.ts
+        packages/better-consent/src/client.ts
+
+jobs:
+    plan:
+        permissions:
+            contents: read
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        outputs:
+            sources: ${{ steps.plan.outputs.sources }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  fetch-depth: 0
+            - id: plan
+              name: Choose the sources to check
+              env:
+                  EVENT: ${{ github.event_name }}
+                  INPUT_SOURCE: ${{ inputs.source }}
+                  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+                  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+              run: |
+                  owned=$(printf '%s\n' "$OWNED_SOURCES" | sed '/^$/d')
+                  if [ "$EVENT" = pull_request ]; then
+                      # Only the owned sources this pull request changes, one gap check each.
+                      selected=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- 'packages/better-consent/src/' | grep -Fx -f <(printf '%s\n' "$owned") || true)
+                  elif [ -n "$INPUT_SOURCE" ]; then
+                      selected=$(printf '%s\n' "$INPUT_SOURCE" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d')
+                  else
+                      selected=$owned
+                  fi
+                  echo "sources=$(printf '%s\n' "$selected" | sed '/^$/d' | jq -Rsc 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+
+    gaps:
+        needs: plan
+        if: needs.plan.outputs.sources != '[]'
+        permissions:
+            contents: read
+        strategy:
+            fail-fast: false
+            max-parallel: 4
+            matrix:
+                source: ${{ fromJSON(needs.plan.outputs.sources) }}
+        runs-on: ubuntu-latest
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 90 }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup
+            - name: Run the gap check
+              id: gaps
+              env:
+                  SOURCE: ${{ matrix.source }}
+                  SEED: ${{ inputs.seed || '20261208' }}
+              run: |
+                  slug=$(printf '%s' "$SOURCE" | tr '/.,' '---')
+                  out="$RUNNER_TEMP/oracle-gaps/$slug"
+                  log="$RUNNER_TEMP/oracle-gaps-$slug.log"
+                  echo "slug=$slug" >> "$GITHUB_OUTPUT"
+                  echo "out=$out" >> "$GITHUB_OUTPUT"
+                  authored=()
+                  if [ -d "test/oracles/mutants/$slug" ]; then authored=(--mutants "test/oracles/mutants/$slug"); fi
+                  status=0
+                  vp run oracles:gaps --source "$SOURCE" --seed "$SEED" --out "$out" "${authored[@]}" 2>&1 | tee "$log" || status=$?
+                  cp "$log" "$out/run.log" 2>/dev/null || true
+                  done_line=$(grep '^oracle-gaps: done' "$log" | tail -n 1)
+                  echo "$done_line"
+                  if [ "$status" -ne 0 ]; then exit "$status"; fi
+                  gaps=$(printf '%s' "$done_line" | sed -n 's/^oracle-gaps: done completed, \([0-9]*\) gaps.*/\1/p')
+                  if [ -z "$gaps" ] || [ "$gaps" -ne 0 ]; then
+                      echo "::error title=Oracle gaps::$SOURCE: ${done_line:-no done line}"
+                      exit 1
+                  fi
+            - if: always() && steps.gaps.outputs.out != ''
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: oracle-gaps-${{ steps.gaps.outputs.slug }}
+                  path: ${{ steps.gaps.outputs.out }}
+                  if-no-files-found: ignore
+                  retention-days: 14

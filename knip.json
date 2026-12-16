@@ -1,0 +1,21 @@
+{
+    "ignoreExportsUsedInFile": true,
+    "workspaces": {
+        ".": {
+            "entry": [
+                "test/**/*.test.ts",
+                "test/oracles/**/*.oracle.test.ts",
+                "test/types.ts",
+                "test/type-soundness.ts",
+                "vitest.oracle.config.ts"
+            ],
+            "project": ["*.ts", "test/**/*.ts"],
+            "ignoreDependencies": ["auth"]
+        },
+        "packages/better-consent": {
+            "entry": ["src/{index,client}.ts!"],
+            "project": ["src/**/*.ts!", "*.config.ts"],
+            "ignoreDependencies": ["@arethetypeswrong/cli", "publint"]
+        }
+    }
+}

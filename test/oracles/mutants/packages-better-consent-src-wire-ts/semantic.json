@@ -1,0 +1,10 @@
+[
+    {
+        "id": "wire-mutation-fails-instead-of-degrading",
+        "source": "packages/better-consent/src/wire.ts",
+        "find": "    if (!options?.isMutation) {",
+        "replace": "        if (true || !options?.isMutation) {",
+        "intent": "oversized committed mutation fails instead of degrading response shape",
+        "author": "better-consent oracle suite"
+    }
+]

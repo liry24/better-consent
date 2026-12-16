@@ -1,0 +1,10 @@
+[
+    {
+        "id": "releases-db-error-silent-fallback",
+        "source": "packages/better-consent/src/releases.ts",
+        "find": "        throw new APIError('SERVICE_UNAVAILABLE', {",
+        "replace": "        if (rows.length >= 0) return new Map<string, ConsentNormalizedReleasesMap>(); throw new APIError('SERVICE_UNAVAILABLE', {",
+        "intent": "consentRelease DB failure falls back silently instead of failing closed with 503",
+        "author": "better-consent oracle suite"
+    }
+]

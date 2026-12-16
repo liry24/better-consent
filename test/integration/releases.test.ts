@@ -1,0 +1,199 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import type { ConsentContextInput } from '../../packages/better-consent/src/index'
+import { setupConsent } from '../utils'
+
+const cleanups: (() => void)[] = []
+afterEach(() => {
+    for (const close of cleanups.splice(0).toReversed()) close()
+})
+
+describe('releases, resolveCache, fail-closed errors & jurisdiction context', () => {
+    it('manages consentRelease publishing, immutability, upcoming grace periods & keyset listing', async () => {
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '0.9.0' },
+            },
+            releases: {
+                enabled: true,
+                fields: {
+                    summary: { type: 'string', required: false },
+                },
+            },
+        })
+        cleanups.push(app.close)
+
+        const past = new Date(Date.now() - 60_000)
+        const future = new Date(Date.now() + 3600_000)
+        const laterEnforce = new Date(future.getTime() + 7200_000)
+
+        // Zero DB rows falls back to static initial version 0.9.0
+        const user = await app.createUserSession('release-user')
+        const initialStatus = await app.auth.api.getUserConsentStatus({ body: { userId: user.id } })
+        expect(initialStatus.documents[0]?.version).toBe('0.9.0')
+
+        // Publish active release with multi-variant revisions
+        const pubActive = await app.auth.api.publishConsentRelease({
+            body: {
+                document: 'terms',
+                version: '1.0.0',
+                revisions: { en: 'h-en-1', ja: 'h-ja-1' },
+                effectiveAt: past,
+                fields: { summary: 'Initial live release' },
+            },
+        })
+        expect(pubActive.created).toBe(true)
+        expect(pubActive.release.revisions).toEqual({ en: 'h-en-1', ja: 'h-ja-1' })
+        expect(pubActive.release.summary).toBe('Initial live release')
+
+        // Identical republish is idempotent
+        const pubSame = await app.auth.api.publishConsentRelease({
+            body: {
+                document: 'terms',
+                version: '1.0.0',
+                revisions: { en: 'h-en-1', ja: 'h-ja-1' },
+                effectiveAt: past,
+                fields: { summary: 'Initial live release' },
+            },
+        })
+        expect(pubSame.created).toBe(false)
+        expect(pubSame.updated).toBe(false)
+
+        // Editing effective release fails with 409 CONSENT_RELEASE_IMMUTABLE
+        await expect(
+            app.auth.api.publishConsentRelease({
+                body: {
+                    document: 'terms',
+                    version: '1.0.0',
+                    revisions: { en: 'tampered', ja: 'h-ja-1' },
+                    effectiveAt: past,
+                },
+            }),
+        ).rejects.toMatchObject({ statusCode: 409, body: { code: 'CONSENT_RELEASE_IMMUTABLE' } })
+
+        // Schedule future release and update it while still non-effective
+        const pubFuture = await app.auth.api.publishConsentRelease({
+            body: {
+                document: 'terms',
+                version: '2.0.0',
+                revision: 'v2-draft',
+                effectiveAt: future,
+                enforceAt: laterEnforce,
+            },
+        })
+        expect(pubFuture.created).toBe(true)
+
+        const updFuture = await app.auth.api.publishConsentRelease({
+            body: {
+                document: 'terms',
+                version: '2.0.0',
+                revision: 'v2-final',
+                effectiveAt: future,
+                enforceAt: laterEnforce,
+            },
+        })
+        expect(updFuture.updated).toBe(true)
+        expect(updFuture.release.revision).toBe('v2-final')
+
+        // Status reflects active 1.0.0 and upcoming 2.0.0
+        const statusNow = await app.auth.api.getUserConsentStatus({ body: { userId: user.id } })
+        expect(statusNow.documents[0]?.version).toBe('1.0.0')
+        expect(statusNow.documents[0]?.upcoming?.version).toBe('2.0.0')
+
+        // List releases descending by effectiveAt
+        const listed = await app.auth.api.listConsentReleases({ body: { document: 'terms', limit: 1 } })
+        expect(listed.releases[0]?.version).toBe('2.0.0')
+        expect(listed.hasMore).toBe(true)
+        const page2 = await app.auth.api.listConsentReleases({
+            body: { document: 'terms', limit: 1, cursor: listed.nextCursor ?? undefined },
+        })
+        expect(page2.releases[0]?.version).toBe('1.0.0')
+        expect(page2.hasMore).toBe(false)
+
+        // Fail-closed 503 if consentRelease table queries fail (never silently drops back to static 0.9.0)
+        app.database.exec('DROP TABLE consentRelease;')
+        await expect(app.auth.api.getUserConsentStatus({ body: { userId: user.id } })).rejects.toMatchObject({
+            statusCode: 503,
+            body: { code: 'CONSENT_SOURCE_UNAVAILABLE' },
+        })
+    })
+
+    it('supports resolve + resolveCache single-flight, staleIfError, bucket isolation & jurisdiction when', async () => {
+        let shouldFail = false
+        let calls = 0
+        const resolveSpy = vi.fn<
+            (input: { context: { region: string } }) => Promise<{ terms: { version: string; revision: string } }>
+        >(async ({ context }) => {
+            calls++
+            if (shouldFail) throw new Error('upstream CMS down')
+            return {
+                terms: {
+                    version: context.region === 'EU' ? 'eu-v2' : 'global-v1',
+                    revision: `rev-${context.region}-${calls}`,
+                },
+            }
+        })
+
+        const app = await setupConsent({
+            documents: {
+                terms: {},
+                euNotice: {
+                    version: 'eu-1',
+                    when: (ctx) => ctx.region === 'EU',
+                },
+            },
+            context: ({ user, headers }: ConsentContextInput) => ({
+                region: (user?.name?.startsWith('EU:') ? 'EU' : undefined) ?? headers.get('x-region') ?? 'US',
+            }),
+            resolve: resolveSpy,
+            resolveCache: {
+                ttlMs: 10_000,
+                staleIfError: true,
+                key: ({ context }) => context.region,
+            },
+        })
+        cleanups.push(app.close)
+
+        expect('publishConsentRelease' in app.auth.api).toBe(false)
+
+        const euUser = await app.createUserSession('EU:marie')
+        const usUser = await app.createUserSession('US:bob')
+
+        // Concurrent calls share single-flight per bucket while keeping EU/US buckets isolated
+        const [eu1, eu2, us1] = await Promise.all([
+            app.auth.api.getUserConsentStatus({ body: { userId: euUser.id } }),
+            app.auth.api.getUserConsentStatus({ body: { userId: euUser.id } }),
+            app.auth.api.getUserConsentStatus({ body: { userId: usUser.id } }),
+        ])
+        expect(resolveSpy).toHaveBeenCalledTimes(2)
+        expect(eu1.documents.find((d) => d.document === 'terms')?.version).toBe('eu-v2')
+        expect(eu2.documents.find((d) => d.document === 'euNotice')?.applicable).toBe(true)
+        expect(us1.documents.find((d) => d.document === 'terms')?.version).toBe('global-v1')
+        expect(us1.documents.find((d) => d.document === 'euNotice')?.applicable).toBe(false)
+
+        // Cache expiry with staleIfError returns lastKnownGood for cached EU bucket, but uncached JP bucket fails closed 503
+        shouldFail = true
+        const future = new Date(Date.now() + 30_000)
+        const staleEu = await app.auth.api.getUserConsentStatus({ body: { userId: euUser.id, now: future } })
+        expect(staleEu.documents.find((d) => d.document === 'terms')?.version).toBe('eu-v2')
+        await expect(
+            app.auth.api.getUserConsentStatus({ body: { userId: usUser.id, context: { region: 'JP' }, now: future } }),
+        ).rejects.toMatchObject({ statusCode: 503, body: { code: 'CONSENT_SOURCE_UNAVAILABLE' } })
+    })
+
+    it('fails with 503 CONSENT_POLICY_UNCONFIGURED when dynamic sources return nothing for a versionless document', async () => {
+        const app = await setupConsent({
+            documents: {
+                terms: {},
+            },
+            releases: { enabled: true },
+        })
+        cleanups.push(app.close)
+
+        const user = await app.createUserSession('unconfigured')
+        await expect(app.auth.api.getUserConsentStatus({ body: { userId: user.id } })).rejects.toMatchObject({
+            statusCode: 503,
+            body: { code: 'CONSENT_POLICY_UNCONFIGURED' },
+        })
+    })
+})

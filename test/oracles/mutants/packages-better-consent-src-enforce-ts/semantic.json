@@ -1,0 +1,18 @@
+[
+    {
+        "id": "enforce-drop-consent-safelist",
+        "source": "packages/better-consent/src/enforce.ts",
+        "find": "    '/consent',",
+        "replace": "    '/consent-disabled',",
+        "intent": "/consent/* routes are no longer excluded by the hardcoded deadlock safelist",
+        "author": "better-consent oracle suite"
+    },
+    {
+        "id": "enforce-ignore-bearer-after-consent",
+        "source": "packages/better-consent/src/enforce.ts",
+        "find": "        if (plugin.id && headerTransformPluginIds.has(plugin.id)) {",
+        "replace": "        if (false && plugin.id && headerTransformPluginIds.has(plugin.id)) {",
+        "intent": "validatePluginOrder ignores bearer registered after consent",
+        "author": "better-consent oracle suite"
+    }
+]

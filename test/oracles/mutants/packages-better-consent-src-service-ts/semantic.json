@@ -1,0 +1,26 @@
+[
+    {
+        "id": "service-legacy-resurrects-after-revoke",
+        "source": "packages/better-consent/src/service.ts",
+        "find": "                revokedAt = latest.createdAt",
+        "replace": "                revokedAt = latest.createdAt; if (doc.effectiveAt !== null && validLegacyAt !== null && validLegacyAt.getTime() >= doc.effectiveAt.getTime()) { legacyAccepted = true; accepted = true; acceptedVersion = doc.version; acceptedAt = validLegacyAt }",
+        "intent": "legacyAcceptedAt falsely resurrects consent after an explicit revoke event",
+        "author": "better-consent oracle suite"
+    },
+    {
+        "id": "service-impersonation-allowed-by-default",
+        "source": "packages/better-consent/src/service.ts",
+        "find": "        if (session?.session.impersonatedBy && !options.allowImpersonation) {",
+        "replace": "        if (session?.session.impersonatedBy && options.allowImpersonation === false) {",
+        "intent": "impersonated consent mutations are permitted when allowImpersonation is omitted",
+        "author": "better-consent oracle suite"
+    },
+    {
+        "id": "service-stale-version-still-accepted",
+        "source": "packages/better-consent/src/service.ts",
+        "find": "                accepted = latest.version === doc.version",
+        "replace": "                accepted = true",
+        "intent": "acceptance of an outdated document version satisfies a newer version",
+        "author": "better-consent oracle suite"
+    }
+]

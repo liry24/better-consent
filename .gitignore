@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.tgz
+.contract-*/
+.oracle-gaps-*/
+coverage/
+test/generated/
+packages/better-consent/README.md
+packages/better-consent/LICENSE

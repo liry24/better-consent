@@ -1,0 +1,5 @@
+{
+    "extends": "../tsconfig.json",
+    "compilerOptions": { "types": ["node"] },
+    "include": ["../packages/better-consent/src", "../vite.config.ts", "../vitest.oracle.config.ts", "./**/*.ts"]
+}

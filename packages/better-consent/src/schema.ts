@@ -1,0 +1,305 @@
+import type { BetterAuthPluginDBSchema, DBFieldAttribute } from '@better-auth/core/db'
+
+import { isPlainObject, normalizeRevisionsMap, validateAndWrapCustomFields, wrapJsonFieldOutput } from './fields'
+import type {
+    ConsentDocumentConfig,
+    ConsentRuntimeOptions,
+    ConsentSchemaOptions,
+    NormalizedConsentDocument,
+    UserDeleteAction,
+} from './types'
+
+const allowedDeleteActions = new Set<UserDeleteAction>(['cascade', 'set null', 'restrict', 'no action'])
+const coreTables = new Set(['user', 'session', 'account', 'verification'])
+const forbiddenNames = new Set(['__proto__', 'prototype', 'constructor'])
+
+function asDeleteAction(value: unknown): UserDeleteAction | undefined {
+    switch (value) {
+        case 'cascade':
+        case 'set null':
+        case 'restrict':
+        case 'no action':
+            return value
+        default:
+            return undefined
+    }
+}
+
+export function userReference(onDelete: UserDeleteAction = 'cascade'): ConsentSchemaOptions {
+    if (!allowedDeleteActions.has(onDelete)) {
+        throw new Error(`Unsupported userReference onDelete action: ${onDelete}`)
+    }
+    return {
+        consent: {
+            fields: {
+                userId: {
+                    ...(onDelete === 'set null' ? { required: false } : {}),
+                    references: {
+                        model: 'user',
+                        field: 'id',
+                        onDelete,
+                    },
+                },
+            },
+        },
+    }
+}
+
+export const baseConsentFields = {
+    userId: {
+        type: 'string',
+        required: true,
+        references: { model: 'user', field: 'id', onDelete: 'cascade' },
+    },
+    document: { type: 'string', required: true },
+    version: { type: 'string', required: true },
+    action: { type: 'string', required: true },
+    variant: { type: 'string', required: false },
+    revision: { type: 'string', required: false },
+    createdAt: { type: 'date', required: true },
+} satisfies Record<string, DBFieldAttribute>
+
+export const baseReleaseFields = {
+    document: { type: 'string', required: true },
+    version: { type: 'string', required: true },
+    revision: { type: 'string', required: false },
+    revisions: { type: 'json', required: false },
+    effectiveAt: { type: 'date', required: true },
+    enforceAt: { type: 'date', required: false },
+    createdAt: { type: 'date', required: true },
+} satisfies Record<string, DBFieldAttribute>
+
+function applyFieldOverrides(
+    defaults: Record<string, DBFieldAttribute>,
+    overrides: object | undefined,
+    tableLabel: string,
+    allowUserIdRef: boolean,
+): Record<string, DBFieldAttribute> {
+    const result: Record<string, DBFieldAttribute> = { ...defaults }
+    if (overrides === undefined) return result
+    if (!isPlainObject(overrides)) throw new Error(`Invalid ${tableLabel} schema fields`)
+
+    for (const [key, rawOverride] of Object.entries(overrides)) {
+        if (!Object.hasOwn(defaults, key)) throw new Error(`Invalid ${tableLabel} schema field: ${key}`)
+        if (rawOverride === undefined) continue
+        if (!isPlainObject(rawOverride)) throw new Error(`Invalid ${tableLabel} schema field override: ${key}`)
+        for (const attr of Object.keys(rawOverride)) {
+            const allowedForUserId =
+                allowUserIdRef && key === 'userId' && (attr === 'references' || attr === 'required')
+            if (attr !== 'fieldName' && !allowedForUserId) {
+                throw new Error(`Unsupported ${tableLabel} base field override attribute ${attr} on ${key}`)
+            }
+        }
+        const next: DBFieldAttribute = { ...result[key]! }
+        if ('fieldName' in rawOverride && rawOverride.fieldName !== undefined) {
+            if (
+                typeof rawOverride.fieldName !== 'string' ||
+                !/^[a-zA-Z][a-zA-Z0-9_]{0,47}$/u.test(rawOverride.fieldName)
+            ) {
+                throw new Error(`Invalid ${tableLabel} column mapping for ${key}`)
+            }
+            next.fieldName = rawOverride.fieldName
+        }
+        if (allowUserIdRef && key === 'userId') {
+            if ('references' in rawOverride && rawOverride.references !== undefined) {
+                const ref = rawOverride.references
+                const refOnDelete =
+                    isPlainObject(ref) && ref.onDelete !== undefined ? asDeleteAction(ref.onDelete) : undefined
+                if (
+                    !isPlainObject(ref) ||
+                    ref.model !== 'user' ||
+                    ref.field !== 'id' ||
+                    (ref.onDelete !== undefined && refOnDelete === undefined)
+                ) {
+                    throw new Error('Consent userId must reference user.id with a supported onDelete action')
+                }
+                const onDelete = refOnDelete ?? 'cascade'
+                next.references = { model: 'user', field: 'id', onDelete }
+                if (onDelete === 'set null' && !('required' in rawOverride)) {
+                    next.required = false
+                }
+            }
+            if ('required' in rawOverride && rawOverride.required !== undefined) {
+                if (typeof rawOverride.required !== 'boolean') {
+                    throw new Error('Consent userId.required must be a boolean')
+                }
+                if (next.references?.onDelete === 'set null' && rawOverride.required) {
+                    throw new Error('Consent userId cannot be required when onDelete is set null')
+                }
+                next.required = rawOverride.required
+            }
+        }
+        result[key] = next
+    }
+    return result
+}
+
+function validateModelName(name: string | undefined, defaultName: string): string {
+    const modelName = name ?? defaultName
+    if (
+        !/^[a-zA-Z][a-zA-Z0-9_]{0,47}$/u.test(modelName) ||
+        coreTables.has(modelName.toLowerCase()) ||
+        forbiddenNames.has(modelName)
+    ) {
+        throw new Error(`Invalid or colliding consent table name: ${modelName}`)
+    }
+    return modelName
+}
+
+function isPlainConfigValue(value: unknown): boolean {
+    return isPlainObject(value)
+}
+
+function normalizeDocument<TContext>(
+    id: string,
+    raw: ConsentDocumentConfig<TContext>,
+    hasDynamicSource: boolean,
+): NormalizedConsentDocument<TContext> {
+    if (!/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/u.test(id) || forbiddenNames.has(id)) {
+        throw new Error(`Invalid consent document identifier: ${id}`)
+    }
+    if (!isPlainConfigValue(raw)) throw new Error(`Invalid consent document definition: ${id}`)
+    if (
+        raw.version !== undefined &&
+        (typeof raw.version !== 'string' || !raw.version.length || raw.version.length > 128)
+    ) {
+        throw new Error(`Invalid version for consent document: ${id}`)
+    }
+    if (!hasDynamicSource && raw.version === undefined) {
+        throw new Error(`Consent document "${id}" must define version unless releases.enabled or resolve is configured`)
+    }
+    if (raw.revision !== undefined && raw.revisions !== undefined) {
+        throw new Error(`Consent document "${id}" cannot specify both revision and revisions`)
+    }
+    if (
+        raw.revision !== undefined &&
+        (typeof raw.revision !== 'string' || !raw.revision.length || raw.revision.length > 512)
+    ) {
+        throw new Error(`Invalid revision for consent document: ${id}`)
+    }
+    const revisions = normalizeRevisionsMap(raw.revisions)
+    const effectiveAt = raw.effectiveAt ?? null
+    if (effectiveAt !== null && (!(effectiveAt instanceof Date) || !Number.isFinite(effectiveAt.getTime()))) {
+        throw new Error(`Invalid effectiveAt date for consent document: ${id}`)
+    }
+    const enforceAt = raw.enforceAt ?? effectiveAt
+    if (enforceAt !== null && (!(enforceAt instanceof Date) || !Number.isFinite(enforceAt.getTime()))) {
+        throw new Error(`Invalid enforceAt date for consent document: ${id}`)
+    }
+    if (effectiveAt !== null && enforceAt !== null && enforceAt.getTime() < effectiveAt.getTime()) {
+        throw new Error(`Consent document "${id}" enforceAt cannot precede effectiveAt`)
+    }
+    if (raw.path !== undefined && (typeof raw.path !== 'string' || !raw.path.startsWith('/'))) {
+        throw new Error(`Consent document "${id}" path must start with "/"`)
+    }
+    if (raw.when !== undefined && typeof raw.when !== 'function') {
+        throw new Error(`Consent document "${id}" when must be a function`)
+    }
+    const scopes = raw.scopes
+        ? raw.scopes.map((scope) => {
+              if (typeof scope !== 'string' || !scope.length) {
+                  throw new Error(`Invalid scope on consent document: ${id}`)
+              }
+              return scope
+          })
+        : []
+
+    const required = raw.required !== false
+    const revocable = raw.revocable ?? !required
+
+    return {
+        id,
+        version: raw.version ?? null,
+        required,
+        revocable,
+        revision: raw.revision ?? null,
+        revisions,
+        effectiveAt,
+        enforceAt,
+        path: raw.path ?? null,
+        scopes,
+        when: raw.when,
+    }
+}
+
+export function buildConsentConfig(options: ConsentRuntimeOptions) {
+    if (!isPlainObject(options.documents)) {
+        throw new Error('consent() requires a documents object')
+    }
+    const docEntries = Object.entries(options.documents)
+    if (docEntries.length === 0) {
+        throw new Error('consent() requires at least one declared document')
+    }
+    const releasesEnabled = options.releases?.enabled === true
+    const hasDynamicSource = releasesEnabled || typeof options.resolve === 'function'
+    const normalizedDocs = docEntries.map(([id, def]) => normalizeDocument(id, def, hasDynamicSource))
+    const documentMap = new Map(normalizedDocs.map((doc) => [doc.id, doc]))
+
+    const consentModelName = validateModelName(options.schema?.consent?.modelName, 'consent')
+    const consentBase = applyFieldOverrides(baseConsentFields, options.schema?.consent?.fields, 'consent', true)
+    const consentCustom = validateAndWrapCustomFields(options.fields, consentBase, 'consent')
+
+    const schema: BetterAuthPluginDBSchema = {
+        consent: {
+            modelName: consentModelName,
+            fields: {
+                ...consentBase,
+                ...consentCustom.schemaFields,
+            },
+            indexes: [{ fields: ['userId', 'document', 'createdAt'] }, { fields: ['userId', 'createdAt'] }],
+        },
+    }
+
+    let releaseCustom: ReturnType<typeof validateAndWrapCustomFields<undefined>> = {
+        logical: {},
+        schemaFields: {},
+    }
+    let releaseModelName: string | undefined
+    if (releasesEnabled) {
+        releaseModelName = validateModelName(options.schema?.consentRelease?.modelName, 'consentRelease')
+        if (releaseModelName.toLowerCase() === consentModelName.toLowerCase()) {
+            throw new Error(`Colliding consent and consentRelease model names: ${releaseModelName}`)
+        }
+        const releaseBase = applyFieldOverrides(
+            baseReleaseFields,
+            options.schema?.consentRelease?.fields,
+            'consentRelease',
+            false,
+        )
+        const wrappedReleaseBase = {
+            ...releaseBase,
+            revisions: wrapJsonFieldOutput(releaseBase.revisions!),
+        }
+        releaseCustom = validateAndWrapCustomFields(options.releases?.fields, wrappedReleaseBase, 'consentRelease')
+        schema.consentRelease = {
+            modelName: releaseModelName,
+            fields: {
+                ...wrappedReleaseBase,
+                ...releaseCustom.schemaFields,
+            },
+            indexes: [{ fields: ['document', 'version'], unique: true }, { fields: ['document', 'effectiveAt'] }],
+        }
+    }
+
+    if (options.resolveCache !== undefined) {
+        if (
+            !isPlainObject(options.resolveCache) ||
+            typeof options.resolveCache.ttlMs !== 'number' ||
+            !Number.isFinite(options.resolveCache.ttlMs) ||
+            options.resolveCache.ttlMs < 0
+        ) {
+            throw new Error('consent() resolveCache.ttlMs must be a finite non-negative number')
+        }
+    }
+
+    return {
+        documents: normalizedDocs,
+        documentMap,
+        consentFields: consentCustom.logical,
+        releaseFields: releaseCustom.logical,
+        releasesEnabled,
+        consentModelName,
+        releaseModelName,
+        schema,
+    }
+}

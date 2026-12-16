@@ -1,0 +1,1859 @@
+/*
+This oracle owns simultaneous sign-up consent integration in `packages/better-consent/src/signup.ts`
+driven through real Better Auth (`auth.handler` HTTP requests, direct `auth.api.signUpEmail` calls where
+`ctx.request === undefined`, `createSignupIntegration`, `internalAdapter.createUser`, and ALS `runWithRequestState`).
+
+```ts
+consent({
+  documents: { terms: { version: '1.0', revision: 't1' } },
+  signup: { mode: 'require', paths: ['/sign-up/email'] },
+})
+```
+
+The laws.
+1. `signup/concurrent-consent`: Across all signup modes (`off` | `accept` | `require`), transports
+   (`http` | `direct-api`), and consent payloads, invalid/missing consent payloads under `require` (or malformed
+   submitted payloads under `accept`) fail in `hooks.before` with 400/409 BEFORE `createUser` runs, creating
+   0 users and 0 consent rows with full error code/message/missingDocuments diagnostics. `resolveUserContext`
+   receives sanitized bodies (stripped `password` and consent field), `null` user/session, and request headers.
+   When a synthetic duplicate-email response fires (`requireEmailVerification: true`), status matches fresh
+   signup (200) with zero email enumeration leak and 0 extra consent rows appended. Valid signups persist full
+   consent rows atomically in `databaseHooks.user.create.after` via `defineRequestState` even when
+   `ctx.request === undefined`, run before/after hooks with exact isolated context/records/status, and never
+   roll back persisted consent when `accept.after` throws (reporting through `onHookError`).
+2. `signup/boundaries-and-request-state`: `off` mode and omitted config return `{ beforeHook: null,
+   createAfterDatabaseHook: undefined }`; omitted `hooks`/`limits`/`field`/`paths` resolve defaults cleanly and
+   never match non-signup or undefined paths; DB releases, header-dependent resolvers, `effectiveAt === now`
+   exact timestamps, `activeRequired.length === 0` under `require`, non-object bodies, ALS-absent calls
+   (`hasRequestState() === false`), same-request second `createUser` calls, and shared-ALS stale state
+   clearing via `requestState.set(null)` all behave strictly as specified.
+
+How the oracle knows.
+Independent models predict the HTTP/API outcome status, error code, exact error message, `missingDocuments`,
+user count, persisted DB consent row columns, custom field resolution context, sanitized `context` input,
+before/after/`onHookError` arguments, and request-state isolation invariants against real `betterAuth` +
+`memoryAdapter`.
+
+Limits.
+Uses fast deterministic password hashing and in-memory Better Auth storage rather than scrypt + SQLite DDL
+(which are covered in `test/integration/signup.test.ts`).
+*/
+import { hasRequestState, runWithRequestState } from '@better-auth/core/context'
+import { oracleProperty } from '@tanstack/oracles'
+import { betterAuth } from 'better-auth'
+import { memoryAdapter } from 'better-auth/adapters/memory'
+import { APIError } from 'better-auth/api'
+import * as fc from 'fast-check'
+import { vi } from 'vitest'
+import * as z from 'zod'
+
+import type { ConsentContextInput, ConsentHookErrorEvent } from '../../packages/better-consent/src/types'
+import { errorClass, replaceAt, SEEDS, settled, traceCheck, weighted, type Entry, type Observe } from './support'
+
+async function loadSignupModules(observe: Observe) {
+    try {
+        const [pluginMod, signupMod, schemaMod, serviceMod] = await Promise.all([
+            import('../../packages/better-consent/src/index'),
+            import('../../packages/better-consent/src/signup'),
+            import('../../packages/better-consent/src/schema'),
+            import('../../packages/better-consent/src/service'),
+        ])
+        return { pluginMod, signupMod, schemaMod, serviceMod }
+    } catch (error) {
+        observe('module load', { threw: errorClass(error) })
+        return undefined
+    }
+}
+
+function parseStoredJson(value: unknown): unknown {
+    if (typeof value !== 'string') return value ?? null
+    try {
+        return JSON.parse(value) as unknown
+    } catch {
+        return value
+    }
+}
+
+type SignupMode = 'off' | 'accept' | 'require'
+type Transport = 'http' | 'direct-api'
+type EmailState = 'fresh' | 'duplicate-synthetic'
+type PayloadKind =
+    | 'omitted'
+    | 'valid'
+    | 'valid-wrapper'
+    | 'empty-array'
+    | 'variant-privacy'
+    | 'missing-required'
+    | 'bad-version'
+    | 'bad-revision'
+    | 'bad-revision-type'
+    | 'bad-variant'
+    | 'non-applicable'
+    | 'inactive'
+    | 'duplicate-doc'
+    | 'unknown-doc'
+    | 'invalid-type'
+    | 'item-primitive'
+    | 'item-bad-doc'
+    | 'item-bad-ver'
+    | 'invalid-fields'
+    | 'batch-too-large'
+    | 'max-bytes-exceeded'
+    | 'before-hook-reject'
+    | 'after-hook-fail'
+
+interface SignupHistory {
+    readonly mode: SignupMode
+    readonly transport: Transport
+    readonly emailState: EmailState
+    readonly payload: PayloadKind
+    readonly channel: 'web' | 'ios'
+    readonly customFieldName: boolean
+}
+
+const ALL_PAYLOADS: readonly PayloadKind[] = [
+    'omitted',
+    'valid',
+    'valid-wrapper',
+    'empty-array',
+    'variant-privacy',
+    'missing-required',
+    'bad-version',
+    'bad-revision',
+    'bad-revision-type',
+    'bad-variant',
+    'non-applicable',
+    'inactive',
+    'duplicate-doc',
+    'unknown-doc',
+    'invalid-type',
+    'item-primitive',
+    'item-bad-doc',
+    'item-bad-ver',
+    'invalid-fields',
+    'batch-too-large',
+    'max-bytes-exceeded',
+    'before-hook-reject',
+    'after-hook-fail',
+]
+
+const signupHistoryArb: fc.Arbitrary<SignupHistory> = fc.record({
+    mode: fc.constantFrom<SignupMode>('off', 'accept', 'require'),
+    transport: fc.constantFrom<Transport>('http', 'direct-api'),
+    emailState: fc.constantFrom<EmailState>('fresh', 'duplicate-synthetic'),
+    payload: weighted(
+        [4, fc.constantFrom<PayloadKind>('valid', 'valid-wrapper', 'variant-privacy', 'omitted')],
+        [6, fc.constantFrom<PayloadKind>(...ALL_PAYLOADS)],
+    ),
+    channel: fc.constantFrom<'web' | 'ios'>('web', 'ios'),
+    customFieldName: fc.boolean(),
+})
+
+function buildPayloadValue(kind: PayloadKind, channel: string): unknown {
+    switch (kind) {
+        case 'omitted':
+            return undefined
+        case 'valid':
+        case 'before-hook-reject':
+        case 'after-hook-fail':
+            return [{ document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } }]
+        case 'valid-wrapper':
+            return { documents: [{ document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } }] }
+        case 'empty-array':
+            return []
+        case 'variant-privacy':
+            return [
+                { document: 'terms', version: '1.0', variant: null, revision: 't1', fields: { source: 'signup' } },
+                {
+                    document: 'privacy',
+                    version: '1.0',
+                    variant: 'ja',
+                    revision: 'priv-ja',
+                    fields: { source: 'signup' },
+                },
+            ]
+        case 'missing-required':
+            return [
+                { document: 'marketing', version: '1.0', variant: null, revision: null, fields: { source: 'signup' } },
+            ]
+        case 'bad-version':
+            return [{ document: 'terms', version: '9.9', revision: 't1', fields: { source: 'signup' } }]
+        case 'bad-variant':
+            return [
+                { document: 'terms', version: '1.0', variant: ['en'], revision: 't1', fields: { source: 'signup' } },
+            ]
+        case 'bad-revision':
+            return [{ document: 'terms', version: '1.0', revision: 'wrong', fields: { source: 'signup' } }]
+        case 'bad-revision-type':
+            return [{ document: 'marketing', version: '1.0', revision: 123, fields: { source: 'signup' } }]
+        case 'non-applicable':
+            return [
+                { document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } },
+                { document: 'iosOnly', version: '1.0', fields: { source: 'signup' } },
+            ]
+        case 'inactive':
+            return [
+                { document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } },
+                { document: 'upcoming', version: '1.0', fields: { source: 'signup' } },
+            ]
+        case 'duplicate-doc':
+            return [
+                { document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } },
+                { document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } },
+            ]
+        case 'unknown-doc':
+            return [
+                { document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } },
+                { document: 'ghost', version: '1.0', fields: { source: 'signup' } },
+            ]
+        case 'invalid-type':
+            return channel === 'ios'
+                ? {
+                      documents: [{ document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } }],
+                      extra: 1,
+                  }
+                : { bad: channel }
+        case 'item-primitive':
+            return [123]
+        case 'item-bad-doc':
+            return [{ document: 123, version: '1.0' }]
+        case 'item-bad-ver':
+            return [{ document: 'terms', version: 123 }]
+        case 'invalid-fields':
+            return [{ document: 'terms', version: '1.0', revision: 't1', fields: { source: 'not-allowed' } }]
+        case 'batch-too-large':
+            return [
+                { document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } },
+                { document: 'marketing', version: '1.0', fields: { source: 'signup' } },
+                {
+                    document: 'privacy',
+                    version: '1.0',
+                    variant: 'ja',
+                    revision: 'priv-ja',
+                    fields: { source: 'signup' },
+                },
+            ]
+        case 'max-bytes-exceeded':
+            return [
+                {
+                    document: 'terms',
+                    version: '1.0',
+                    revision: 't1',
+                    fields: { source: 'signup', bigNote: 'x'.repeat(300) },
+                },
+            ]
+        default: {
+            const impossible: never = kind
+            throw new Error(`Unhandled payload: ${String(impossible)}`)
+        }
+    }
+}
+
+interface ExpectedDocItem {
+    readonly document: string
+    readonly version: string
+    readonly variant: string | null
+    readonly revision: string | null
+}
+
+function predictOutcome(h: SignupHistory): {
+    status: number
+    code: string | null
+    message: string | null
+    missingDocuments: string[] | null
+    plannedDocs: ExpectedDocItem[]
+    beforeHookRuns: boolean
+} {
+    if (h.mode === 'off') {
+        return {
+            status: 200,
+            code: null,
+            message: null,
+            missingDocuments: null,
+            plannedDocs: [],
+            beforeHookRuns: false,
+        }
+    }
+    if (h.payload === 'omitted') {
+        if (h.mode === 'require') {
+            return {
+                status: 400,
+                code: 'CONSENT_REQUIRED',
+                message: 'Consent required for: terms',
+                missingDocuments: ['terms'],
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        }
+        return {
+            status: 200,
+            code: null,
+            message: null,
+            missingDocuments: null,
+            plannedDocs: [],
+            beforeHookRuns: false,
+        }
+    }
+    switch (h.payload) {
+        case 'invalid-type':
+            return {
+                status: 400,
+                code: 'CONSENT_INVALID_BATCH',
+                message: 'Signup consent payload must be an array of consent items',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'batch-too-large':
+            return {
+                status: 400,
+                code: 'CONSENT_INVALID_BATCH',
+                message: 'Signup consent batch cannot exceed 2 documents',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'item-primitive':
+        case 'item-bad-doc':
+        case 'item-bad-ver':
+            return {
+                status: 400,
+                code: 'CONSENT_INVALID_BATCH',
+                message: 'Each signup consent item must specify document and version',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'unknown-doc':
+            return {
+                status: 400,
+                code: 'CONSENT_UNKNOWN_DOCUMENT',
+                message: 'Unknown consent document: ghost',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'duplicate-doc':
+            return {
+                status: 400,
+                code: 'CONSENT_DUPLICATE_DOCUMENT',
+                message: 'Duplicate consent document in signup batch: terms',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'non-applicable':
+            return h.channel === 'web'
+                ? {
+                      status: 400,
+                      code: 'CONSENT_NOT_APPLICABLE',
+                      message: 'Document "iosOnly" is not applicable to this user context',
+                      missingDocuments: null,
+                      plannedDocs: [],
+                      beforeHookRuns: false,
+                  }
+                : {
+                      status: 200,
+                      code: null,
+                      message: null,
+                      missingDocuments: null,
+                      plannedDocs: [
+                          { document: 'terms', version: '1.0', variant: null, revision: 't1' },
+                          { document: 'iosOnly', version: '1.0', variant: null, revision: null },
+                      ],
+                      beforeHookRuns: true,
+                  }
+        case 'inactive':
+            return {
+                status: 409,
+                code: 'CONSENT_NOT_ACTIVE',
+                message: 'Document "upcoming" is not yet effective',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'bad-version':
+            return {
+                status: 409,
+                code: 'CONSENT_VERSION_MISMATCH',
+                message: 'Expected version "1.0" for document "terms"',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'bad-variant':
+            return {
+                status: 400,
+                code: 'CONSENT_INVALID_VARIANT',
+                message: 'Invalid consent variant for document "terms"',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'bad-revision':
+            return {
+                status: 409,
+                code: 'CONSENT_REVISION_MISMATCH',
+                message: 'Revision mismatch for document "terms"',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'bad-revision-type':
+            return {
+                status: 409,
+                code: 'CONSENT_REVISION_MISMATCH',
+                message: 'Revision mismatch for document "marketing"',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'invalid-fields':
+        case 'max-bytes-exceeded':
+            return {
+                status: 400,
+                code: 'CONSENT_INVALID_FIELDS',
+                message: null,
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'empty-array':
+            if (h.mode === 'require') {
+                return {
+                    status: 400,
+                    code: 'CONSENT_REQUIRED',
+                    message: 'Consent required for: terms',
+                    missingDocuments: ['terms'],
+                    plannedDocs: [],
+                    beforeHookRuns: false,
+                }
+            }
+            return {
+                status: 200,
+                code: null,
+                message: null,
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: false,
+            }
+        case 'missing-required':
+            if (h.mode === 'require') {
+                return {
+                    status: 400,
+                    code: 'CONSENT_REQUIRED',
+                    message: 'Consent required for: terms',
+                    missingDocuments: ['terms'],
+                    plannedDocs: [],
+                    beforeHookRuns: false,
+                }
+            }
+            return {
+                status: 200,
+                code: null,
+                message: null,
+                missingDocuments: null,
+                plannedDocs: [{ document: 'marketing', version: '1.0', variant: null, revision: null }],
+                beforeHookRuns: true,
+            }
+        case 'before-hook-reject':
+            return {
+                status: 400,
+                code: 'BEFORE_ABORT',
+                message: 'aborted',
+                missingDocuments: null,
+                plannedDocs: [],
+                beforeHookRuns: true,
+            }
+        case 'variant-privacy':
+            return {
+                status: 200,
+                code: null,
+                message: null,
+                missingDocuments: null,
+                plannedDocs: [
+                    { document: 'terms', version: '1.0', variant: null, revision: 't1' },
+                    { document: 'privacy', version: '1.0', variant: 'ja', revision: 'priv-ja' },
+                ],
+                beforeHookRuns: true,
+            }
+        case 'valid':
+        case 'valid-wrapper':
+        case 'after-hook-fail':
+            return {
+                status: 200,
+                code: null,
+                message: null,
+                missingDocuments: null,
+                plannedDocs: [{ document: 'terms', version: '1.0', variant: null, revision: 't1' }],
+                beforeHookRuns: true,
+            }
+        default: {
+            const impossible: never = h.payload
+            throw new Error(`Unhandled outcome payload: ${String(impossible)}`)
+        }
+    }
+}
+
+function modelSignup(h: SignupHistory): readonly Entry[] {
+    const predicted = predictOutcome(h)
+    const initialUsers = h.emailState === 'duplicate-synthetic' ? 1 : 0
+    const userCreated = h.emailState === 'fresh' && predicted.status === 200
+    const finalUsers = userCreated ? 1 : initialUsers
+    const createdConsents = userCreated ? predicted.plannedDocs : []
+    const afterHookRuns = userCreated && predicted.plannedDocs.length > 0
+    const termsAccepted = createdConsents.some((item) => item.document === 'terms')
+
+    return [
+        [
+            'signup',
+            {
+                status: predicted.status,
+                code: predicted.code,
+                messageMatch:
+                    predicted.message !== null ? predicted.message : predicted.code === null ? null : 'non-empty',
+                missingDocuments: predicted.missingDocuments,
+                userCount: finalUsers,
+                consentCount: createdConsents.length,
+                ctxChecked:
+                    h.mode !== 'off'
+                        ? {
+                              userIsNull: true,
+                              sessionIsNull: true,
+                              xChannel: h.channel,
+                              bodyChannel: h.channel,
+                              strippedPassword: true,
+                              strippedConsent: true,
+                          }
+                        : null,
+                rows: createdConsents.map((item) => ({
+                    userIdMatchesCreated: true,
+                    document: item.document,
+                    version: item.version,
+                    action: 'accept',
+                    variant: item.variant,
+                    revision: item.revision,
+                    createdAtIsDate: true,
+                    source: 'signup',
+                    resolvedChannel: h.channel,
+                    auditMeta: {
+                        doc: item.document,
+                        ver: item.version,
+                        act: 'accept',
+                        var: item.variant,
+                        rev: item.revision,
+                        uid: '',
+                        sesNull: true,
+                        hdr: h.channel,
+                        ch: h.channel,
+                    },
+                })),
+                beforeHook: predicted.beforeHookRuns
+                    ? {
+                          operation: 'accept',
+                          userId: '',
+                          sessionNull: true,
+                          xChannel: h.channel,
+                          ctxChannel: h.channel,
+                          items:
+                              h.payload === 'before-hook-reject'
+                                  ? [
+                                        {
+                                            document: 'terms',
+                                            version: '1.0',
+                                            action: 'accept',
+                                            variant: null,
+                                            revision: 't1',
+                                            source: 'signup',
+                                        },
+                                    ]
+                                  : predicted.plannedDocs.map((item) => ({
+                                        document: item.document,
+                                        version: item.version,
+                                        action: 'accept',
+                                        variant: item.variant,
+                                        revision: item.revision,
+                                        source: 'signup',
+                                    })),
+                      }
+                    : null,
+                afterHook: afterHookRuns
+                    ? {
+                          operation: 'accept',
+                          userIdMatchesCreated: true,
+                          sessionNull: true,
+                          xChannel: h.channel,
+                          ctxChannel: h.channel,
+                          records: createdConsents.map((item) => ({
+                              idPresent: true,
+                              userIdMatchesCreated: true,
+                              document: item.document,
+                              version: item.version,
+                              action: 'accept',
+                              variant: item.variant,
+                              revision: item.revision,
+                              presentedSource: 'SIGNUP',
+                              resolvedChannel: h.channel,
+                              createdAtIsDate: true,
+                          })),
+                          statusHasPending: !termsAccepted,
+                          statusEnforcedCount: termsAccepted ? 0 : 1,
+                          statusAcceptedDocs: createdConsents.map((item) => item.document),
+                      }
+                    : null,
+                hookError:
+                    afterHookRuns && h.payload === 'after-hook-fail'
+                        ? {
+                              operation: 'accept',
+                              userIdMatchesCreated: true,
+                              hook: 'accept.after',
+                              message: 'after hook failed',
+                          }
+                        : null,
+            },
+        ],
+    ]
+}
+
+const SIGNUP_STATES = [
+    'require-valid-http',
+    'require-valid-direct-api',
+    'require-omitted-rejected',
+    'synthetic-duplicate-zero-consent',
+    'accept-mode-omitted-allowed',
+    'off-mode-ignores-consent',
+    'bad-revision-before-create-user',
+    'after-hook-non-rollback',
+    'empty-array-accept',
+    'variant-privacy-batch',
+    'invalid-items-and-batch',
+    'bad-variant-and-revision-type',
+    'max-bytes-exceeded',
+    'before-hook-reject',
+    'non-applicable-rejected',
+    'invalid-wrapper-extra-key',
+    'invalid-single-key-object',
+] as const
+
+oracleProperty<SignupHistory, readonly Entry[]>({
+    id: 'signup/concurrent-consent',
+    owns: ['packages/better-consent/src/signup.ts'],
+    law: {
+        statement:
+            'For every signup mode, HTTP vs direct server API transport, fresh vs synthetic duplicate email, and consent payload, signup validation prevents orphan user creation on invalid consent, leaves duplicate synthetic responses free of email enumeration and extra consent rows, resolves custom fields via defineRequestState even when ctx.request is undefined, forwards exact hook payloads, and never rolls back persisted consent when after-hooks throw.',
+        authority: 'Spec §5.2 defineRequestState signup integration & AGENTS.md syntheticUser / append-only rules.',
+        limits: 'Password verification and database constraints use fast in-memory fixtures.',
+    },
+    histories: {
+        arbitrary: signupHistoryArb,
+        runs: 150,
+        fixedSeeds: SEEDS,
+        states: SIGNUP_STATES,
+        constructed: [
+            {
+                name: 'require-valid-http',
+                enters: ['require-valid-http'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'http',
+                    emailState: 'fresh',
+                    payload: 'valid',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'require-valid-direct-api',
+                enters: ['require-valid-direct-api'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'valid-wrapper',
+                    channel: 'ios',
+                    customFieldName: true,
+                }),
+            },
+            {
+                name: 'require-omitted-rejected',
+                enters: ['require-omitted-rejected'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'http',
+                    emailState: 'fresh',
+                    payload: 'omitted',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'synthetic-duplicate-zero-consent',
+                enters: ['synthetic-duplicate-zero-consent'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'http',
+                    emailState: 'duplicate-synthetic',
+                    payload: 'valid',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'accept-mode-omitted-allowed',
+                enters: ['accept-mode-omitted-allowed'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'omitted',
+                    channel: 'web',
+                    customFieldName: true,
+                }),
+            },
+            {
+                name: 'off-mode-ignores-consent',
+                enters: ['off-mode-ignores-consent'],
+                build: () => ({
+                    mode: 'off',
+                    transport: 'http',
+                    emailState: 'fresh',
+                    payload: 'bad-revision',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'bad-revision-before-create-user',
+                enters: ['bad-revision-before-create-user'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'http',
+                    emailState: 'fresh',
+                    payload: 'bad-revision',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'after-hook-non-rollback',
+                enters: ['after-hook-non-rollback'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'after-hook-fail',
+                    channel: 'ios',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'empty-array-accept',
+                enters: ['empty-array-accept'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'empty-array',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'variant-privacy-batch',
+                enters: ['variant-privacy-batch'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'http',
+                    emailState: 'fresh',
+                    payload: 'variant-privacy',
+                    channel: 'ios',
+                    customFieldName: true,
+                }),
+            },
+            {
+                name: 'invalid-items-and-batch',
+                enters: ['invalid-items-and-batch'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'http',
+                    emailState: 'fresh',
+                    payload: 'batch-too-large',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'item-primitive-batch',
+                enters: ['invalid-items-and-batch'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'item-primitive',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'item-bad-doc-batch',
+                enters: ['invalid-items-and-batch'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'item-bad-doc',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'item-bad-ver-batch',
+                enters: ['invalid-items-and-batch'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'item-bad-ver',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'bad-variant-case',
+                enters: ['bad-variant-and-revision-type'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'bad-variant',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'bad-revision-type-case',
+                enters: ['bad-variant-and-revision-type'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'bad-revision-type',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'max-bytes-exceeded-case',
+                enters: ['max-bytes-exceeded'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'http',
+                    emailState: 'fresh',
+                    payload: 'max-bytes-exceeded',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'before-hook-reject-case',
+                enters: ['before-hook-reject'],
+                build: () => ({
+                    mode: 'require',
+                    transport: 'http',
+                    emailState: 'fresh',
+                    payload: 'before-hook-reject',
+                    channel: 'ios',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'non-applicable-rejected-case',
+                enters: ['non-applicable-rejected'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'non-applicable',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'invalid-wrapper-extra-key-case',
+                enters: ['invalid-wrapper-extra-key'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'invalid-type',
+                    channel: 'ios',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'invalid-single-key-object-case',
+                enters: ['invalid-single-key-object'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'invalid-type',
+                    channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+        ],
+    },
+    reached: (h) => {
+        const states: string[] = []
+        if (h.mode === 'require' && h.transport === 'http' && h.emailState === 'fresh' && h.payload === 'valid') {
+            states.push('require-valid-http')
+        }
+        if (
+            h.mode === 'require' &&
+            h.transport === 'direct-api' &&
+            h.emailState === 'fresh' &&
+            (h.payload === 'valid' || h.payload === 'valid-wrapper')
+        ) {
+            states.push('require-valid-direct-api')
+        }
+        if (h.mode === 'require' && h.payload === 'omitted') states.push('require-omitted-rejected')
+        if (
+            h.mode === 'require' &&
+            h.emailState === 'duplicate-synthetic' &&
+            (h.payload === 'valid' || h.payload === 'valid-wrapper')
+        ) {
+            states.push('synthetic-duplicate-zero-consent')
+        }
+        if (h.mode === 'accept' && h.payload === 'omitted') states.push('accept-mode-omitted-allowed')
+        if (h.mode === 'off') states.push('off-mode-ignores-consent')
+        if (h.mode !== 'off' && h.payload === 'bad-revision') states.push('bad-revision-before-create-user')
+        if (h.mode !== 'off' && h.emailState === 'fresh' && h.payload === 'after-hook-fail') {
+            states.push('after-hook-non-rollback')
+        }
+        if (h.mode === 'accept' && h.payload === 'empty-array') states.push('empty-array-accept')
+        if (h.mode !== 'off' && h.payload === 'variant-privacy') states.push('variant-privacy-batch')
+        if (
+            h.mode !== 'off' &&
+            (h.payload === 'batch-too-large' ||
+                h.payload === 'item-primitive' ||
+                h.payload === 'item-bad-doc' ||
+                h.payload === 'item-bad-ver')
+        ) {
+            states.push('invalid-items-and-batch')
+        }
+        if (h.mode !== 'off' && (h.payload === 'bad-variant' || h.payload === 'bad-revision-type')) {
+            states.push('bad-variant-and-revision-type')
+        }
+        if (h.mode !== 'off' && h.payload === 'max-bytes-exceeded') states.push('max-bytes-exceeded')
+        if (h.mode !== 'off' && h.payload === 'before-hook-reject') states.push('before-hook-reject')
+        if (h.mode !== 'off' && h.payload === 'non-applicable' && h.channel === 'web') {
+            states.push('non-applicable-rejected')
+        }
+        if (h.mode !== 'off' && h.payload === 'invalid-type' && h.channel === 'ios') {
+            states.push('invalid-wrapper-extra-key')
+        }
+        if (h.mode !== 'off' && h.payload === 'invalid-type' && h.channel === 'web') {
+            states.push('invalid-single-key-object')
+        }
+        return states
+    },
+    model: modelSignup,
+    driver: async (h, observe) => {
+        const mods = await loadSignupModules(observe)
+        if (!mods) return
+
+        const tables: Record<string, unknown[]> = {
+            user:
+                h.emailState === 'duplicate-synthetic'
+                    ? [
+                          {
+                              id: 'existing_u1',
+                              email: 'alice@example.com',
+                              name: 'Existing Alice',
+                              emailVerified: false,
+                              createdAt: new Date('2026-01-01T00:00:00.000Z'),
+                              updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+                          },
+                      ]
+                    : [],
+            session: [],
+            account: [],
+            verification: [],
+            consent: [],
+        }
+
+        const fieldName = h.customFieldName ? 'agreedPolicies' : 'consent'
+        const futureDate = new Date('2099-01-01T00:00:00.000Z')
+        let ctxChecked: Record<string, unknown> | null = null
+        let capturedBeforeHook: Record<string, unknown> | null = null
+        let capturedAfterHook: Record<string, unknown> | null = null
+        let capturedHookError: Record<string, unknown> | null = null
+
+        try {
+            const auth = betterAuth({
+                database: memoryAdapter(tables),
+                baseURL: 'http://localhost:3000',
+                secret: 'oracle-signup-secret-more-than-thirty-two-chars',
+                logger: { disabled: true },
+                emailAndPassword: {
+                    enabled: true,
+                    requireEmailVerification: true,
+                    password: {
+                        hash: async (password) => `plain:${password}`,
+                        verify: async ({ hash, password }) => hash === `plain:${password}`,
+                    },
+                },
+                advanced: { disableOriginCheck: false, disableCSRFCheck: false },
+                plugins: [
+                    mods.pluginMod.consent({
+                        context: ({ user, session, body, headers }: ConsentContextInput) => {
+                            const ch =
+                                typeof body?.channel === 'string' ? body.channel : (headers.get('x-channel') ?? 'web')
+                            ctxChecked = {
+                                userIsNull: user === null,
+                                sessionIsNull: session === null,
+                                xChannel: headers.get('x-channel'),
+                                bodyChannel: body?.channel ?? null,
+                                strippedPassword: body ? !Object.hasOwn(body, 'password') : false,
+                                strippedConsent: body ? !Object.hasOwn(body, fieldName) : false,
+                            }
+                            return { channel: ch }
+                        },
+                        documents: {
+                            terms: { version: '1.0', revision: 't1' },
+                            marketing: { version: '1.0', required: false, revocable: true },
+                            privacy: {
+                                version: '1.0',
+                                required: false,
+                                revocable: true,
+                                revisions: { ja: 'priv-ja', en: 'priv-en' },
+                            },
+                            iosOnly: {
+                                version: '1.0',
+                                required: false,
+                                revocable: true,
+                                when: (ctx) => ctx.channel === 'ios',
+                            },
+                            upcoming: { version: '1.0', required: false, revocable: true, effectiveAt: futureDate },
+                        },
+                        fields: {
+                            source: {
+                                type: 'string',
+                                validator: {
+                                    input: z.enum(['signup']),
+                                    output: z.string().transform((v) => v.toUpperCase()),
+                                },
+                            },
+                            bigNote: { type: 'string', required: false },
+                            resolvedChannel: {
+                                type: 'string',
+                                input: false,
+                                resolve: ({ context }) => context.channel,
+                            },
+                            auditMeta: {
+                                type: 'json',
+                                input: false,
+                                resolve: (fCtx) => ({
+                                    doc: fCtx.document,
+                                    ver: fCtx.version,
+                                    act: fCtx.action,
+                                    var: fCtx.variant,
+                                    rev: fCtx.revision,
+                                    uid: Object.hasOwn(fCtx, 'userId') ? fCtx.userId : 'MISSING',
+                                    sesNull: Object.hasOwn(fCtx, 'session') && fCtx.session === null,
+                                    hdr: fCtx.headers.get('x-channel'),
+                                    ch: fCtx.context.channel,
+                                }),
+                            },
+                        },
+                        limits: { maxBytes: 256, maxBatch: 2 },
+                        signup: {
+                            mode: h.mode,
+                            field: fieldName,
+                        },
+                        hooks: {
+                            accept: {
+                                before: (ev) => {
+                                    capturedBeforeHook = {
+                                        operation: Object.hasOwn(ev, 'operation') ? ev.operation : null,
+                                        userId: Object.hasOwn(ev, 'userId') ? ev.userId : 'MISSING',
+                                        sessionNull: Object.hasOwn(ev, 'session') && ev.session === null,
+                                        xChannel: ev.headers.get('x-channel'),
+                                        ctxChannel: ev.context.channel,
+                                        items: ev.items.map((it) => ({
+                                            document: Object.hasOwn(it, 'document') ? it.document : null,
+                                            version: Object.hasOwn(it, 'version') ? it.version : null,
+                                            action: Object.hasOwn(it, 'action') ? it.action : null,
+                                            variant: Object.hasOwn(it, 'variant') ? it.variant : 'MISSING',
+                                            revision: Object.hasOwn(it, 'revision') ? it.revision : 'MISSING',
+                                            source: Object.hasOwn(it, 'fields') ? it.fields.source : 'MISSING',
+                                        })),
+                                    }
+                                    if (h.payload === 'before-hook-reject') {
+                                        throw new APIError('BAD_REQUEST', { code: 'BEFORE_ABORT', message: 'aborted' })
+                                    }
+                                },
+                                after: (ev) => {
+                                    const newUser = (tables.user as { id: string }[]).find(
+                                        (u) => u.id !== 'existing_u1',
+                                    )
+                                    capturedAfterHook = {
+                                        operation: Object.hasOwn(ev, 'operation') ? ev.operation : null,
+                                        userIdMatchesCreated:
+                                            Boolean(newUser) &&
+                                            Object.hasOwn(ev, 'userId') &&
+                                            ev.userId === newUser?.id,
+                                        sessionNull: Object.hasOwn(ev, 'session') && ev.session === null,
+                                        xChannel: ev.headers.get('x-channel'),
+                                        ctxChannel: ev.context.channel,
+                                        records: Array.isArray(ev.records)
+                                            ? ev.records.map((rec) => ({
+                                                  idPresent: typeof rec.id === 'string' && rec.id.length > 0,
+                                                  userIdMatchesCreated: Boolean(newUser) && rec.userId === newUser?.id,
+                                                  document: rec.document,
+                                                  version: rec.version,
+                                                  action: rec.action,
+                                                  variant: rec.variant,
+                                                  revision: rec.revision,
+                                                  presentedSource: rec.source,
+                                                  resolvedChannel: rec.resolvedChannel,
+                                                  createdAtIsDate: rec.createdAt instanceof Date,
+                                              }))
+                                            : null,
+                                        statusHasPending: ev.status?.hasPendingConsent ?? null,
+                                        statusEnforcedCount: ev.status?.enforcedDocuments.length ?? null,
+                                        statusAcceptedDocs: ev.status?.documents
+                                            .filter((d) => d.accepted)
+                                            .map((d) => d.document),
+                                    }
+                                    if (h.payload === 'after-hook-fail') {
+                                        throw new Error('after hook failed')
+                                    }
+                                },
+                            },
+                        },
+                        onHookError: (ev: ConsentHookErrorEvent) => {
+                            const newUser = (tables.user as { id: string }[]).find((u) => u.id !== 'existing_u1')
+                            capturedHookError = {
+                                operation: ev.operation,
+                                userIdMatchesCreated: Boolean(newUser) && ev.userId === newUser?.id,
+                                hook: ev.hook,
+                                message: ev.error instanceof Error ? ev.error.message : String(ev.error),
+                            }
+                        },
+                    }),
+                ],
+            })
+
+            const consentValue = buildPayloadValue(h.payload, h.channel)
+            const useUndefinedProp =
+                h.mode !== 'off' && h.transport === 'direct-api' && h.payload === 'omitted' && h.customFieldName
+            const bodyPayload: Record<string, unknown> = {
+                name: 'Alice',
+                email: 'alice@example.com',
+                password: 'password1234',
+                channel: h.channel,
+                ...(consentValue !== undefined
+                    ? { [fieldName]: consentValue }
+                    : useUndefinedProp
+                      ? { [fieldName]: undefined }
+                      : {}),
+            }
+
+            let status = 200
+            let code: string | null = null
+            let rawMessage: string | null = null
+            let missingDocuments: string[] | null = null
+
+            if (h.transport === 'http') {
+                const response = await auth.handler(
+                    new Request('http://localhost:3000/api/auth/sign-up/email', {
+                        method: 'POST',
+                        headers: {
+                            origin: 'http://localhost:3000',
+                            'content-type': 'application/json',
+                            'x-channel': h.channel,
+                        },
+                        body: JSON.stringify(bodyPayload),
+                    }),
+                )
+                status = response.status
+                if (!response.ok) {
+                    const rawText = await response.text()
+                    try {
+                        const json = JSON.parse(rawText) as {
+                            code?: unknown
+                            message?: unknown
+                            missingDocuments?: unknown
+                        }
+                        code = typeof json.code === 'string' ? json.code : null
+                        rawMessage = typeof json.message === 'string' ? json.message : null
+                        missingDocuments = Array.isArray(json.missingDocuments)
+                            ? json.missingDocuments.filter((d): d is string => typeof d === 'string')
+                            : null
+                    } catch {
+                        observe('signup', { status, invalidJsonBody: rawText.slice(0, 80) })
+                        return
+                    }
+                }
+            } else {
+                try {
+                    await auth.api.signUpEmail({
+                        headers: new Headers({ 'x-channel': h.channel }),
+                        body: bodyPayload as unknown as NonNullable<Parameters<typeof auth.api.signUpEmail>[0]>['body'],
+                    })
+                } catch (error) {
+                    if (error instanceof APIError) {
+                        status = error.statusCode
+                        const errBody = error.body as
+                            | {
+                                  code?: unknown
+                                  message?: unknown
+                                  missingDocuments?: unknown
+                              }
+                            | undefined
+                        code = typeof errBody?.code === 'string' ? errBody.code : null
+                        rawMessage = typeof errBody?.message === 'string' ? errBody.message : null
+                        missingDocuments = Array.isArray(errBody?.missingDocuments)
+                            ? errBody.missingDocuments.filter((d): d is string => typeof d === 'string')
+                            : null
+                    } else {
+                        observe('signup', { unexpectedError: errorClass(error) })
+                        return
+                    }
+                }
+            }
+
+            const newUser = (tables.user as { id: string }[]).find((u) => u.id !== 'existing_u1')
+            const consents = tables.consent as {
+                userId?: unknown
+                document?: unknown
+                version?: unknown
+                action?: unknown
+                variant?: unknown
+                revision?: unknown
+                createdAt?: unknown
+                source?: unknown
+                resolvedChannel?: unknown
+                auditMeta?: unknown
+            }[]
+            const rows = consents.map((r) => ({
+                userIdMatchesCreated: Boolean(newUser) && r.userId === newUser?.id,
+                document: r.document ?? null,
+                version: r.version ?? null,
+                action: r.action ?? null,
+                variant: r.variant ?? null,
+                revision: r.revision ?? null,
+                createdAtIsDate: r.createdAt instanceof Date,
+                source: r.source ?? null,
+                resolvedChannel: r.resolvedChannel ?? null,
+                auditMeta: parseStoredJson(r.auditMeta),
+            }))
+
+            const messageMatch =
+                code === null
+                    ? null
+                    : code === 'CONSENT_INVALID_FIELDS'
+                      ? rawMessage && rawMessage.length > 0
+                          ? 'non-empty'
+                          : 'empty'
+                      : rawMessage
+
+            observe('signup', {
+                status,
+                code,
+                messageMatch,
+                missingDocuments,
+                userCount: tables.user!.length,
+                consentCount: consents.length,
+                ctxChecked: h.mode !== 'off' ? ctxChecked : null,
+                rows,
+                beforeHook: capturedBeforeHook,
+                afterHook: capturedAfterHook,
+                hookError: capturedHookError,
+            })
+        } catch (error) {
+            observe('signup', { unexpectedError: errorClass(error) })
+        }
+    },
+    check: traceCheck('signup/concurrent-consent'),
+    calibrations: [
+        {
+            name: 'orphan user created on bad revision',
+            law: 'signup/concurrent-consent',
+            history: { constructed: 'bad-revision-before-create-user' },
+            corrupt: (trace) =>
+                replaceAt(trace, 'signup', (v) => ({ ...(v as Record<string, unknown>), userCount: 1 })),
+        },
+        {
+            name: 'duplicate email leaks consent write',
+            law: 'signup/concurrent-consent',
+            history: { constructed: 'synthetic-duplicate-zero-consent' },
+            corrupt: (trace) =>
+                replaceAt(trace, 'signup', (v) => ({ ...(v as Record<string, unknown>), consentCount: 1 })),
+        },
+    ],
+})
+
+type BoundaryScenario = 'off-and-defaults' | 'releases-headers-time-boundaries' | 'request-state-als-isolation'
+
+interface SignupBoundaryHistory {
+    readonly scenario: BoundaryScenario
+}
+
+const BOUNDARY_STATES: readonly BoundaryScenario[] = [
+    'off-and-defaults',
+    'releases-headers-time-boundaries',
+    'request-state-als-isolation',
+]
+
+function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
+    switch (h.scenario) {
+        case 'off-and-defaults':
+            return [
+                [
+                    'boundary',
+                    {
+                        undefSignupOff: { hasBefore: true, beforeNull: true, hasAfter: true, afterUndef: true },
+                        explicitOff: { hasBefore: true, beforeNull: true, hasAfter: true, afterUndef: true },
+                        emptyObjOff: { hasBefore: true, beforeNull: true, hasAfter: true, afterUndef: true },
+                        undefPathMatched: false,
+                        otherPathOkStatus: 200,
+                        defaultReqOmitStatus: 400,
+                        defaultReqValidStatus: 200,
+                        defaultReqConsentCount: 1,
+                        zeroActiveRequiredAllowsOmitStatus: 200,
+                        zeroActiveRequiredConsentCount: 0,
+                    },
+                ],
+            ]
+        case 'releases-headers-time-boundaries':
+            return [
+                [
+                    'boundary',
+                    {
+                        omitMissingDocs: ['managedDoc', 'pastDoc'],
+                        omitMissingCount: 2,
+                        acceptedAtExactBoundaryStatus: 200,
+                        acceptedAtExactBoundaryDocs: ['managedDoc@2.0', 'pastDoc@1.0', 'dynHeaderDoc@2.5'],
+                        nullBodyAcceptStatus: 200,
+                        nullBodyContextSawUndef: true,
+                        nullBodyConsentCount: 0,
+                    },
+                ],
+            ]
+        case 'request-state-als-isolation':
+            return [
+                [
+                    'boundary',
+                    {
+                        outsideAlsCreateUserConsentCount: 0,
+                        outsideAlsCreateUserThrew: false,
+                        outsideAlsBeforeHookThrew: false,
+                        nestedCreateUserNoDupConsentCount: 1,
+                        sharedAlsDupThenOmitConsentCount: 0,
+                    },
+                ],
+            ]
+        default: {
+            const impossible: never = h.scenario
+            throw new Error(`Unhandled boundary scenario: ${String(impossible)}`)
+        }
+    }
+}
+
+oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
+    id: 'signup/boundaries-and-request-state',
+    owns: ['packages/better-consent/src/signup.ts'],
+    law: {
+        statement:
+            'Off/omitted signup config exposes no hooks; omitted signup sub-options use defaults cleanly; path matchers reject undefined or unrelated routes; DB releases, request headers, effectiveAt === now boundaries, activeRequired === 0, non-object bodies, and AsyncLocalStorage requestState guards isolate concurrent and outside-request executions.',
+        authority: 'Spec §5.2 & §4.1 Fail-closed release resolution + @better-auth/core requestState contract.',
+        limits: 'Drives createSignupIntegration directly and via real Better Auth in-memory instances.',
+    },
+    histories: {
+        arbitrary: fc.record({
+            scenario: fc.constantFrom<BoundaryScenario>(...BOUNDARY_STATES),
+        }),
+        runs: 12,
+        fixedSeeds: SEEDS,
+        states: BOUNDARY_STATES,
+        constructed: BOUNDARY_STATES.map((scenario) => ({
+            name: scenario,
+            enters: [scenario],
+            build: () => ({ scenario }),
+        })),
+    },
+    reached: (h) => [h.scenario],
+    model: modelSignupBoundary,
+    driver: async (h, observe) => {
+        const mods = await loadSignupModules(observe)
+        if (!mods) return
+
+        try {
+            if (h.scenario === 'off-and-defaults') {
+                const rt = {
+                    documents: { terms: { version: '1.0' } },
+                }
+                const cfg = mods.schemaMod.buildConsentConfig(rt)
+                const svc = mods.serviceMod.createConsentService(rt, cfg)
+                const resUndef = mods.signupMod.createSignupIntegration(rt, cfg, svc, undefined)
+                const resOff = mods.signupMod.createSignupIntegration(rt, cfg, svc, { mode: 'off' })
+                const resEmpty = mods.signupMod.createSignupIntegration(rt, cfg, svc, {})
+                const resReqDefault = mods.signupMod.createSignupIntegration(rt, cfg, svc, { mode: 'require' })
+
+                const undefPathMatched = resReqDefault.beforeHook
+                    ? resReqDefault.beforeHook.matcher({ path: undefined } as unknown as Parameters<
+                          NonNullable<typeof resReqDefault.beforeHook>['matcher']
+                      >[0])
+                    : null
+
+                const tablesA: Record<string, unknown[]> = {
+                    user: [],
+                    session: [],
+                    account: [],
+                    verification: [],
+                    consent: [],
+                }
+                const authDefault = betterAuth({
+                    database: memoryAdapter(tablesA),
+                    baseURL: 'http://localhost:3000',
+                    secret: 'oracle-signup-default-secret-more-than-32',
+                    logger: { disabled: true },
+                    emailAndPassword: {
+                        enabled: true,
+                        password: {
+                            hash: async (p) => `plain:${p}`,
+                            verify: async ({ hash, password }) => hash === `plain:${password}`,
+                        },
+                    },
+                    plugins: [
+                        mods.pluginMod.consent({
+                            documents: { terms: { version: '1.0' } },
+                            signup: { mode: 'require' },
+                            hooks: {},
+                        }),
+                    ],
+                })
+                const okRes = await authDefault.handler(new Request('http://localhost:3000/api/auth/ok'))
+                const omitRes = await authDefault.handler(
+                    new Request('http://localhost:3000/api/auth/sign-up/email', {
+                        method: 'POST',
+                        headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
+                        body: JSON.stringify({ name: 'Bob', email: 'bob@example.com', password: 'password1234' }),
+                    }),
+                )
+                const validRes = await authDefault.handler(
+                    new Request('http://localhost:3000/api/auth/sign-up/email', {
+                        method: 'POST',
+                        headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
+                        body: JSON.stringify({
+                            name: 'Bob',
+                            email: 'bob@example.com',
+                            password: 'password1234',
+                            consent: [{ document: 'terms', version: '1.0' }],
+                        }),
+                    }),
+                )
+
+                // activeRequired.length === 0 under require mode
+                const tablesZeroReq: Record<string, unknown[]> = {
+                    user: [],
+                    session: [],
+                    account: [],
+                    verification: [],
+                    consent: [],
+                }
+                const authZeroReq = betterAuth({
+                    database: memoryAdapter(tablesZeroReq),
+                    baseURL: 'http://localhost:3000',
+                    secret: 'oracle-signup-zero-req-secret-more-than-32',
+                    logger: { disabled: true },
+                    emailAndPassword: {
+                        enabled: true,
+                        password: {
+                            hash: async (p) => `plain:${p}`,
+                            verify: async ({ hash, password }) => hash === `plain:${password}`,
+                        },
+                    },
+                    plugins: [
+                        mods.pluginMod.consent({
+                            documents: {
+                                regionOnly: { version: '1.0', required: true, when: () => false },
+                            },
+                            signup: { mode: 'require' },
+                        }),
+                    ],
+                })
+                const zeroReqRes = await authZeroReq.handler(
+                    new Request('http://localhost:3000/api/auth/sign-up/email', {
+                        method: 'POST',
+                        headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
+                        body: JSON.stringify({ name: 'Zed', email: 'zed@example.com', password: 'password1234' }),
+                    }),
+                )
+
+                observe('boundary', {
+                    undefSignupOff: {
+                        hasBefore: Object.hasOwn(resUndef ?? {}, 'beforeHook'),
+                        beforeNull: resUndef?.beforeHook === null,
+                        hasAfter: Object.hasOwn(resUndef ?? {}, 'createAfterDatabaseHook'),
+                        afterUndef: resUndef?.createAfterDatabaseHook === undefined,
+                    },
+                    explicitOff: {
+                        hasBefore: Object.hasOwn(resOff ?? {}, 'beforeHook'),
+                        beforeNull: resOff?.beforeHook === null,
+                        hasAfter: Object.hasOwn(resOff ?? {}, 'createAfterDatabaseHook'),
+                        afterUndef: resOff?.createAfterDatabaseHook === undefined,
+                    },
+                    emptyObjOff: {
+                        hasBefore: Object.hasOwn(resEmpty ?? {}, 'beforeHook'),
+                        beforeNull: resEmpty?.beforeHook === null,
+                        hasAfter: Object.hasOwn(resEmpty ?? {}, 'createAfterDatabaseHook'),
+                        afterUndef: resEmpty?.createAfterDatabaseHook === undefined,
+                    },
+                    undefPathMatched,
+                    otherPathOkStatus: okRes.status,
+                    defaultReqOmitStatus: omitRes.status,
+                    defaultReqValidStatus: validRes.status,
+                    defaultReqConsentCount: tablesA.consent!.length,
+                    zeroActiveRequiredAllowsOmitStatus: zeroReqRes.status,
+                    zeroActiveRequiredConsentCount: tablesZeroReq.consent!.length,
+                })
+                return
+            }
+
+            if (h.scenario === 'releases-headers-time-boundaries') {
+                const exactNow = new Date('2026-06-01T00:00:00.000Z')
+                const pastDate = new Date('2026-05-01T00:00:00.000Z')
+                vi.useFakeTimers({ toFake: ['Date'] })
+                vi.setSystemTime(exactNow)
+                try {
+                    const tables: Record<string, unknown[]> = {
+                        user: [],
+                        session: [],
+                        account: [],
+                        verification: [],
+                        consent: [],
+                        consentRelease: [
+                            {
+                                id: 'rel1',
+                                document: 'managedDoc',
+                                version: '2.0',
+                                revision: null,
+                                revisions: null,
+                                effectiveAt: exactNow,
+                                enforceAt: null,
+                                createdAt: pastDate,
+                            },
+                        ],
+                    }
+                    const auth = betterAuth({
+                        database: memoryAdapter(tables),
+                        baseURL: 'http://localhost:3000',
+                        secret: 'oracle-signup-releases-secret-more-32',
+                        logger: { disabled: true },
+                        emailAndPassword: {
+                            enabled: true,
+                            password: {
+                                hash: async (p) => `plain:${p}`,
+                                verify: async ({ hash, password }) => hash === `plain:${password}`,
+                            },
+                        },
+                        plugins: [
+                            mods.pluginMod.consent({
+                                releases: { enabled: true },
+                                resolve: ({ headers }) => ({
+                                    dynHeaderDoc: { version: headers.get('x-dyn-ver') ?? '1.0' },
+                                }),
+                                documents: {
+                                    managedDoc: { version: '1.0', required: true },
+                                    pastDoc: { version: '1.0', required: true, effectiveAt: pastDate },
+                                    dynHeaderDoc: {
+                                        version: '1.0',
+                                        required: false,
+                                        revocable: true,
+                                    },
+                                },
+                                signup: { mode: 'require', paths: ['/sign-up/email', '/custom/signup'] },
+                            }),
+                        ],
+                    })
+
+                    const omitRes = await auth.handler(
+                        new Request('http://localhost:3000/api/auth/sign-up/email', {
+                            method: 'POST',
+                            headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
+                            body: JSON.stringify({ name: 'Sam', email: 'sam@example.com', password: 'password1234' }),
+                        }),
+                    )
+                    const omitJson = (await omitRes.json().catch(() => ({}))) as { missingDocuments?: unknown }
+                    const omitMissingDocs = Array.isArray(omitJson.missingDocuments)
+                        ? omitJson.missingDocuments.filter((d): d is string => typeof d === 'string')
+                        : []
+
+                    const okRes = await auth.handler(
+                        new Request('http://localhost:3000/api/auth/sign-up/email', {
+                            method: 'POST',
+                            headers: {
+                                origin: 'http://localhost:3000',
+                                'content-type': 'application/json',
+                                'x-dyn-ver': '2.5',
+                            },
+                            body: JSON.stringify({
+                                name: 'Sam',
+                                email: 'sam@example.com',
+                                password: 'password1234',
+                                consent: [
+                                    { document: 'managedDoc', version: '2.0' },
+                                    { document: 'pastDoc', version: '1.0' },
+                                    { document: 'dynHeaderDoc', version: '2.5' },
+                                ],
+                            }),
+                        }),
+                    )
+
+                    // Accept mode with non-object body (`null`) passed to sanitizeSignupBody via beforeHook directly
+                    let nullBodyContextSawUndef = false
+                    const acceptTables: Record<string, unknown[]> = {
+                        user: [],
+                        session: [],
+                        account: [],
+                        verification: [],
+                        consent: [],
+                    }
+                    const authAccept = betterAuth({
+                        database: memoryAdapter(acceptTables),
+                        baseURL: 'http://localhost:3000',
+                        secret: 'oracle-signup-null-body-secret-more-32',
+                        logger: { disabled: true },
+                        plugins: [
+                            mods.pluginMod.consent({
+                                context: ({ body }) => {
+                                    if (body === undefined) nullBodyContextSawUndef = true
+                                    return {}
+                                },
+                                documents: { terms: { version: '1.0' } },
+                                signup: { mode: 'accept' },
+                            }),
+                        ],
+                    })
+                    const acceptCtx = await authAccept.$context
+                    const acceptHook = mods.signupMod.createSignupIntegration(
+                        {
+                            context: ({ body }) => {
+                                if (body === undefined) nullBodyContextSawUndef = true
+                                return {}
+                            },
+                            documents: { terms: { version: '1.0' } },
+                            signup: { mode: 'accept' },
+                        },
+                        mods.schemaMod.buildConsentConfig({ documents: { terms: { version: '1.0' } } }),
+                        mods.serviceMod.createConsentService(
+                            { documents: { terms: { version: '1.0' } } },
+                            mods.schemaMod.buildConsentConfig({ documents: { terms: { version: '1.0' } } }),
+                        ),
+                        { mode: 'accept' },
+                    )
+                    const nullBodyCall = await settled(async () => {
+                        if (acceptHook?.beforeHook) {
+                            const fn = acceptHook.beforeHook.handler as unknown as (input: unknown) => Promise<unknown>
+                            await runWithRequestState(new WeakMap(), () =>
+                                fn({ path: '/sign-up/email', headers: new Headers(), body: null, context: acceptCtx }),
+                            )
+                        }
+                        return 'ok'
+                    })
+
+                    observe('boundary', {
+                        omitMissingDocs,
+                        omitMissingCount: omitMissingDocs.length,
+                        acceptedAtExactBoundaryStatus: okRes.status,
+                        acceptedAtExactBoundaryDocs: (tables.consent as { document: string; version: string }[]).map(
+                            (r) => `${r.document}@${r.version}`,
+                        ),
+                        nullBodyAcceptStatus: 'returned' in nullBodyCall ? 200 : 500,
+                        nullBodyContextSawUndef,
+                        nullBodyConsentCount: acceptTables.consent!.length,
+                    })
+                } finally {
+                    vi.useRealTimers()
+                }
+                return
+            }
+
+            // scenario === 'request-state-als-isolation'
+            // A & B: createUser outside ALS (hasRequestState() === false) AND duplicate createUser inside accept.after
+            const tables: Record<string, unknown[]> = {
+                user: [],
+                session: [],
+                account: [],
+                verification: [],
+                consent: [],
+            }
+            let spawnedInsideAfter = false
+            let createNestedUser: ((email: string, name: string) => Promise<void>) | null = null
+            const auth = betterAuth({
+                database: memoryAdapter(tables),
+                baseURL: 'http://localhost:3000',
+                secret: 'oracle-signup-als-secret-more-than-32',
+                logger: { disabled: true },
+                emailAndPassword: {
+                    enabled: true,
+                    requireEmailVerification: true,
+                    password: {
+                        hash: async (p) => `plain:${p}`,
+                        verify: async ({ hash, password }) => hash === `plain:${password}`,
+                    },
+                },
+                plugins: [
+                    mods.pluginMod.consent({
+                        documents: { terms: { version: '1.0' } },
+                        signup: { mode: 'require' },
+                        hooks: {
+                            accept: {
+                                after: async () => {
+                                    if (!spawnedInsideAfter && createNestedUser) {
+                                        spawnedInsideAfter = true
+                                        await createNestedUser('nested@example.com', 'Nested User')
+                                    }
+                                },
+                            },
+                        },
+                    }),
+                ],
+            })
+            const authCtx = await auth.$context
+            createNestedUser = async (email, name) => {
+                await authCtx.internalAdapter.createUser({ email, name }, { method: 'test' })
+            }
+
+            // A: createUser completely outside Better Auth ALS (`hasRequestState() === false`)
+            const outsideCreateOutcome = await settled(() =>
+                authCtx.internalAdapter.createUser(
+                    { email: 'outside@example.com', name: 'Outside User' },
+                    { method: 'test' },
+                ),
+            )
+            const outsideAlsCreateUserConsentCount = tables.consent!.length
+
+            // B: signup creates user #1 AND accept.after creates nested user #2 inside same ALS request
+            await auth.api.signUpEmail({
+                body: {
+                    name: 'Primary User',
+                    email: 'primary@example.com',
+                    password: 'password1234',
+                    consent: [{ document: 'terms', version: '1.0' }],
+                } as unknown as NonNullable<Parameters<typeof auth.api.signUpEmail>[0]>['body'],
+            })
+            const nestedCreateUserNoDupConsentCount = tables.consent!.length
+
+            // C: Shared ALS across duplicate-synthetic signup + fresh accept-omitted signup
+            const sharedTables: Record<string, unknown[]> = {
+                user: [
+                    {
+                        id: 'dup_u1',
+                        email: 'dup@example.com',
+                        name: 'Dup',
+                        emailVerified: false,
+                        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+                        updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    },
+                ],
+                session: [],
+                account: [],
+                verification: [],
+                consent: [],
+            }
+            const sharedAuth = betterAuth({
+                database: memoryAdapter(sharedTables),
+                baseURL: 'http://localhost:3000',
+                secret: 'oracle-signup-shared-als-more-than-32',
+                logger: { disabled: true },
+                emailAndPassword: {
+                    enabled: true,
+                    requireEmailVerification: true,
+                    password: {
+                        hash: async (p) => `plain:${p}`,
+                        verify: async ({ hash, password }) => hash === `plain:${password}`,
+                    },
+                },
+                plugins: [
+                    mods.pluginMod.consent({
+                        documents: { terms: { version: '1.0', required: false, revocable: true } },
+                        signup: { mode: 'accept' },
+                    }),
+                ],
+            })
+            await runWithRequestState(new WeakMap(), async () => {
+                await sharedAuth.api.signUpEmail({
+                    body: {
+                        name: 'Dup',
+                        email: 'dup@example.com',
+                        password: 'password1234',
+                        consent: [{ document: 'terms', version: '1.0' }],
+                    } as unknown as NonNullable<Parameters<typeof sharedAuth.api.signUpEmail>[0]>['body'],
+                })
+                await sharedAuth.api.signUpEmail({
+                    body: {
+                        name: 'Fresh Omit',
+                        email: 'fresh-omit@example.com',
+                        password: 'password1234',
+                    },
+                })
+            })
+            const sharedAlsDupThenOmitConsentCount = sharedTables.consent!.length
+
+            // D: invoke beforeHook.handler directly outside ALS (`hasRequestState() === false`)
+            const sharedCtx = await sharedAuth.$context
+            const directRt = { documents: { terms: { version: '1.0', required: false, revocable: true } } }
+            const directCfg = mods.schemaMod.buildConsentConfig(directRt)
+            const directSvc = mods.serviceMod.createConsentService(directRt, directCfg)
+            const directSignup = mods.signupMod.createSignupIntegration(directRt, directCfg, directSvc, {
+                mode: 'accept',
+            })
+            const outsideHookOutcome = await settled(async () => {
+                if (hasRequestState && (await hasRequestState())) throw new Error('unexpected request state')
+                if (directSignup?.beforeHook) {
+                    const fn = directSignup.beforeHook.handler as unknown as (input: unknown) => Promise<unknown>
+                    await fn({ path: '/sign-up/email', headers: new Headers(), body: {}, context: sharedCtx })
+                }
+                return 'ok'
+            })
+
+            observe('boundary', {
+                outsideAlsCreateUserConsentCount,
+                outsideAlsCreateUserThrew: 'threw' in outsideCreateOutcome,
+                outsideAlsBeforeHookThrew: 'threw' in outsideHookOutcome,
+                nestedCreateUserNoDupConsentCount,
+                sharedAlsDupThenOmitConsentCount,
+            })
+        } catch (error) {
+            observe('boundary', { unexpectedError: errorClass(error) })
+        }
+    },
+    check: traceCheck('signup/boundaries-and-request-state'),
+    calibrations: [
+        {
+            name: 'outside-request createUser throws on missing ALS',
+            law: 'signup/boundaries-and-request-state',
+            history: { constructed: 'request-state-als-isolation' },
+            corrupt: (trace) =>
+                replaceAt(trace, 'boundary', (v) => ({
+                    ...(v as Record<string, unknown>),
+                    outsideAlsBeforeHookThrew: true,
+                })),
+        },
+        {
+            name: 'exact effectiveAt timestamp rejected as future',
+            law: 'signup/boundaries-and-request-state',
+            history: { constructed: 'releases-headers-time-boundaries' },
+            corrupt: (trace) =>
+                replaceAt(trace, 'boundary', (v) => ({
+                    ...(v as Record<string, unknown>),
+                    acceptedAtExactBoundaryStatus: 409,
+                })),
+        },
+    ],
+})
