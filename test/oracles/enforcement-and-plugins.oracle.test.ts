@@ -421,6 +421,7 @@ interface PluginAndHookHistory {
     readonly path: string
     readonly sessionKind: HookSessionKind
     readonly assertRejects: boolean
+    readonly serialMode: boolean | 'no-options' | 'no-database'
 }
 
 const pluginOrderArb = fc.shuffledSubarray(['consent', 'bearer', 'admin', 'unnamed'] as const, {
@@ -435,6 +436,7 @@ const pluginAndHookHistoryArb: fc.Arbitrary<PluginAndHookHistory> = fc.record({
     path: fc.constantFrom('/update-user', '/consent/status', '/get-session', '/billing/pay'),
     sessionKind: fc.constantFrom<HookSessionKind>('none', 'empty-id', 'valid'),
     assertRejects: fc.boolean(),
+    serialMode: fc.constantFrom<boolean | 'no-options' | 'no-database'>(false, true, 'no-options', 'no-database'),
 })
 
 function modelOrderAndHook(h: PluginAndHookHistory): readonly Entry[] {
@@ -473,6 +475,7 @@ function modelOrderAndHook(h: PluginAndHookHistory): readonly Entry[] {
                 sessionUserId: 'u_1',
                 reqHeader: 'trace-1',
                 headersCloned: true,
+                serial: h.serialMode === true,
             },
         ])
     }
@@ -517,6 +520,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     path: '/update-user',
                     sessionKind: 'valid',
                     assertRejects: true,
+                    serialMode: true,
                 }),
             },
             {
@@ -529,6 +533,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     path: '/update-user',
                     sessionKind: 'valid',
                     assertRejects: false,
+                    serialMode: false,
                 }),
             },
             {
@@ -541,6 +546,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     path: '/update-user',
                     sessionKind: 'none',
                     assertRejects: true,
+                    serialMode: 'no-options',
                 }),
             },
             {
@@ -553,6 +559,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     path: '/update-user',
                     sessionKind: 'empty-id',
                     assertRejects: true,
+                    serialMode: false,
                 }),
             },
             {
@@ -565,6 +572,33 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     path: '/update-user',
                     sessionKind: 'empty-id',
                     assertRejects: true,
+                    serialMode: false,
+                }),
+            },
+            {
+                name: 'hook-allowed-no-options',
+                enters: ['valid-order', 'hook-allowed'],
+                build: () => ({
+                    pluginsUndefined: false,
+                    pluginOrder: ['bearer', 'consent'],
+                    enforceMode: 'enabled',
+                    path: '/update-user',
+                    sessionKind: 'valid',
+                    assertRejects: false,
+                    serialMode: 'no-options',
+                }),
+            },
+            {
+                name: 'hook-allowed-no-database',
+                enters: ['valid-order', 'hook-allowed'],
+                build: () => ({
+                    pluginsUndefined: false,
+                    pluginOrder: ['bearer', 'consent'],
+                    enforceMode: 'enabled',
+                    path: '/update-user',
+                    sessionKind: 'valid',
+                    assertRejects: false,
+                    serialMode: 'no-database',
                 }),
             },
             {
@@ -577,6 +611,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     path: '/update-user',
                     sessionKind: 'valid',
                     assertRejects: true,
+                    serialMode: false,
                 }),
             },
         ],
@@ -632,6 +667,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                         sessionUserId: input.session?.session.userId ?? null,
                         reqHeader: input.headers instanceof Headers ? input.headers.get('x-req') : '__MISSING__',
                         headersCloned: input.headers instanceof Headers && input.headers !== reqHeaders,
+                        serial: record.serial,
                     }
                     if (h.assertRejects) {
                         throw new APIError('FORBIDDEN', {
@@ -672,6 +708,11 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     adapter: db.adapter,
                     session,
                     getSessionFromCtx: async () => session,
+                    ...(h.serialMode === 'no-options'
+                        ? {}
+                        : h.serialMode === 'no-database'
+                          ? { options: { advanced: {} } }
+                          : { options: h.serialMode ? { advanced: { database: { generateId: 'serial' } } } : {} }),
                 },
             } as unknown as Parameters<typeof createdHook.handler>[0])
             return null

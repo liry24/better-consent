@@ -223,6 +223,14 @@ const listReleasesSchema = z.strictObject({
     cursor: z.string().min(1).max(1024).optional(),
 })
 
+function isSerialId(ctx: {
+    context: {
+        options?: { advanced?: { database?: { generateId?: unknown } | undefined } | undefined } | undefined
+    }
+}): boolean {
+    return ctx.context.options?.advanced?.database?.generateId === 'serial'
+}
+
 export function consent<
     const TDoc extends string,
     TContext = undefined,
@@ -255,6 +263,7 @@ export function consent<
                     user: session?.user ?? null,
                     session: session ?? null,
                     headers,
+                    serial: isSerialId(ctx),
                 })
                 return respond(ctx, status as ConsentStatus<TDoc>)
             },
@@ -277,6 +286,8 @@ export function consent<
                     session,
                     new Headers(ctx.headers),
                     ctx.body,
+                    new Date(),
+                    isSerialId(ctx),
                 )
                 return respond(ctx, result as ConsentAcceptResult<TDoc, F, TUserId>, { isMutation: true })
             },
@@ -299,6 +310,8 @@ export function consent<
                     session,
                     new Headers(ctx.headers),
                     ctx.body,
+                    new Date(),
+                    isSerialId(ctx),
                 )
                 return respond(ctx, result as ConsentRevokeResult<TDoc, F, TUserId>, { isMutation: true })
             },
@@ -341,6 +354,7 @@ export function consent<
                     scope: body.scope,
                     scopes: body.scopes,
                     includeGracePeriod: body.includeGracePeriod,
+                    serial: isSerialId(ctx),
                 })) as ConsentStatus<TDoc>
                 return result
             },
@@ -374,6 +388,7 @@ export function consent<
                         headers,
                         context: body.context,
                         hasExplicitContext,
+                        serial: isSerialId(ctx),
                     },
                     now,
                 )
@@ -390,7 +405,7 @@ export function consent<
                 (await service.listUserConsents(
                     ctx.context.adapter,
                     ctx.body,
-                    ctx.context.options.advanced?.database?.generateId === 'serial',
+                    isSerialId(ctx),
                 )) as ListUserConsentsResult<F, TDoc, TUserId>,
         ),
         transferUserConsents: createAuthEndpoint.serverOnly(
@@ -404,6 +419,7 @@ export function consent<
                     toUserId: ctx.body.toUserId,
                     headers: new Headers(ctx.headers),
                     documents: ctx.body.documents,
+                    serial: isSerialId(ctx),
                 })) as TransferUserConsentsResult<F, TDoc, TUserId>,
         ),
     }
@@ -432,7 +448,7 @@ export function consent<
                     ctx.context.adapter,
                     config.releaseFields,
                     ctx.body,
-                    ctx.context.options.advanced?.database?.generateId === 'serial',
+                    isSerialId(ctx),
                 )) as ListConsentReleasesResult<RF, TDoc>,
         ),
     }

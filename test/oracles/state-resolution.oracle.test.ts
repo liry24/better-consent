@@ -96,6 +96,8 @@ interface DocSpec {
     readonly scopes: readonly string[]
 }
 
+type EventIdTag = 'index' | 'num-9' | 'num-10' | 'none'
+
 interface EventSpec {
     readonly document: (typeof DOC_IDS)[number]
     readonly version: (typeof VERSIONS)[number]
@@ -103,6 +105,7 @@ interface EventSpec {
     readonly variant: string | null
     readonly revision: string | null
     readonly createdAtMs: number
+    readonly idTag: EventIdTag
 }
 
 interface StateHistory {
@@ -111,6 +114,7 @@ interface StateHistory {
     readonly nowMs: number
     readonly legacyMs: number | null | 'invalid'
     readonly legacyMode: 'single' | 'map'
+    readonly serialTie: boolean
 }
 
 const docSpecArb = (id: (typeof DOC_IDS)[number]): fc.Arbitrary<DocSpec> =>
@@ -135,6 +139,12 @@ const eventSpecArb: fc.Arbitrary<EventSpec> = fc.record({
     variant: weighted([2, fc.constant<string | null>(null)], [3, fc.constantFrom<string | null>(...VARIANTS)]),
     revision: weighted([2, fc.constant<string | null>(null)], [3, fc.constantFrom<string | null>(...REVISIONS)]),
     createdAtMs: fc.integer({ min: 1000, max: 6000 }),
+    idTag: weighted(
+        [3, fc.constant<EventIdTag>('index')],
+        [2, fc.constant<EventIdTag>('num-9')],
+        [2, fc.constant<EventIdTag>('num-10')],
+        [1, fc.constant<EventIdTag>('none')],
+    ),
 })
 
 const stateHistoryArb: fc.Arbitrary<StateHistory> = fc.record({
@@ -147,6 +157,7 @@ const stateHistoryArb: fc.Arbitrary<StateHistory> = fc.record({
         [1, fc.constant<number | null | 'invalid'>('invalid')],
     ),
     legacyMode: fc.constantFrom<'single' | 'map'>('single', 'map'),
+    serialTie: fc.boolean(),
 })
 
 function normalizeDoc(spec: DocSpec): EvaluatedDocumentState {
@@ -178,16 +189,42 @@ function modelLegacyForDoc(history: StateHistory, docId: string): number | null 
     return typeof history.legacyMs === 'number' && Number.isFinite(history.legacyMs) ? history.legacyMs : null
 }
 
+function resolveModelEventId(event: EventSpec, index: number): string | undefined {
+    if (event.idTag === 'index') return `ev_${index}`
+    if (event.idTag === 'num-9') return '9'
+    if (event.idTag === 'num-10') return '10'
+    return undefined
+}
+
+function compareModelEventId(a: string, b: string, serial: boolean): number {
+    if (serial) {
+        const isUint = /^(?:0|[1-9]\d*)$/u
+        if (isUint.test(a) && isUint.test(b)) {
+            if (a.length !== b.length) return a.length - b.length
+        }
+    }
+    return a < b ? -1 : a > b ? 1 : 0
+}
+
 function modelEvaluateStatus(history: StateHistory): readonly Entry[] {
     const latestMap = new Map<string, { event: EventSpec; index: number }>()
     for (let index = 0; index < history.events.length; index++) {
         const event = history.events[index]!
         const prev = latestMap.get(event.document)
-        if (
-            !prev ||
-            event.createdAtMs > prev.event.createdAtMs ||
-            (event.createdAtMs === prev.event.createdAtMs && index > prev.index)
-        ) {
+        let isLater = !prev
+        if (prev) {
+            if (event.createdAtMs !== prev.event.createdAtMs) {
+                isLater = event.createdAtMs > prev.event.createdAtMs
+            } else {
+                const candId = resolveModelEventId(event, index)
+                const prevId = resolveModelEventId(prev.event, prev.index)
+                isLater =
+                    candId !== undefined && prevId !== undefined
+                        ? compareModelEventId(candId, prevId, history.serialTie) >= 0
+                        : true
+            }
+        }
+        if (isLater) {
             latestMap.set(event.document, { event, index })
         }
     }
@@ -323,6 +360,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     nowMs: 3000,
                     legacyMs: null,
                     legacyMode: 'single',
+                    serialTie: false,
                 }),
             },
             {
@@ -339,6 +377,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     nowMs: 5000,
                     legacyMs: 2000,
                     legacyMode: 'single',
+                    serialTie: false,
                 }),
             },
             {
@@ -381,6 +420,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     nowMs: 5000,
                     legacyMs: 2000,
                     legacyMode: 'map',
+                    serialTie: false,
                 }),
             },
             {
@@ -408,11 +448,13 @@ oracleProperty<StateHistory, readonly Entry[]>({
                             variant: null,
                             revision: null,
                             createdAtMs: 1500,
+                            idTag: 'index',
                         },
                     ],
                     nowMs: 5000,
                     legacyMs: 4000,
                     legacyMode: 'single',
+                    serialTie: false,
                 }),
             },
             {
@@ -447,14 +489,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
                             variant: null,
                             revision: null,
                             createdAtMs: 2000,
-                        },
-                        {
-                            document: 'privacy',
-                            version: 'v2',
-                            action: 'accept',
-                            variant: null,
-                            revision: null,
-                            createdAtMs: 2000,
+                            idTag: 'none',
                         },
                         {
                             document: 'privacy',
@@ -463,11 +498,90 @@ oracleProperty<StateHistory, readonly Entry[]>({
                             variant: null,
                             revision: null,
                             createdAtMs: 2000,
+                            idTag: 'num-10',
+                        },
+                        {
+                            document: 'privacy',
+                            version: 'v2',
+                            action: 'accept',
+                            variant: null,
+                            revision: null,
+                            createdAtMs: 2000,
+                            idTag: 'num-9',
                         },
                     ],
                     nowMs: 3000,
                     legacyMs: null,
                     legacyMode: 'single',
+                    serialTie: true,
+                }),
+            },
+            {
+                name: 'same-ts-missing-id-ties',
+                enters: ['same-ts-tie-break'],
+                build: (base) => ({
+                    ...base,
+                    docs: [
+                        {
+                            ...base.docs[0],
+                            required: true,
+                            applicable: true,
+                            version: 'v1',
+                            effectiveAtMs: 1000,
+                            enforceAtMs: 1000,
+                        },
+                        base.docs[1],
+                        {
+                            ...base.docs[2],
+                            required: false,
+                            applicable: true,
+                            version: 'v1',
+                            effectiveAtMs: 1000,
+                            enforceAtMs: 1000,
+                        },
+                    ],
+                    events: [
+                        {
+                            document: 'terms',
+                            version: 'v1',
+                            action: 'accept',
+                            variant: null,
+                            revision: null,
+                            createdAtMs: 2000,
+                            idTag: 'none',
+                        },
+                        {
+                            document: 'terms',
+                            version: 'v1',
+                            action: 'revoke',
+                            variant: null,
+                            revision: null,
+                            createdAtMs: 2000,
+                            idTag: 'none',
+                        },
+                        {
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'accept',
+                            variant: null,
+                            revision: null,
+                            createdAtMs: 2000,
+                            idTag: 'index',
+                        },
+                        {
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'revoke',
+                            variant: null,
+                            revision: null,
+                            createdAtMs: 2000,
+                            idTag: 'none',
+                        },
+                    ],
+                    nowMs: 3000,
+                    legacyMs: null,
+                    legacyMode: 'single',
+                    serialTie: false,
                 }),
             },
             {
@@ -491,6 +605,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     nowMs: 3000,
                     legacyMs: 'invalid',
                     legacyMode: 'single',
+                    serialTie: false,
                 }),
             },
         ],
@@ -550,16 +665,19 @@ oracleProperty<StateHistory, readonly Entry[]>({
         const service = await loadService(observe)
         if (!service) return
         const docs = history.docs.map(normalizeDoc)
-        const events = history.events.map((ev, index) => ({
-            id: `ev_${index}`,
-            userId: 'u_1',
-            document: ev.document,
-            version: ev.version,
-            action: ev.action,
-            variant: ev.variant,
-            revision: ev.revision,
-            createdAt: new Date(ev.createdAtMs),
-        }))
+        const events = history.events.map((ev, index) => {
+            const evId = resolveModelEventId(ev, index)
+            return {
+                ...(evId !== undefined ? { id: evId } : {}),
+                userId: 'u_1',
+                document: ev.document,
+                version: ev.version,
+                action: ev.action,
+                variant: ev.variant,
+                revision: ev.revision,
+                createdAt: new Date(ev.createdAtMs),
+            }
+        })
         const legacyDate =
             history.legacyMs === null
                 ? null
@@ -573,8 +691,18 @@ oracleProperty<StateHistory, readonly Entry[]>({
                       ['privacy', legacyDate],
                   ])
                 : legacyDate
-        const result = service.evaluateConsentStatus(docs, events, new Date(history.nowMs), legacyInput)
-        observe('status', serializeValue(result))
+        try {
+            const result = service.evaluateConsentStatus(
+                docs,
+                events,
+                new Date(history.nowMs),
+                legacyInput,
+                history.serialTie ? { serial: true } : undefined,
+            )
+            observe('status', serializeValue(result))
+        } catch (err) {
+            observe('status', { threw: errorClass(err) })
+        }
     },
     check: traceCheck('service/state-resolution'),
     calibrations: [

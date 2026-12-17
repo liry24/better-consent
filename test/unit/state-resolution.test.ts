@@ -1,9 +1,13 @@
 import { APIError } from 'better-auth/api'
 import { describe, expect, it } from 'vitest'
 
-import { evaluateConsentStatus, resolveRevisionAndVariant } from '../../packages/better-consent/src/service'
+import {
+    evaluateConsentStatus,
+    resolveRevisionAndVariant,
+    toLedgerEvents,
+} from '../../packages/better-consent/src/service'
 import type { ConsentLedgerEvent } from '../../packages/better-consent/src/service'
-import type { EvaluatedDocumentState } from '../../packages/better-consent/src/types'
+import type { EvaluatedDocumentState, StoredConsentRecord } from '../../packages/better-consent/src/types'
 
 function makeDoc(overrides: Partial<EvaluatedDocumentState> = {}): EvaluatedDocumentState {
     return {
@@ -170,6 +174,46 @@ describe('consent state resolution & revision matching', () => {
         )
         expect(oldAccept.documents[0]?.accepted).toBe(false)
         expect(oldAccept.documents[0]?.acceptedVersion).toBe('2026-01')
+
+        // Reverse-ordered same-ms events with serial numeric IDs 10 vs 9 resolve deterministically via id tiebreak
+        const reversedSerial = evaluateConsentStatus(
+            docs,
+            [
+                makeEvent({ id: '10', version: '2026-02', action: 'revoke', createdAt: ts }),
+                makeEvent({ id: '9', version: '2026-02', action: 'accept', createdAt: ts }),
+            ],
+            new Date('2026-02-02T00:00:00.000Z'),
+            null,
+            { serial: true },
+        )
+        expect(reversedSerial.documents[0]?.accepted).toBe(false)
+        expect(reversedSerial.documents[0]?.lastAction).toBe('revoke')
+
+        // Without serial flag, UTF-8 ordering picks '9' > '10'
+        const reversedUtf8 = evaluateConsentStatus(
+            docs,
+            [
+                makeEvent({ id: '10', version: '2026-02', action: 'revoke', createdAt: ts }),
+                makeEvent({ id: '9', version: '2026-02', action: 'accept', createdAt: ts }),
+            ],
+            new Date('2026-02-02T00:00:00.000Z'),
+        )
+        expect(reversedUtf8.documents[0]?.accepted).toBe(true)
+
+        // toLedgerEvents retains row id
+        const ledger = toLedgerEvents([
+            {
+                id: 'row_42',
+                userId: 'u_1',
+                document: 'terms',
+                version: '2026-02',
+                action: 'accept',
+                variant: null,
+                revision: null,
+                createdAt: ts,
+            } satisfies StoredConsentRecord,
+        ])
+        expect(ledger[0]?.id).toBe('row_42')
     })
 
     it('enforces single revision and multi-variant revisions maps strictly', () => {

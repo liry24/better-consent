@@ -107,6 +107,7 @@ export function createEnforceHook(
                 user: ConsentUser | null
                 session: ConsentSession
                 headers: Headers
+                serial?: boolean | undefined
             },
         ) => Promise<unknown>
     },
@@ -122,6 +123,7 @@ export function createEnforceHook(
                 user: session.user,
                 session,
                 headers: new Headers(ctx.headers),
+                serial: ctx.context.options?.advanced?.database?.generateId === 'serial',
             })
         }),
     }

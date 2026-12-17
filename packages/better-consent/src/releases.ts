@@ -166,6 +166,7 @@ export async function resolveReleasesFromDb(
     adapter: DBAdapter,
     documentIds: readonly string[],
     now: Date,
+    serial = false,
 ): Promise<Map<string, ConsentNormalizedReleasesMap>> {
     const rows: StoredConsentReleaseRecord[] = []
     try {
@@ -229,10 +230,10 @@ export async function resolveReleasesFromDb(
         const entries = grouped.get(docId) ?? []
         const activeList = entries
             .filter((entry) => entry.effectiveAt.getTime() <= nowMs)
-            .toSorted((a, b) => compareReleaseOrder(b, a))
+            .toSorted((a, b) => compareReleaseOrder(b, a, serial))
         const upcomingList = entries
             .filter((entry) => entry.effectiveAt.getTime() > nowMs)
-            .toSorted(compareReleaseOrder)
+            .toSorted((a, b) => compareReleaseOrder(a, b, serial))
 
         const topActive = activeList[0]
         const nextUpcoming = upcomingList[0]
@@ -265,11 +266,12 @@ export async function resolveReleasesFromDb(
 function compareReleaseOrder(
     a: { effectiveAt: Date; createdAt: Date; id: string },
     b: { effectiveAt: Date; createdAt: Date; id: string },
+    serial: boolean,
 ): number {
     return (
         a.effectiveAt.getTime() - b.effectiveAt.getTime() ||
         a.createdAt.getTime() - b.createdAt.getTime() ||
-        compareUtf8(a.id, b.id)
+        compareId(a.id, b.id, serial)
     )
 }
 

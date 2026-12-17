@@ -37,16 +37,27 @@ export interface ConsentLedgerEvent {
     createdAt: Date
 }
 
+function isLaterEvent(candidate: ConsentLedgerEvent, existing: ConsentLedgerEvent, serial: boolean): boolean {
+    const candMs = candidate.createdAt.getTime()
+    const existMs = existing.createdAt.getTime()
+    if (candMs === existMs && candidate.id !== undefined && existing.id !== undefined) {
+        return compareId(candidate.id, existing.id, serial) >= 0
+    }
+    return candMs >= existMs
+}
+
 export function evaluateConsentStatus(
     documents: readonly EvaluatedDocumentState[],
     events: readonly ConsentLedgerEvent[],
     now: Date,
     legacyAcceptedAt: Date | null | ReadonlyMap<string, Date | null> = null,
+    options?: { serial?: boolean | undefined },
 ): ConsentStatus {
+    const serial = Boolean(options?.serial)
     const latestByDoc = new Map<string, ConsentLedgerEvent>()
     for (const event of events) {
         const existing = latestByDoc.get(event.document)
-        if (!existing || event.createdAt.getTime() >= existing.createdAt.getTime()) {
+        if (!existing || isLaterEvent(event, existing, serial)) {
             latestByDoc.set(event.document, event)
         }
     }
@@ -143,7 +154,11 @@ export function evaluateConsentStatus(
     }
 }
 
-export async function loadUserConsentRows(adapter: DBAdapter, userId: string): Promise<StoredConsentRecord[]> {
+export async function loadUserConsentRows(
+    adapter: DBAdapter,
+    userId: string,
+    serial = false,
+): Promise<StoredConsentRecord[]> {
     const rows: StoredConsentRecord[] = []
     let cursor: string | undefined
     for (let page = 0; page < 200; page++) {
@@ -164,12 +179,13 @@ export async function loadUserConsentRows(adapter: DBAdapter, userId: string): P
     return rows.toSorted(
         (a, b) =>
             toDate(a.createdAt, 'consent createdAt').getTime() - toDate(b.createdAt, 'consent createdAt').getTime() ||
-            compareId(a.id, b.id, false),
+            compareId(a.id, b.id, serial),
     )
 }
 
 export function toLedgerEvents(rows: readonly StoredConsentRecord[]): ConsentLedgerEvent[] {
     return rows.map((row) => ({
+        id: row.id,
         document: row.document,
         version: row.version,
         action: row.action,
@@ -184,8 +200,8 @@ function nextMonotonicTimestamp(prev: Date | undefined, baseTime: Date): Date {
     return prev && prev.getTime() >= baseMs ? new Date(prev.getTime() + 1) : baseTime
 }
 
-function transferSignature(row: StoredConsentRecord): string {
-    return `${row.document}\u0000${row.version}\u0000${row.action}\u0000${row.variant ?? ''}\u0000${row.revision ?? ''}\u0000${toDate(row.createdAt).getTime()}`
+function transferSignatureWithDate(row: StoredConsentRecord, createdAt: Date): string {
+    return `${row.document}\u0000${row.version}\u0000${row.action}\u0000${row.variant ?? ''}\u0000${row.revision ?? ''}\u0000${createdAt.getTime()}`
 }
 
 function asValidDate(value: unknown): Date | null {
@@ -346,6 +362,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             headers: Headers
             context?: unknown
             hasExplicitContext?: boolean | undefined
+            serial?: boolean | undefined
         },
         now = new Date(),
     ): Promise<{
@@ -355,6 +372,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         context: unknown
         legacyAt: Date | null | ReadonlyMap<string, Date | null>
     }> {
+        const serial = Boolean(actor.serial)
         const context = actor.hasExplicitContext
             ? actor.context
             : await resolveUserContext(options.context, {
@@ -362,8 +380,8 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                   session: actor.session,
                   headers: actor.headers,
               })
-        const evaluatedDocs = await resolveDocuments({ adapter, context, headers: actor.headers, now })
-        const rows = actor.userId ? await loadUserConsentRows(adapter, actor.userId) : []
+        const evaluatedDocs = await resolveDocuments({ adapter, context, headers: actor.headers, now, serial })
+        const rows = actor.userId ? await loadUserConsentRows(adapter, actor.userId, serial) : []
         const events = toLedgerEvents(rows)
         const legacyAt = actor.userId
             ? await resolveLegacyDates(options.legacyAcceptedAt, evaluatedDocs, {
@@ -374,7 +392,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                   headers: actor.headers,
               })
             : null
-        const status = evaluateConsentStatus(evaluatedDocs, events, now, legacyAt)
+        const status = evaluateConsentStatus(evaluatedDocs, events, now, legacyAt, { serial })
         return { status, evaluatedDocs, events, context, legacyAt }
     }
 
@@ -446,6 +464,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         currentStatus: ConsentStatus
         planned: PlannedConsentWrite[]
         hooksConfig: NonNullable<ConsentRuntimeOptions['hooks']>[ConsentAction] | undefined
+        serial: boolean
     }): Promise<ConsentAcceptResult<string, ConsentFields<unknown>, string | null>> {
         if (params.planned.length === 0) {
             return {
@@ -490,7 +509,9 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         }
 
         const allEvents = [...params.events, ...toLedgerEvents(insertedRows)]
-        const nextStatus = evaluateConsentStatus(params.evaluatedDocs, allEvents, params.now, params.legacyAt)
+        const nextStatus = evaluateConsentStatus(params.evaluatedDocs, allEvents, params.now, params.legacyAt, {
+            serial: params.serial,
+        })
         const records = await Promise.all(insertedRows.map((row) => presentConsentRecord(config.consentFields, row)))
 
         const hooks = await runAfterHook(
@@ -527,6 +548,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         headers: Headers,
         body: ConsentAcceptBody<string, ConsentFields<unknown>>,
         now = new Date(),
+        serial = false,
     ): Promise<ConsentAcceptResult<string, ConsentFields<unknown>, string | null>> {
         assertBatchNotImpersonated(session)
         assertBatchDocuments(body.documents)
@@ -537,7 +559,11 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             events,
             context,
             legacyAt,
-        } = await getStatusForActor(adapter, { userId: session.user.id, user: session.user, session, headers }, now)
+        } = await getStatusForActor(
+            adapter,
+            { userId: session.user.id, user: session.user, session, headers, serial },
+            now,
+        )
         const docById = new Map(evaluatedDocs.map((d) => [d.id, d]))
         const statusById = new Map(currentStatus.documents.map((s) => [s.document, s]))
         const planned: PlannedConsentWrite[] = []
@@ -605,6 +631,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             currentStatus,
             planned,
             hooksConfig: options.hooks?.accept,
+            serial,
         })
     }
 
@@ -615,6 +642,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         headers: Headers,
         body: ConsentRevokeBody<string, ConsentFields<unknown>>,
         now = new Date(),
+        serial = false,
     ): Promise<ConsentRevokeResult<string, ConsentFields<unknown>, string | null>> {
         assertBatchNotImpersonated(session)
         assertBatchDocuments(body.documents)
@@ -625,7 +653,11 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             events,
             context,
             legacyAt,
-        } = await getStatusForActor(adapter, { userId: session.user.id, user: session.user, session, headers }, now)
+        } = await getStatusForActor(
+            adapter,
+            { userId: session.user.id, user: session.user, session, headers, serial },
+            now,
+        )
         const docById = new Map(evaluatedDocs.map((d) => [d.id, d]))
         const statusById = new Map(currentStatus.documents.map((s) => [s.document, s]))
         const planned: PlannedConsentWrite[] = []
@@ -687,6 +719,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             currentStatus,
             planned,
             hooksConfig: options.hooks?.revoke,
+            serial,
         })
     }
 
@@ -703,6 +736,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             scope?: string | undefined
             scopes?: readonly string[] | undefined
             includeGracePeriod?: boolean | undefined
+            serial?: boolean | undefined
         },
         now = new Date(),
     ): Promise<ConsentStatus> {
@@ -796,6 +830,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             toUserId: string
             headers: Headers
             documents?: readonly string[] | undefined
+            serial?: boolean | undefined
         },
     ): Promise<{
         records: ConsentRecord<ConsentFields<unknown>, string, string | null>[]
@@ -817,7 +852,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             return { records: [], transferred: 0, hooks: { status: 'skipped', failed: [] } }
         }
 
-        const sourceRows = (await loadUserConsentRows(adapter, input.fromUserId)).filter(
+        const sourceRows = (await loadUserConsentRows(adapter, input.fromUserId, Boolean(input.serial))).filter(
             (row) => !filterSet || filterSet.has(row.document),
         )
         if (sourceRows.length === 0) {
@@ -825,13 +860,24 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         }
 
         const targetRows = await loadUserConsentRows(adapter, input.toUserId)
-        const existingSignatures = new Set(targetRows.map(transferSignature))
+        const existingSignatures = new Set(
+            targetRows.map((row) => transferSignatureWithDate(row, toDate(row.createdAt))),
+        )
+        const seenSourceSignatures = new Set<string>()
+        const prevSourceTsByDoc = new Map<string, Date>()
 
         const inserted: StoredConsentRecord[] = []
         for (const row of sourceRows) {
-            const sig = transferSignature(row)
-            if (existingSignatures.has(sig)) continue
-            existingSignatures.add(sig)
+            const rawCreatedAt = toDate(row.createdAt, 'consent createdAt')
+            const rawSig = transferSignatureWithDate(row, rawCreatedAt)
+            if (seenSourceSignatures.has(rawSig)) continue
+            seenSourceSignatures.add(rawSig)
+
+            const effectiveCreatedAt = nextMonotonicTimestamp(prevSourceTsByDoc.get(row.document), rawCreatedAt)
+            prevSourceTsByDoc.set(row.document, effectiveCreatedAt)
+
+            const effectiveSig = transferSignatureWithDate(row, effectiveCreatedAt)
+            if (existingSignatures.has(rawSig) || existingSignatures.has(effectiveSig)) continue
 
             const customData: Record<string, unknown> = {}
             for (const [key] of Object.entries(config.consentFields)) {
@@ -848,7 +894,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                     action: row.action,
                     variant: row.variant ?? null,
                     revision: row.revision ?? null,
-                    createdAt: toDate(row.createdAt, 'consent createdAt'),
+                    createdAt: effectiveCreatedAt,
                 },
             })
             inserted.push(created)
