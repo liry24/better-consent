@@ -1309,6 +1309,7 @@ type SignupBoundaryHistory =
     | {
           readonly op: 'release-boundary'
           readonly atExactBoundary: boolean
+          readonly useSerialIds: boolean
           readonly dynHeaderVer: '1.0' | '2.5'
           readonly includeDynHeader: boolean
           readonly attemptOmitFirst: boolean
@@ -1371,7 +1372,7 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
         ]
     }
     if (h.op === 'release-boundary') {
-        const managedVer = h.atExactBoundary ? '2.0' : '1.0'
+        const managedVer = h.atExactBoundary ? (h.useSerialIds ? '2.0' : '1.5') : '1.0'
         const expectedDocs = [`managedDoc@${managedVer}`, 'pastDoc@1.0']
         if (h.includeDynHeader) expectedDocs.push(`dynHeaderDoc@${h.dynHeaderVer}`)
         return [
@@ -1419,6 +1420,7 @@ const signupBoundaryArb: fc.Arbitrary<SignupBoundaryHistory> = weighted(
         fc.record({
             op: fc.constant('release-boundary' as const),
             atExactBoundary: fc.boolean(),
+            useSerialIds: fc.boolean(),
             dynHeaderVer: fc.constantFrom<'1.0' | '2.5'>('1.0', '2.5'),
             includeDynHeader: fc.boolean(),
             attemptOmitFirst: fc.boolean(),
@@ -1513,10 +1515,24 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                 build: () => ({
                     op: 'release-boundary',
                     atExactBoundary: true,
+                    useSerialIds: true,
                     dynHeaderVer: '2.5',
                     includeDynHeader: true,
                     attemptOmitFirst: true,
                     runNullBodyAccept: true,
+                }),
+            },
+            {
+                name: 'exact-release-utf8-tie',
+                enters: ['release-exact-effective-at'],
+                build: () => ({
+                    op: 'release-boundary',
+                    atExactBoundary: true,
+                    useSerialIds: false,
+                    dynHeaderVer: '1.0',
+                    includeDynHeader: false,
+                    attemptOmitFirst: false,
+                    runNullBodyAccept: false,
                 }),
             },
             {
@@ -1638,7 +1654,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                 const preReleaseNow = new Date('2026-05-15T00:00:00.000Z')
                 const pastDate = new Date('2026-05-01T00:00:00.000Z')
                 const simNow = h.atExactBoundary ? exactNow : preReleaseNow
-                const managedVer = h.atExactBoundary ? '2.0' : '1.0'
+                const managedVer = h.atExactBoundary ? (h.useSerialIds ? '2.0' : '1.5') : '1.0'
                 vi.useFakeTimers({ toFake: ['Date'] })
                 vi.setSystemTime(simNow)
                 try {
@@ -1650,7 +1666,17 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                         consent: [],
                         consentRelease: [
                             {
-                                id: 'rel1',
+                                id: '9',
+                                document: 'managedDoc',
+                                version: '1.5',
+                                revision: null,
+                                revisions: null,
+                                effectiveAt: exactNow,
+                                enforceAt: null,
+                                createdAt: pastDate,
+                            },
+                            {
+                                id: '10',
                                 document: 'managedDoc',
                                 version: '2.0',
                                 revision: null,
@@ -1666,7 +1692,11 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                         baseURL: 'http://localhost:3000',
                         secret: 'oracle-signup-releases-secret-more-32',
                         logger: { disabled: true },
-                        advanced: { disableOriginCheck: false, disableCSRFCheck: false },
+                        advanced: {
+                            disableOriginCheck: false,
+                            disableCSRFCheck: false,
+                            ...(h.useSerialIds ? { database: { generateId: 'serial' } } : {}),
+                        },
                         emailAndPassword: {
                             enabled: true,
                             password: {
@@ -1801,6 +1831,22 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                                         headers: new Headers(),
                                         body: null,
                                         context: acceptCtx,
+                                    }),
+                                )
+                                await runWithRequestState(new WeakMap(), () =>
+                                    fn({
+                                        path: '/sign-up/email',
+                                        headers: new Headers(),
+                                        body: null,
+                                        context: { ...acceptCtx, options: {} },
+                                    }),
+                                )
+                                await runWithRequestState(new WeakMap(), () =>
+                                    fn({
+                                        path: '/sign-up/email',
+                                        headers: new Headers(),
+                                        body: null,
+                                        context: { ...acceptCtx, options: undefined },
                                     }),
                                 )
                             }

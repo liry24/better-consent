@@ -182,6 +182,27 @@ function summarizeRecord(rec: ConsentRecord<ConsentFields<unknown>, string, stri
     }
 }
 
+function mkSess(uid: string) {
+    return {
+        session: {
+            id: `${uid}_sess`,
+            userId: uid,
+            expiresAt: new Date(100_000),
+            createdAt: new Date(1000),
+            updatedAt: new Date(1000),
+            token: `t_${uid}`,
+        },
+        user: {
+            id: uid,
+            createdAt: new Date(1000),
+            updatedAt: new Date(1000),
+            email: `${uid}@test`,
+            emailVerified: false,
+            name: uid,
+        },
+    }
+}
+
 function makeLoadMockRow(id: string, createdAtMs: number) {
     return {
         id,
@@ -2349,7 +2370,7 @@ function modelTransferEdges(kind: TransferEdgeKind): readonly Entry[] {
                             document: 'terms',
                             variant: 'fr',
                             revision: 'r1',
-                            createdAtMs: 1000,
+                            createdAtMs: 1001,
                             hasTag: false,
                             hasNote: false,
                             hasSecret: false,
@@ -2380,6 +2401,29 @@ function modelTransferEdges(kind: TransferEdgeKind): readonly Entry[] {
             'transferSecondRunAllExisting',
             { returned: { transferred: 0, hooks: { status: 'skipped', failed: [] }, afterHookCountAfterSecondRun: 1 } },
         ],
+        [
+            'transferSameMsSerialAndReverseRandomTarget',
+            {
+                returned: {
+                    firstTransferred: 2,
+                    targetAcceptedAfterTransfer: false,
+                    targetLastActionAfterTransfer: 'revoke',
+                    targetCreatedAtMs: [4000, 4001],
+                    secondTransferred: 0,
+                    srcAcceptBatchMktRevoked: false,
+                    srcRevokeBatchMktRevoked: false,
+                    utf8DefaultAcceptChanged: false,
+                    serialAcceptChanged: true,
+                    utf8DefaultRevokeChanged: true,
+                    serialRevokeChanged: true,
+                    relSerialVersion: 'v10',
+                    relSerialLastAction: 'revoke',
+                    relUtf8Version: 'v9',
+                    relUtf8LastAction: 'accept',
+                    toLedgerEventIds: ['10', '9'],
+                },
+            },
+        ],
     ]
 }
 
@@ -2409,7 +2453,7 @@ function modelLoadRows(kind: LoadRowsKind): readonly Entry[] {
     if (kind === 'tail-empty') return [['tailEmptyIdStops', { returned: { calls: 1, total: 500 } }]]
     if (kind === 'stuck-cursor') return [['stuckCursorStops', { returned: { calls: 2, total: 1000 } }]]
     if (kind === 'cap-200') return [['cap200PagesStops', { returned: { calls: 200, total: 100_000 } }]]
-    return [['equalCreatedAtUtf8Tiebreak', { returned: ['3', '10', '2'] }]]
+    return [['equalCreatedAtUtf8Tiebreak', { returned: { utf8: ['3', '10', '2'], serial: ['3', '2', '10'] } }]]
 }
 
 function modelServiceBoundary(h: ServiceBoundaryHistory): readonly Entry[] {
@@ -3969,12 +4013,313 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     }
                 }),
             )
+            observe(
+                'transferSameMsSerialAndReverseRandomTarget',
+                await settledDetailed(async () => {
+                    const dbS = createMemoryDb()
+                    let insertIdx = 0
+                    const reverseAdapter: DBAdapter = {
+                        ...dbS.adapter,
+                        create: async (args) => {
+                            if (args.model === 'consent' && args.data['userId'] === 't_dst') {
+                                const assignedId = insertIdx++ === 0 ? 'z_rand_first' : 'a_rand_second'
+                                return dbS.adapter.create({
+                                    ...args,
+                                    data: { ...args.data, id: assignedId },
+                                })
+                            }
+                            return dbS.adapter.create(args)
+                        },
+                    }
+                    // Source has same-ms accept (serial id '9') then revoke (serial id '10')
+                    await reverseAdapter.create({
+                        model: 'consent',
+                        data: {
+                            id: '10',
+                            userId: 's_src',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'revoke',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    })
+                    await reverseAdapter.create({
+                        model: 'consent',
+                        data: {
+                            id: '9',
+                            userId: 's_src',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'accept',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    })
+                    const tr1 = await svc.transferUserConsents(reverseAdapter, logger, {
+                        fromUserId: 's_src',
+                        toUserId: 't_dst',
+                        headers: new Headers(),
+                        documents: ['marketing'],
+                        serial: true,
+                    })
+                    const statusAfter = await svc.getStatusForActor(
+                        reverseAdapter,
+                        { userId: 't_dst', user: null, session: null, headers: new Headers() },
+                        new Date(5000),
+                    )
+                    const mktStatus = statusAfter.status.documents.find((d) => d.document === 'marketing')!
+                    const tr2 = await svc.transferUserConsents(reverseAdapter, logger, {
+                        fromUserId: 's_src',
+                        toUserId: 't_dst',
+                        headers: new Headers(),
+                        documents: ['marketing'],
+                        serial: true,
+                    })
+                    await reverseAdapter.create({
+                        model: 'consent',
+                        data: {
+                            id: '9',
+                            userId: 'u_utf8',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'accept',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    })
+                    await reverseAdapter.create({
+                        model: 'consent',
+                        data: {
+                            id: '10',
+                            userId: 'u_utf8',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'revoke',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    })
+                    await reverseAdapter.create({
+                        model: 'consent',
+                        data: {
+                            id: '9',
+                            userId: 's_src_acc',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'accept',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    })
+                    await reverseAdapter.create({
+                        model: 'consent',
+                        data: {
+                            id: '10',
+                            userId: 's_src_acc',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'revoke',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    })
+                    await reverseAdapter.create({
+                        model: 'consent',
+                        data: {
+                            id: '9',
+                            userId: 's_src_rev',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'revoke',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    })
+                    await reverseAdapter.create({
+                        model: 'consent',
+                        data: {
+                            id: '10',
+                            userId: 's_src_rev',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'accept',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    })
+                    const srcAcceptOther = await svc.acceptConsent(
+                        reverseAdapter,
+                        logger,
+                        mkSess('s_src'),
+                        new Headers(),
+                        { documents: [{ document: 'other', version: 'v1' }] },
+                        new Date(5000),
+                        true,
+                    )
+                    const srcRevokeOther = await svc.revokeConsent(
+                        reverseAdapter,
+                        logger,
+                        mkSess('s_src'),
+                        new Headers(),
+                        { documents: [{ document: 'other' }] },
+                        new Date(5001),
+                        true,
+                    )
+                    const utf8DefaultAccept = await svc.acceptConsent(
+                        reverseAdapter,
+                        logger,
+                        mkSess('u_utf8'),
+                        new Headers(),
+                        { documents: [{ document: 'marketing', version: 'v1' }] },
+                        new Date(5000),
+                    )
+                    const serialAccept = await svc.acceptConsent(
+                        reverseAdapter,
+                        logger,
+                        mkSess('s_src_acc'),
+                        new Headers(),
+                        { documents: [{ document: 'marketing', version: 'v1' }] },
+                        new Date(5000),
+                        true,
+                    )
+                    const utf8DefaultRevoke = await svc.revokeConsent(
+                        reverseAdapter,
+                        logger,
+                        mkSess('u_utf8'),
+                        new Headers(),
+                        { documents: [{ document: 'marketing' }] },
+                        new Date(5001),
+                    )
+                    const serialRevoke = await svc.revokeConsent(
+                        reverseAdapter,
+                        logger,
+                        mkSess('s_src_rev'),
+                        new Headers(),
+                        { documents: [{ document: 'marketing' }] },
+                        new Date(5001),
+                        true,
+                    )
+
+                    const relDb = createMemoryDb()
+                    relDb.seedRow('consentRelease', {
+                        id: '9',
+                        document: 'marketing',
+                        version: 'v9',
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(1000),
+                        createdAt: new Date(100),
+                    })
+                    relDb.seedRow('consentRelease', {
+                        id: '10',
+                        document: 'marketing',
+                        version: 'v10',
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(1000),
+                        createdAt: new Date(100),
+                    })
+                    relDb.seedRow('consent', {
+                        id: '9',
+                        userId: 'rel_u',
+                        document: 'marketing',
+                        version: 'v10',
+                        action: 'accept',
+                        variant: null,
+                        revision: null,
+                        createdAt: new Date(4000),
+                    })
+                    relDb.seedRow('consent', {
+                        id: '10',
+                        userId: 'rel_u',
+                        document: 'marketing',
+                        version: 'v10',
+                        action: 'revoke',
+                        variant: null,
+                        revision: null,
+                        createdAt: new Date(4000),
+                    })
+                    const relOpts = {
+                        releases: { enabled: true },
+                        documents: { marketing: { version: 'v1', required: false, revocable: true } },
+                    } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                    const relSvc = mods.service.createConsentService(relOpts, mods.schema.buildConsentConfig(relOpts))
+                    const relSerialStatus = await relSvc.getStatusForActor(
+                        relDb.adapter,
+                        { userId: 'rel_u', user: null, session: null, headers: new Headers(), serial: true },
+                        new Date(5000),
+                    )
+                    const relUtf8Status = await relSvc.getStatusForActor(
+                        relDb.adapter,
+                        { userId: 'rel_u', user: null, session: null, headers: new Headers() },
+                        new Date(5000),
+                    )
+                    const relSerialMkt = relSerialStatus.status.documents.find((d) => d.document === 'marketing')!
+                    const relUtf8Mkt = relUtf8Status.status.documents.find((d) => d.document === 'marketing')!
+                    const rawLedgerEvents = mods.service.toLedgerEvents([
+                        {
+                            id: '10',
+                            userId: 'x',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'revoke',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                        {
+                            id: '9',
+                            userId: 'x',
+                            document: 'marketing',
+                            version: 'v1',
+                            action: 'accept',
+                            variant: null,
+                            revision: null,
+                            createdAt: new Date(4000),
+                        },
+                    ])
+                    return {
+                        firstTransferred: tr1.transferred,
+                        targetAcceptedAfterTransfer: mktStatus.accepted,
+                        targetLastActionAfterTransfer: mktStatus.lastAction,
+                        targetCreatedAtMs: (tr1.records ?? []).map((r) => r.createdAt.getTime()),
+                        secondTransferred: tr2.transferred,
+                        srcAcceptBatchMktRevoked: srcAcceptOther.status!.documents.find(
+                            (d) => d.document === 'marketing',
+                        )!.accepted,
+                        srcRevokeBatchMktRevoked: srcRevokeOther.status!.documents.find(
+                            (d) => d.document === 'marketing',
+                        )!.accepted,
+                        utf8DefaultAcceptChanged: utf8DefaultAccept.changed,
+                        serialAcceptChanged: serialAccept.changed,
+                        utf8DefaultRevokeChanged: utf8DefaultRevoke.changed,
+                        serialRevokeChanged: serialRevoke.changed,
+                        relSerialVersion: relSerialMkt.version,
+                        relSerialLastAction: relSerialMkt.lastAction,
+                        relUtf8Version: relUtf8Mkt.version,
+                        relUtf8LastAction: relUtf8Mkt.lastAction,
+                        toLedgerEventIds: rawLedgerEvents.map((e) => e.id ?? null),
+                    }
+                }),
+            )
             return
         }
 
         // op === 'load-rows'
         const baseAdapter = createMemoryDb().adapter
-        const runLoadMock = async (handler: (pageIdx: number) => readonly Record<string, unknown>[]) => {
+        const runLoadMock = async (
+            handler: (pageIdx: number) => readonly Record<string, unknown>[],
+            serial?: boolean,
+        ) => {
             const calls: { where: readonly Where[] | undefined; limit: number | undefined; sortBy: unknown }[] = []
             const adapter: DBAdapter = {
                 ...baseAdapter,
@@ -3984,7 +4329,10 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     return handler(pageIdx)
                 }) as DBAdapter['findMany'],
             }
-            const loaded = await mods.service.loadUserConsentRows(adapter, 'u1')
+            const loaded =
+                serial === undefined
+                    ? await mods.service.loadUserConsentRows(adapter, 'u1')
+                    : await mods.service.loadUserConsentRows(adapter, 'u1', serial)
             return { calls, loaded }
         }
 
@@ -4059,12 +4407,16 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
         observe(
             'equalCreatedAtUtf8Tiebreak',
             await settledDetailed(async () => {
-                const { loaded } = await runLoadMock(() => [
+                const { loaded: utf8 } = await runLoadMock(() => [
                     makeLoadMockRow('2', 1000),
                     makeLoadMockRow('10', 1000),
                     makeLoadMockRow('3', 900),
                 ])
-                return loaded.map((r) => r.id)
+                const { loaded: serial } = await runLoadMock(
+                    () => [makeLoadMockRow('2', 1000), makeLoadMockRow('10', 1000), makeLoadMockRow('3', 900)],
+                    true,
+                )
+                return { utf8: utf8.map((r) => r.id), serial: serial.map((r) => r.id) }
             }),
         )
     },
@@ -4074,7 +4426,10 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
             name: 'loadUserConsentRows uses numeric sort instead of UTF-8 tiebreak',
             law: 'service/boundaries-and-legacy',
             history: { constructed: 'load-rows-utf8-tiebreak' },
-            corrupt: (trace) => replaceAt(trace, 'equalCreatedAtUtf8Tiebreak', () => ({ returned: ['3', '2', '10'] })),
+            corrupt: (trace) =>
+                replaceAt(trace, 'equalCreatedAtUtf8Tiebreak', () => ({
+                    returned: { utf8: ['3', '2', '10'], serial: ['3', '2', '10'] },
+                })),
         },
         {
             name: 'transferUserConsents queries source when fromUserId === toUserId',

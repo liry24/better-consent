@@ -288,9 +288,10 @@ export function createDocumentResolver(
         context: unknown
         headers: Headers
         now: Date
+        serial?: boolean | undefined
     }): Promise<EvaluatedDocumentState[]> {
         const dbReleases: Map<string, ConsentNormalizedReleasesMap> | null = releasesEnabled
-            ? await resolveReleasesFromDb(input.adapter, documentIds, input.now)
+            ? await resolveReleasesFromDb(input.adapter, documentIds, input.now, Boolean(input.serial))
             : null
         const resolvedOverrides = await callResolveSource(input.context, input.headers, input.now)
         const applicabilities = await Promise.all(

@@ -102,6 +102,7 @@ export function createSignupIntegration(
                 context,
                 headers,
                 now,
+                serial: ctx.context.options?.advanced?.database?.generateId === 'serial',
             })
 
             const activeRequired = evaluatedDocs.filter(

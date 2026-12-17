@@ -552,4 +552,67 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
         })
         expect(revokeHookEvents).toHaveLength(1)
     })
+
+    it('breaks same-millisecond ties deterministically under serial IDs and preserves order across transferUserConsents', async () => {
+        const app = await setupConsent(
+            {
+                documents: {
+                    terms: { version: '1.0', required: true },
+                    marketing: { version: '1.0', required: false, revocable: true },
+                },
+            },
+            {
+                advanced: { database: { generateId: 'serial' } },
+            },
+        )
+        cleanups.push(app.close)
+
+        const uSerial = await app.createUserSession('serial-user')
+        const uTarget = await app.createUserSession('target-user')
+
+        // Seed 8 unrelated consent rows on uSerial so next inserts get serial IDs 9 and 10
+        const sameMs = Date.UTC(2026, 5, 1, 0, 0, 0)
+        for (let i = 1; i <= 8; i++) {
+            app.database
+                .prepare(
+                    'INSERT INTO consent (userId, document, version, action, variant, revision, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                )
+                .run(uSerial.id, 'terms', `0.${i}`, 'accept', null, null, sameMs - 1000)
+        }
+        // Same-millisecond accept (id = 9) followed by revoke (id = 10)
+        app.database
+            .prepare(
+                'INSERT INTO consent (userId, document, version, action, variant, revision, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            )
+            .run(uSerial.id, 'marketing', '1.0', 'accept', null, null, sameMs)
+        app.database
+            .prepare(
+                'INSERT INTO consent (userId, document, version, action, variant, revision, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            )
+            .run(uSerial.id, 'marketing', '1.0', 'revoke', null, null, sameMs)
+
+        // Numeric serial tiebreak must treat id 10 (revoke) as later than id 9 (accept)
+        const serialStatus = await app.auth.api.getUserConsentStatus({ body: { userId: uSerial.id } })
+        const mkt = serialStatus.documents.find((d) => d.document === 'marketing')
+        expect(mkt?.accepted).toBe(false)
+        expect(mkt?.lastAction).toBe('revoke')
+
+        // Transferring preserves accept -> revoke causal ordering even if target re-assigns non-monotonic timestamps/IDs,
+        // and re-running transfer remains idempotent
+        const tr1 = await app.auth.api.transferUserConsents({
+            body: { fromUserId: uSerial.id, toUserId: uTarget.id, documents: ['marketing'] },
+        })
+        expect(tr1.transferred).toBe(2)
+
+        const targetStatus = await app.auth.api.getUserConsentStatus({ body: { userId: uTarget.id } })
+        const targetMkt = targetStatus.documents.find((d) => d.document === 'marketing')
+        expect(targetMkt?.accepted).toBe(false)
+        expect(targetMkt?.lastAction).toBe('revoke')
+
+        const tr2 = await app.auth.api.transferUserConsents({
+            body: { fromUserId: uSerial.id, toUserId: uTarget.id, documents: ['marketing'] },
+        })
+        expect(tr2.transferred).toBe(0)
+        expect(tr2.hooks.status).toBe('skipped')
+    })
 })

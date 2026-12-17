@@ -1047,6 +1047,10 @@ function modelPaginationBatch(kind: PaginationCheckKind, serial: boolean): Recor
         crOrderActiveVersion: 'v-cr-new',
         effOrderUpcomingVersion: 'v-up-soon',
         crOrderUpcomingVersion: 'v-up-early',
+        serialActiveIdVersion: 'v10',
+        utf8ActiveIdVersion: 'v9',
+        serialUpcomingIdVersion: 'u9',
+        utf8UpcomingIdVersion: 'u10',
     }
 }
 
@@ -1956,11 +1960,53 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                 return
             }
 
-            const makeTieDb = (rows: Record<string, unknown>[]) => {
+            const makeTieDb = (rows: Record<string, unknown>[], serial?: boolean) => {
                 const dbTie = createMemoryDb()
                 for (const row of rows) dbTie.seedRow('consentRelease', row)
-                return resolveReleasesFromDb(dbTie.adapter, ['terms'], now)
+                return serial === undefined
+                    ? resolveReleasesFromDb(dbTie.adapter, ['terms'], now)
+                    : resolveReleasesFromDb(dbTie.adapter, ['terms'], now, serial)
             }
+            const serialTieRows = [
+                {
+                    id: '10',
+                    document: 'terms',
+                    version: 'v10',
+                    revision: null,
+                    revisions: null,
+                    effectiveAt: new Date(3000),
+                    createdAt: new Date(200),
+                },
+                {
+                    id: '9',
+                    document: 'terms',
+                    version: 'v9',
+                    revision: null,
+                    revisions: null,
+                    effectiveAt: new Date(3000),
+                    createdAt: new Date(200),
+                },
+                {
+                    id: '9',
+                    document: 'terms',
+                    version: 'u9',
+                    revision: null,
+                    revisions: null,
+                    effectiveAt: new Date(8000),
+                    createdAt: new Date(200),
+                },
+                {
+                    id: '10',
+                    document: 'terms',
+                    version: 'u10',
+                    revision: null,
+                    revisions: null,
+                    effectiveAt: new Date(8000),
+                    createdAt: new Date(200),
+                },
+            ]
+            const serialTieMap = await makeTieDb(serialTieRows, true)
+            const utf8TieMap = await makeTieDb(serialTieRows)
             const tieIdMap = await makeTieDb([
                 {
                     id: 'id-a',
@@ -2082,6 +2128,10 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                 crOrderActiveVersion: crActMap.get('terms')!.active!.version,
                 effOrderUpcomingVersion: effActMap.get('terms')!.upcoming!.version,
                 crOrderUpcomingVersion: crActMap.get('terms')!.upcoming!.version,
+                serialActiveIdVersion: serialTieMap.get('terms')!.active!.version,
+                utf8ActiveIdVersion: utf8TieMap.get('terms')!.active!.version,
+                serialUpcomingIdVersion: serialTieMap.get('terms')!.upcoming!.version,
+                utf8UpcomingIdVersion: utf8TieMap.get('terms')!.upcoming!.version,
             })
         } catch (error) {
             observe('boundary', { unexpectedError: errorClass(error) })
@@ -2573,6 +2623,7 @@ type ContextBoundaryHistory =
               | 'db-fut-only'
               | 'db-with-override'
               | 'db-clear-upcoming'
+              | 'db-serial-tie'
               | 'unconfigured-503'
       }
 
@@ -2711,6 +2762,7 @@ const contextBoundaryArb: fc.Arbitrary<ContextBoundaryHistory> = weighted(
                 'db-fut-only',
                 'db-with-override',
                 'db-clear-upcoming',
+                'db-serial-tie',
                 'unconfigured-503',
             ),
         }),
@@ -2965,6 +3017,11 @@ function modelDbAndWhen(mode: Extract<ContextBoundaryHistory, { op: 'db-and-when
             },
         }
     }
+    if (mode === 'db-serial-tie') {
+        return {
+            returned: 'db-10',
+        }
+    }
     if (mode === 'db-fut-only') {
         return {
             returned: {
@@ -3105,6 +3162,11 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                 name: 'db-merged',
                 enters: ['db-merged'],
                 build: (): ContextBoundaryHistory => ({ op: 'db-and-when', mode: 'db-active-fut' }),
+            },
+            {
+                name: 'db-merged-serial-tie',
+                enters: ['db-merged'],
+                build: (): ContextBoundaryHistory => ({ op: 'db-and-when', mode: 'db-serial-tie' }),
             },
             {
                 name: 'unconfigured-503',
@@ -3739,7 +3801,56 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                 },
             })
 
-            if (h.mode === 'db-active-fut') {
+            if (h.mode === 'db-active-fut' || h.mode === 'db-serial-tie') {
+                if (h.mode === 'db-serial-tie') {
+                    await dbWithActive.adapter.create({
+                        model: 'consentRelease',
+                        data: {
+                            id: '9',
+                            document: 'terms',
+                            version: 'db-9',
+                            revision: null,
+                            revisions: null,
+                            effectiveAt: new Date(900),
+                            enforceAt: new Date(900),
+                            createdAt: new Date(100),
+                        },
+                    })
+                    await dbWithActive.adapter.create({
+                        model: 'consentRelease',
+                        data: {
+                            id: '10',
+                            document: 'terms',
+                            version: 'db-10',
+                            revision: null,
+                            revisions: null,
+                            effectiveAt: new Date(900),
+                            enforceAt: new Date(900),
+                            createdAt: new Date(100),
+                        },
+                    })
+                    const resolverSerial = mods.context.createDocumentResolver(
+                        richDocs,
+                        richMap,
+                        true,
+                        undefined,
+                        undefined,
+                    )
+                    const outSerial = await settledDetailed(() =>
+                        resolverSerial({
+                            adapter: dbWithActive.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1000),
+                            serial: true,
+                        }),
+                    )
+                    observe(
+                        'boundary',
+                        'returned' in outSerial ? { returned: outSerial.returned[0]!.version } : outSerial,
+                    )
+                    return
+                }
                 const resolver = mods.context.createDocumentResolver(richDocs, richMap, true, undefined, undefined)
                 const out = await settledDetailed(() =>
                     resolver({
