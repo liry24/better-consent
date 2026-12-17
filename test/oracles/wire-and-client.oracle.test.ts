@@ -1389,6 +1389,7 @@ type LifecyclePhase =
     | 'mount-switch-signout-refresh'
     | 'unmount-cleanup'
     | 'unmount-no-signal-switch'
+    | 'ssr-isolation'
 
 type ControllerTransitionHistory =
     | {
@@ -1490,6 +1491,7 @@ const controllerTransitionArb: fc.Arbitrary<ControllerTransitionHistory> = weigh
                 'mount-switch-signout-refresh',
                 'unmount-cleanup',
                 'unmount-no-signal-switch',
+                'ssr-isolation',
             ),
             useRootExempt: fc.boolean(),
         }),
@@ -1612,7 +1614,15 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
                           unmountedSignoutRefetchClearsWithoutFetch: true,
                           unauthNullDoesNotMatchNullCacheExempt: true,
                       }
-                    : { unmountCleansUpSync: true },
+                    : h.phase === 'ssr-isolation'
+                      ? {
+                            ssrActionRefetchNoop: true,
+                            ssrScopedFetchNoop: true,
+                            ssrColdStaysNull: true,
+                            ssrExemptFallbackBlocked: true,
+                            ssrExplicitStatusAllowed: true,
+                        }
+                      : { unmountCleansUpSync: true },
         ],
     ]
 }
@@ -1756,6 +1766,15 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 build: (): ControllerTransitionHistory => ({
                     op: 'store-lifecycle',
                     phase: 'unmount-no-signal-switch',
+                    useRootExempt: false,
+                }),
+            },
+            {
+                name: 'lifecycle-ssr-isolation',
+                enters: ['lifecycle-transitions'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'store-lifecycle',
+                    phase: 'ssr-isolation',
                     useRootExempt: false,
                 }),
             },
@@ -2598,6 +2617,103 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     remountAfterSwitchWithoutSignalResets,
                     unmountedSignoutRefetchClearsWithoutFetch,
                     unauthNullDoesNotMatchNullCacheExempt,
+                })
+                return
+            }
+
+            if (h.phase === 'ssr-isolation') {
+                unsub1()
+                cleanStores(lifeAtoms.$consentSignal)
+
+                let ssrFetches = 0
+                const ssrFetch = (async (_url: string, opts?: BetterFetchOption) => {
+                    ssrFetches++
+                    await opts?.onSuccess?.({
+                        data: sampleTermsStatus,
+                    } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                    return { data: sampleTermsStatus, error: null }
+                }) as unknown as FetchFn
+
+                const ssrAtoms = plugin.getAtoms(ssrFetch)
+                const ssrSession = atom<MockSessionState>({
+                    data: { user: { id: 'u1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const ssrActions = plugin.getActions(ssrFetch, {
+                    atoms: { ...ssrAtoms, session: ssrSession, $sessionSignal: atom(false) },
+                    notify: () => {},
+                    listen: () => {},
+                })
+                // Prime cache while in browser mode so fallback would match in browser, then unmount transient listeners
+                await ssrActions.consent.refetch()
+                const fetchesAfterPrime = ssrFetches
+                cleanStores(ssrAtoms.consentStatus, ssrAtoms.$consentSignal)
+                // Switch to SSR (window === undefined)
+                vi.stubGlobal('window', undefined)
+                const epBeforeSsrRefetch = ssrAtoms.$consentEpoch?.get() ?? -1
+                ssrSession.set({
+                    data: { user: { id: 'u2' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                await ssrActions.consent.refetch()
+                const ssrActionRefetchNoop =
+                    ssrFetches === fetchesAfterPrime && (ssrAtoms.$consentEpoch?.get() ?? -1) === epBeforeSsrRefetch
+
+                // Restore u1 session so activeId === cachedUserId; SSR must STILL block fallback & scopedFetch
+                ssrSession.set({
+                    data: { user: { id: 'u1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                await ssrAtoms.consentStatus.get().refetch()
+                const ssrScopedFetchNoop = ssrFetches === fetchesAfterPrime
+                const ssrExemptFallbackBlocked = !ssrActions.consent.isExemptPath('/terms')
+                const ssrExplicitStatusAllowed = ssrActions.consent.isExemptPath('/terms', sampleTermsStatus)
+                cleanStores(ssrAtoms.consentStatus, ssrAtoms.$consentSignal)
+
+                // Fresh SSR client never mounts session subscription, mutates epoch/notify, or populates data
+                const coldSsrAtoms = plugin.getAtoms(ssrFetch)
+                let coldNotify = 0
+                const coldSsrActions = plugin.getActions(ssrFetch, {
+                    atoms: { ...coldSsrAtoms, session: ssrSession, $sessionSignal: atom(false) },
+                    notify: (n: string) => {
+                        if (n === '$consentSignal') coldNotify++
+                    },
+                    listen: () => {},
+                })
+                const unsubCold = coldSsrAtoms.$consentSignal.subscribe(() => {})
+                ssrSession.set({
+                    data: { user: { id: 'u2' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                await coldSsrActions.consent.refetch()
+                await coldSsrAtoms.consentStatus.get().refetch()
+                const coldEp = coldSsrAtoms.$consentEpoch?.get() ?? -1
+                const ssrColdStaysNull =
+                    coldSsrAtoms.consentStatus.get().data === null &&
+                    ssrFetches === fetchesAfterPrime &&
+                    coldNotify === 0 &&
+                    coldEp === 0
+                unsubCold()
+                cleanStores(coldSsrAtoms.consentStatus, coldSsrAtoms.$consentSignal)
+
+                observe('lifecycle', {
+                    ssrActionRefetchNoop,
+                    ssrScopedFetchNoop,
+                    ssrColdStaysNull,
+                    ssrExemptFallbackBlocked,
+                    ssrExplicitStatusAllowed,
                 })
                 return
             }

@@ -126,6 +126,7 @@ interface ConsentController<TDoc extends string> {
 }
 
 const defaultAuthStatus = (): AuthStatus => 'pending'
+const isServer = () => typeof window === 'undefined'
 
 function createConsentController<TDoc extends string>(
     $fetch: ClientFetch,
@@ -146,6 +147,7 @@ function createConsentController<TDoc extends string>(
     }
 
     const scopedFetch = (async (url: string, options?: BetterFetchOption) => {
+        if (isServer()) return
         const authStatus = getAuthStatus()
         if (authStatus === 'unauthenticated') {
             if (
@@ -291,6 +293,7 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
             controller.bindAuth(authStatus)
 
             onMount(signal, () => {
+                if (isServer()) return undefined
                 signalMounted = true
                 const unsubscribe = session.subscribe((state) => {
                     if (!state || state.isPending || (refreshingSession && state.isRefetching)) return
@@ -332,6 +335,7 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
             return {
                 consent: {
                     async refetch() {
+                        if (isServer()) return
                         const activeId = activeAuth()
                         if (activeId !== undefined && activeId !== cachedUserId) {
                             const switched = cachedUserId !== undefined
@@ -346,7 +350,7 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
                     isExemptPath(pathname: string, status?: ConsentStatus<TDoc> | null) {
                         const activeId = activeAuth()
                         const fallback =
-                            typeof activeId === 'string' && activeId === cachedUserId
+                            !isServer() && typeof activeId === 'string' && activeId === cachedUserId
                                 ? controller.consentStatus.value.data
                                 : null
                         return isConsentExemptPath(pathname, status ?? fallback, options)

@@ -94,6 +94,8 @@ const bypassGate = isConsentExemptPath('/ja/legal/terms', status)
 // or in vanilla stores: authClient.$store.atoms.consentStatus.get()
 ```
 
+During SSR (`typeof window === 'undefined'`), module-scoped `authClient.consent.refetch()` calls and shared-atom fallbacks in `authClient.consent.isExemptPath()` are disabled so user state can never leak across server requests. Always use stateless `await authClient.consent.status({ fetchOptions: { headers } })` (or `auth.api.getUserConsentStatus`) and pass the resolved `status` explicitly to `isConsentExemptPath(pathname, status)`.
+
 ## Version Sources
 
 ### 1. Static Code Definitions
