@@ -169,6 +169,18 @@ export async function resolveReleasesFromDb(
     serial = false,
 ): Promise<Map<string, ConsentNormalizedReleasesMap>> {
     const rows: StoredConsentReleaseRecord[] = []
+    const grouped = new Map<
+        string,
+        {
+            version: string
+            revision: string | null
+            revisions: Record<string, string> | null
+            effectiveAt: Date
+            enforceAt: Date
+            createdAt: Date
+            id: string
+        }[]
+    >()
     try {
         let cursor: string | undefined
         for (let page = 0; page < 200; page++) {
@@ -186,41 +198,44 @@ export async function resolveReleasesFromDb(
             if (batch.length < 500 || !next || next === cursor) break
             cursor = next
         }
+        for (const row of rows) {
+            if (typeof row.version !== 'string' || !row.version.length || row.version.length > 128) {
+                throw new Error('Invalid release version')
+            }
+            let revision: string | null = null
+            if (row.revision !== undefined && row.revision !== null) {
+                if (typeof row.revision !== 'string' || !row.revision.length || row.revision.length > 512) {
+                    throw new Error('Invalid release revision')
+                }
+                revision = row.revision
+            }
+            const revisions = parseStoredRevisions(row.revisions)
+            if (revision !== null && revisions !== null) {
+                throw new Error('Release row has both revision and revisions')
+            }
+            const { effectiveAt, enforceAt } = resolveReleaseDates(row)
+            if (enforceAt.getTime() < effectiveAt.getTime()) {
+                throw new Error('Release enforceAt precedes effectiveAt')
+            }
+            const createdAt = toDate(row.createdAt, 'release createdAt')
+            const list = grouped.get(row.document)
+            const normalized = {
+                version: row.version,
+                revision,
+                revisions,
+                effectiveAt,
+                enforceAt,
+                createdAt,
+                id: row.id,
+            }
+            if (list) list.push(normalized)
+            else grouped.set(row.document, [normalized])
+        }
     } catch {
         throw new APIError('SERVICE_UNAVAILABLE', {
             code: 'CONSENT_SOURCE_UNAVAILABLE',
             message: 'Failed to load consent releases from database',
         })
-    }
-
-    const grouped = new Map<
-        string,
-        {
-            version: string
-            revision: string | null
-            revisions: Record<string, string> | null
-            effectiveAt: Date
-            enforceAt: Date
-            createdAt: Date
-            id: string
-        }[]
-    >()
-    for (const row of rows) {
-        const { effectiveAt, enforceAt } = resolveReleaseDates(row)
-        const createdAt = toDate(row.createdAt, 'release createdAt')
-        const revisions = parseStoredRevisions(row.revisions)
-        const list = grouped.get(row.document)
-        const normalized = {
-            version: row.version,
-            revision: row.revision ?? null,
-            revisions,
-            effectiveAt,
-            enforceAt,
-            createdAt,
-            id: row.id,
-        }
-        if (list) list.push(normalized)
-        else grouped.set(row.document, [normalized])
     }
 
     const result = new Map<string, ConsentNormalizedReleasesMap>()

@@ -789,6 +789,7 @@ type PaginationCheckKind =
     | 'keyset-pages'
     | 'bad-cursors'
     | 'multi-page-500-and-stops'
+    | 'corrupt-db-rows'
     | 'tiebreak-order'
 
 type ReleaseBoundaryHistory =
@@ -892,6 +893,7 @@ const releaseBoundaryArb: fc.Arbitrary<ReleaseBoundaryHistory> = weighted(
                 'keyset-pages',
                 'bad-cursors',
                 'multi-page-500-and-stops',
+                'corrupt-db-rows',
                 'tiebreak-order',
             ),
             serial: fc.boolean(),
@@ -1090,6 +1092,30 @@ function modelPaginationBatch(kind: PaginationCheckKind, serial: boolean): Recor
             pageCapCalls: 200,
         }
     }
+    if (kind === 'corrupt-db-rows') {
+        const err = failSource503('Failed to load consent releases from database')
+        return {
+            emptyVersion: err,
+            version129: err,
+            nonStrVersion: err,
+            emptyRevision: err,
+            revision513: err,
+            nonStrRevision: err,
+            bothRevRevs: err,
+            badRevsJson: err,
+            enfBeforeEff: err,
+            badEffDate: err,
+            badCreatedAt: err,
+            okBoundaries: {
+                returned: {
+                    verLen: 128,
+                    revLen: 512,
+                    enfEqEff: true,
+                    undefRevisionIsNull: true,
+                },
+            },
+        }
+    }
     return {
         tieOrderActiveId: 'v-id-b',
         tieOrderUpcomingId: 'v-id-a',
@@ -1253,6 +1279,15 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                 build: (): ReleaseBoundaryHistory => ({
                     op: 'pagination-and-batches',
                     checkKind: 'multi-page-500-and-stops',
+                    serial: false,
+                }),
+            },
+            {
+                name: 'corrupt-db-rows',
+                enters: ['multi-page-batches'],
+                build: (): ReleaseBoundaryHistory => ({
+                    op: 'pagination-and-batches',
+                    checkKind: 'corrupt-db-rows',
                     serial: false,
                 }),
             },
@@ -2258,6 +2293,76 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                 return
             }
 
+            if (h.checkKind === 'corrupt-db-rows') {
+                const probeRow = (row: Record<string, unknown>) =>
+                    settledDetailed(async () => {
+                        const badDb = createMemoryDb()
+                        badDb.seedRow('consentRelease', row)
+                        const res = await resolveReleasesFromDb(badDb.adapter, ['terms'], now)
+                        const active = res.get('terms')?.active
+                        return { version: active?.version ?? null, revision: active?.revision ?? null }
+                    })
+                const baseValidRow = {
+                    id: 'bad-1',
+                    document: 'terms',
+                    version: 'v1',
+                    revision: null,
+                    revisions: null,
+                    effectiveAt: new Date(3000),
+                    enforceAt: new Date(3000),
+                    createdAt: new Date(100),
+                }
+                const okBoundaries = await settledDetailed(async () => {
+                    const okDb = createMemoryDb()
+                    okDb.seedRow('consentRelease', {
+                        id: 'ok-1',
+                        document: 'terms',
+                        version: 'v'.repeat(128),
+                        revision: 'r'.repeat(512),
+                        revisions: null,
+                        effectiveAt: new Date(3000),
+                        enforceAt: new Date(3000),
+                        createdAt: new Date(100),
+                    })
+                    okDb.seedRow('consentRelease', {
+                        id: 'ok-2',
+                        document: 'terms',
+                        version: 'v-undef-rev',
+                        revisions: null,
+                        effectiveAt: new Date(8000),
+                        enforceAt: new Date(8000),
+                        createdAt: new Date(100),
+                    })
+                    const map = await resolveReleasesFromDb(okDb.adapter, ['terms'], now)
+                    const entry = map.get('terms')!
+                    return {
+                        verLen: entry.active!.version.length,
+                        revLen: entry.active!.revision!.length,
+                        enfEqEff: entry.active!.enforceAt.getTime() === entry.active!.effectiveAt.getTime(),
+                        undefRevisionIsNull: entry.upcoming!.revision === null,
+                    }
+                })
+                observe('boundary', {
+                    emptyVersion: await probeRow({ ...baseValidRow, version: '' }),
+                    version129: await probeRow({ ...baseValidRow, version: 'v'.repeat(129) }),
+                    nonStrVersion: await probeRow({ ...baseValidRow, version: 123 }),
+                    emptyRevision: await probeRow({ ...baseValidRow, revision: '' }),
+                    revision513: await probeRow({ ...baseValidRow, revision: 'r'.repeat(513) }),
+                    nonStrRevision: await probeRow({ ...baseValidRow, revision: 123 }),
+                    bothRevRevs: await probeRow({ ...baseValidRow, revision: 'r1', revisions: { en: 'r1' } }),
+                    badRevsJson: await probeRow({ ...baseValidRow, revisions: '{not-json' }),
+                    enfBeforeEff: await probeRow({
+                        ...baseValidRow,
+                        effectiveAt: new Date(5000),
+                        enforceAt: new Date(4999),
+                    }),
+                    badEffDate: await probeRow({ ...baseValidRow, effectiveAt: 'not-a-date' }),
+                    badCreatedAt: await probeRow({ ...baseValidRow, createdAt: 'not-a-date' }),
+                    okBoundaries,
+                })
+                return
+            }
+
             const makeTieDb = (rows: Record<string, unknown>[], serial?: boolean) => {
                 const dbTie = createMemoryDb()
                 for (const row of rows) dbTie.seedRow('consentRelease', row)
@@ -2501,7 +2606,7 @@ function modelCacheCallDocs(version: string, bucket: 'EU' | 'US' | 'JP') {
             revocable: false,
             allowLegacy: false,
             applicable: true,
-            revision: 'base-rev',
+            revision: null,
             revisions: null,
             effectiveAtMs: 100,
             enforceAtMs: 200,
@@ -2826,7 +2931,7 @@ oracleProperty<CacheHistory, readonly Entry[]>({
                 required: true,
                 revocable: false,
                 allowLegacy: false,
-                revision: 'base-rev',
+                revision: null,
                 revisions: null,
                 effectiveAt: new Date(100),
                 enforceAt: new Date(200),
@@ -2921,7 +3026,13 @@ oracleProperty<CacheHistory, readonly Entry[]>({
 })
 
 type UserContextMode = 'undefined' | 'api-error' | 'generic-error'
-type CacheBoundaryMode = 'no-resolve' | 'uncached' | 'keyed-and-nokey' | 'ttl-zero' | 'singleflight'
+type CacheBoundaryMode =
+    | 'no-resolve'
+    | 'uncached'
+    | 'keyed-and-nokey'
+    | 'ttl-zero'
+    | 'singleflight'
+    | 'post-merge-no-poison'
 type RawEntryCase =
     | 'raw-undef'
     | 'raw-null'
@@ -2961,20 +3072,32 @@ type UpcomingCase =
     | 'ver-array'
     | 'ver-num'
     | 'ver-empty'
+    | 'ver-128-ok'
+    | 'ver-129-fail'
     | 'bad-eff'
     | 'bad-enf'
+    | 'enf-before-eff'
+    | 'enf-eq-eff'
     | 'rev-num'
     | 'rev-empty'
+    | 'rev-512-ok'
+    | 'rev-513-fail'
+    | 'both-rev-revs'
     | 'empty-revs'
 type MergeOverrideVariant =
     | 'minimal-override'
     | 'clear-nulls'
     | 'switch-rev-to-revs'
     | 'switch-revs-to-rev'
+    | 'version-change-clears-revs'
+    | 'null-rev-keeps-revs'
     | 'eff-only'
     | 'eff-and-enf'
     | 'req-false-auto-rev'
     | 'req-false-explicit-rev'
+    | 'req-true-explicit-revocable'
+    | 'req-false-explicit-non-revocable'
+    | 'req-true-explicit-revocable-overridden'
     | 'rev-only'
     | 'scopes-path'
     | 'enf-before-base-eff'
@@ -3022,6 +3145,7 @@ const CONTEXT_BOUNDARY_STATES = [
     'cache-keyed',
     'ttl-zero-clone',
     'singleflight-clone',
+    'cache-post-merge',
     'raw-entry-valid',
     'raw-entry-rejected',
     'upcoming-valid',
@@ -3075,10 +3199,17 @@ const UPCOMING_CASES: readonly UpcomingCase[] = [
     'ver-array',
     'ver-num',
     'ver-empty',
+    'ver-128-ok',
+    'ver-129-fail',
     'bad-eff',
     'bad-enf',
+    'enf-before-eff',
+    'enf-eq-eff',
     'rev-num',
     'rev-empty',
+    'rev-512-ok',
+    'rev-513-fail',
+    'both-rev-revs',
     'empty-revs',
 ]
 
@@ -3087,10 +3218,15 @@ const MERGE_VARIANTS: readonly MergeOverrideVariant[] = [
     'clear-nulls',
     'switch-rev-to-revs',
     'switch-revs-to-rev',
+    'version-change-clears-revs',
+    'null-rev-keeps-revs',
     'eff-only',
     'eff-and-enf',
     'req-false-auto-rev',
     'req-false-explicit-rev',
+    'req-true-explicit-revocable',
+    'req-false-explicit-non-revocable',
+    'req-true-explicit-revocable-overridden',
     'rev-only',
     'scopes-path',
     'enf-before-base-eff',
@@ -3117,6 +3253,7 @@ const contextBoundaryArb: fc.Arbitrary<ContextBoundaryHistory> = weighted(
                 'keyed-and-nokey',
                 'ttl-zero',
                 'singleflight',
+                'post-merge-no-poison',
             ),
         }),
     ],
@@ -3234,6 +3371,18 @@ function modelCacheMode(mode: CacheBoundaryMode): Record<string, unknown> {
             ttlZeroLkgUpcomingVerIntact: 'u2',
         }
     }
+    if (mode === 'post-merge-no-poison') {
+        const mergeErr = failSource503('Resolved enforceAt precedes effectiveAt for document "terms"')
+        return {
+            staleLkgFirst: { returned: 'v1-ok' },
+            staleLkgAfterBadMerge: { returned: 'v1-ok' },
+            staleLkgAfterErr: { returned: 'v1-ok' },
+            noStaleBadMerge: mergeErr,
+            noStaleRetryGood: { returned: 'v2-ok' },
+            dbReleaseBadMerge: mergeErr,
+            dbReleaseRetryGood: { returned: 'v3-ok' },
+        }
+    }
     return {
         sfSameVersion: true,
         sfLoaderCalls: 1,
@@ -3304,6 +3453,39 @@ function modelUpcomingCase(upCase: UpcomingCase): unknown {
             },
         }
     }
+    if (upCase === 'ver-128-ok') {
+        return {
+            returned: {
+                versionLen: 128,
+                revisionLen: null,
+                revisions: null,
+                effectiveAtMs: 5000,
+                enforceAtMs: 5000,
+            },
+        }
+    }
+    if (upCase === 'rev-512-ok') {
+        return {
+            returned: {
+                versionLen: 3,
+                revisionLen: 512,
+                revisions: null,
+                effectiveAtMs: 5000,
+                enforceAtMs: 5000,
+            },
+        }
+    }
+    if (upCase === 'enf-eq-eff') {
+        return {
+            returned: {
+                version: '3.2',
+                revision: 'r1',
+                revisions: null,
+                effectiveAtMs: 5000,
+                enforceAtMs: 5000,
+            },
+        }
+    }
     return failSource503('Consent resolve() returned invalid upcoming release for "terms"')
 }
 
@@ -3323,7 +3505,7 @@ function modelOverrideMerge(variant: MergeOverrideVariant): unknown {
         scopes: ['base'] as string[],
         upcoming: null,
     }
-    if (variant === 'minimal-override') return { returned: { ...richBase, version: '1.5' } }
+    if (variant === 'minimal-override') return { returned: { ...richBase, version: '1.5', revision: null } }
     if (variant === 'clear-nulls') {
         return {
             returned: {
@@ -3338,29 +3520,44 @@ function modelOverrideMerge(variant: MergeOverrideVariant): unknown {
         }
     }
     if (variant === 'switch-rev-to-revs')
-        return { returned: { ...richBase, version: '1.7', revision: null, revisions: { en: 'new-en' } } }
+        return { returned: { ...richBase, version: '1.0', revision: null, revisions: { en: 'new-en' } } }
     if (variant === 'switch-revs-to-rev')
-        return { returned: { ...richBase, version: '1.7', revision: 'new-r', revisions: null } }
+        return { returned: { ...richBase, version: '1.0', revision: 'new-r', revisions: null } }
+    if (variant === 'version-change-clears-revs')
+        return { returned: { ...richBase, version: '1.5', revision: null, revisions: null } }
+    if (variant === 'null-rev-keeps-revs')
+        return { returned: { ...richBase, version: '1.0', revision: null, revisions: { en: 'base-en' } } }
     if (variant === 'eff-only')
-        return { returned: { ...richBase, version: '1.8', effectiveAtMs: 3000, enforceAtMs: 3000 } }
+        return { returned: { ...richBase, version: '1.8', revision: null, effectiveAtMs: 3000, enforceAtMs: 3000 } }
     if (variant === 'eff-and-enf')
-        return { returned: { ...richBase, version: '1.8', effectiveAtMs: 3000, enforceAtMs: 4000 } }
+        return { returned: { ...richBase, version: '1.8', revision: null, effectiveAtMs: 3000, enforceAtMs: 4000 } }
     if (variant === 'req-false-auto-rev')
-        return { returned: { ...richBase, version: '1.9', required: false, revocable: true } }
+        return { returned: { ...richBase, version: '1.9', revision: null, required: false, revocable: true } }
     if (variant === 'req-false-explicit-rev')
-        return { returned: { ...richBase, version: '1.9', required: false, revocable: false } }
-    if (variant === 'rev-only') return { returned: { ...richBase, version: '1.9', required: true, revocable: true } }
+        return { returned: { ...richBase, version: '1.9', revision: null, required: false, revocable: false } }
+    if (variant === 'req-true-explicit-revocable')
+        return { returned: { ...richBase, version: '1.0', required: true, revocable: true } }
+    if (variant === 'req-false-explicit-non-revocable')
+        return { returned: { ...richBase, version: '1.0', required: false, revocable: false } }
+    if (variant === 'req-true-explicit-revocable-overridden')
+        return { returned: { ...richBase, version: '1.0', required: true, revocable: false } }
+    if (variant === 'rev-only')
+        return { returned: { ...richBase, version: '1.9', revision: null, required: true, revocable: true } }
     if (variant === 'scopes-path')
-        return { returned: { ...richBase, version: '1.9', path: '/override', scopes: ['s1', 's2'] } }
+        return {
+            returned: { ...richBase, version: '1.9', revision: null, path: '/override', scopes: ['s1', 's2'] },
+        }
     if (variant === 'enf-before-base-eff') {
         return failSource503('Resolved enforceAt precedes effectiveAt for document "terms"')
     }
     if (variant === 'enf-eq-base-eff') {
-        return { returned: { ...richBase, version: '2.0', effectiveAtMs: 5000, enforceAtMs: 5000 } }
+        return {
+            returned: { ...richBase, version: '2.0', revision: null, effectiveAtMs: 5000, enforceAtMs: 5000 },
+        }
     }
     if (variant === 'preserve-base-revs')
-        return { returned: { ...richBase, version: '1.5', revision: null, revisions: { en: 'base-en' } } }
-    return { returned: { ...richBase, version: '1.6', revision: 'base-r', revisions: null } }
+        return { returned: { ...richBase, version: '1.0', revision: null, revisions: { en: 'base-en' } } }
+    return { returned: { ...richBase, version: '1.0', revision: 'base-r', revisions: null } }
 }
 
 function modelDbAndWhen(mode: Extract<ContextBoundaryHistory, { op: 'db-and-when' }>['mode']): unknown {
@@ -3457,6 +3654,7 @@ function reachContextBoundary(h: ContextBoundaryHistory): readonly ContextBounda
         if (h.mode === 'no-resolve' || h.mode === 'uncached') return ['cache-uncached']
         if (h.mode === 'keyed-and-nokey') return ['cache-keyed']
         if (h.mode === 'ttl-zero') return ['ttl-zero-clone']
+        if (h.mode === 'post-merge-no-poison') return ['cache-post-merge']
         return ['singleflight-clone']
     }
     if (h.op === 'raw-entry') {
@@ -3515,6 +3713,11 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                 build: (): ContextBoundaryHistory => ({ op: 'cache-mode', mode: 'singleflight' }),
             },
             {
+                name: 'cache-post-merge',
+                enters: ['cache-post-merge'],
+                build: (): ContextBoundaryHistory => ({ op: 'cache-mode', mode: 'post-merge-no-poison' }),
+            },
+            {
                 name: 'raw-entry-valid',
                 enters: ['raw-entry-valid'],
                 build: (): ContextBoundaryHistory => ({ op: 'raw-entry', rawCase: 'ver-128-ok' }),
@@ -3550,9 +3753,53 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                 build: (): ContextBoundaryHistory => ({ op: 'upcoming', upCase: 'bad-eff' }),
             },
             {
+                name: 'upcoming-ver-128-ok',
+                enters: ['upcoming-valid'],
+                build: (): ContextBoundaryHistory => ({ op: 'upcoming', upCase: 'ver-128-ok' }),
+            },
+            {
+                name: 'upcoming-rev-513-fail',
+                enters: ['upcoming-rejected'],
+                build: (): ContextBoundaryHistory => ({ op: 'upcoming', upCase: 'rev-513-fail' }),
+            },
+            {
+                name: 'upcoming-enf-before-eff',
+                enters: ['upcoming-rejected'],
+                build: (): ContextBoundaryHistory => ({ op: 'upcoming', upCase: 'enf-before-eff' }),
+            },
+            {
+                name: 'upcoming-enf-eq-eff',
+                enters: ['upcoming-valid'],
+                build: (): ContextBoundaryHistory => ({ op: 'upcoming', upCase: 'enf-eq-eff' }),
+            },
+            {
                 name: 'override-merged',
                 enters: ['override-merged'],
                 build: (): ContextBoundaryHistory => ({ op: 'override-merge', variant: 'minimal-override' }),
+            },
+            {
+                name: 'override-req-true-explicit-rev',
+                enters: ['override-merged'],
+                build: (): ContextBoundaryHistory => ({
+                    op: 'override-merge',
+                    variant: 'req-true-explicit-revocable',
+                }),
+            },
+            {
+                name: 'override-ver-change-clears-revs',
+                enters: ['override-merged'],
+                build: (): ContextBoundaryHistory => ({
+                    op: 'override-merge',
+                    variant: 'version-change-clears-revs',
+                }),
+            },
+            {
+                name: 'override-scopes-path',
+                enters: ['override-merged'],
+                build: (): ContextBoundaryHistory => ({
+                    op: 'override-merge',
+                    variant: 'scopes-path',
+                }),
             },
             {
                 name: 'when-error',
@@ -3863,6 +4110,153 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     }
                     return
                 }
+                if (h.mode === 'post-merge-no-poison') {
+                    vi.useFakeTimers({ toFake: ['Date'] })
+                    try {
+                        const baseEffDocs = [baseContextDoc({ effectiveAt: new Date(5000), enforceAt: null })]
+                        const baseEffMap = new Map(baseEffDocs.map((d) => [d.id, d]))
+                        let staleMode: 'ok' | 'bad-merge' | 'err' = 'ok'
+                        const staleLkgResolver = mods.context.createDocumentResolver(
+                            baseEffDocs,
+                            baseEffMap,
+                            false,
+                            () => {
+                                if (staleMode === 'err') throw new Error('source down')
+                                if (staleMode === 'bad-merge') {
+                                    return { terms: { version: 'v2-bad', enforceAt: new Date(4000) } }
+                                }
+                                return { terms: { version: 'v1-ok' } }
+                            },
+                            { ttlMs: 1000, staleIfError: true },
+                        )
+                        vi.setSystemTime(new Date(1000))
+                        const staleLkgFirst = await settledDetailed(async () => {
+                            const r = await staleLkgResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(1000),
+                            })
+                            return r[0]!.version
+                        })
+                        vi.setSystemTime(new Date(2500))
+                        staleMode = 'bad-merge'
+                        const staleLkgAfterBadMerge = await settledDetailed(async () => {
+                            const r = await staleLkgResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(2500),
+                            })
+                            return r[0]!.version
+                        })
+                        vi.setSystemTime(new Date(2600))
+                        staleMode = 'err'
+                        const staleLkgAfterErr = await settledDetailed(async () => {
+                            const r = await staleLkgResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(2600),
+                            })
+                            return r[0]!.version
+                        })
+
+                        let noStaleMode: 'bad-merge' | 'good' = 'bad-merge'
+                        const noStaleResolver = mods.context.createDocumentResolver(
+                            baseEffDocs,
+                            baseEffMap,
+                            false,
+                            () => {
+                                if (noStaleMode === 'bad-merge') {
+                                    return { terms: { version: 'v2-bad', enforceAt: new Date(4000) } }
+                                }
+                                return { terms: { version: 'v2-ok', enforceAt: new Date(6000) } }
+                            },
+                            { ttlMs: 1000, staleIfError: false },
+                        )
+                        vi.setSystemTime(new Date(1000))
+                        const noStaleBadMerge = await settledDetailed(async () => {
+                            const r = await noStaleResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(1000),
+                            })
+                            return r[0]!.version
+                        })
+                        noStaleMode = 'good'
+                        vi.setSystemTime(new Date(1100))
+                        const noStaleRetryGood = await settledDetailed(async () => {
+                            const r = await noStaleResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(1100),
+                            })
+                            return r[0]!.version
+                        })
+
+                        const dbRel = createMemoryDb()
+                        dbRel.seedRow('consentRelease', {
+                            id: 'rel-1',
+                            document: 'terms',
+                            version: 'db-1',
+                            revision: null,
+                            revisions: null,
+                            effectiveAt: new Date(500),
+                            enforceAt: new Date(500),
+                            createdAt: new Date(100),
+                        })
+                        let dbRelMode: 'bad-merge' | 'good' = 'bad-merge'
+                        const dbRelResolver = mods.context.createDocumentResolver(
+                            docs,
+                            docMap,
+                            true,
+                            () => {
+                                if (dbRelMode === 'bad-merge') {
+                                    return { terms: { version: 'v3-bad', enforceAt: new Date(400) } }
+                                }
+                                return { terms: { version: 'v3-ok', enforceAt: new Date(600) } }
+                            },
+                            { ttlMs: 1000, staleIfError: false },
+                        )
+                        vi.setSystemTime(new Date(1000))
+                        const dbReleaseBadMerge = await settledDetailed(async () => {
+                            const r = await dbRelResolver({
+                                adapter: dbRel.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(1000),
+                            })
+                            return r[0]!.version
+                        })
+                        dbRelMode = 'good'
+                        vi.setSystemTime(new Date(1100))
+                        const dbReleaseRetryGood = await settledDetailed(async () => {
+                            const r = await dbRelResolver({
+                                adapter: dbRel.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(1100),
+                            })
+                            return r[0]!.version
+                        })
+
+                        observe('boundary', {
+                            staleLkgFirst,
+                            staleLkgAfterBadMerge,
+                            staleLkgAfterErr,
+                            noStaleBadMerge,
+                            noStaleRetryGood,
+                            dbReleaseBadMerge,
+                            dbReleaseRetryGood,
+                        })
+                    } finally {
+                        vi.useRealTimers()
+                    }
+                    return
+                }
                 vi.useFakeTimers({ toFake: ['Date'] })
                 try {
                     vi.setSystemTime(new Date(1000))
@@ -4075,10 +4469,27 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     'ver-array': { version: ['3.0'], effectiveAt: new Date(5000) },
                     'ver-num': { version: 123, effectiveAt: new Date(5000) },
                     'ver-empty': { version: '', effectiveAt: new Date(5000) },
+                    'ver-128-ok': { version: 'v'.repeat(128), effectiveAt: new Date(5000) },
+                    'ver-129-fail': { version: 'v'.repeat(129), effectiveAt: new Date(5000) },
                     'bad-eff': { version: '3.0', effectiveAt: 'bad' },
                     'bad-enf': { version: '3.0', effectiveAt: new Date(5000), enforceAt: 'bad' },
+                    'enf-before-eff': { version: '3.2', effectiveAt: new Date(5000), enforceAt: new Date(4999) },
+                    'enf-eq-eff': {
+                        version: '3.2',
+                        revision: 'r1',
+                        effectiveAt: new Date(5000),
+                        enforceAt: new Date(5000),
+                    },
                     'rev-num': { version: '3.0', effectiveAt: new Date(5000), revision: 123 },
                     'rev-empty': { version: '3.0', effectiveAt: new Date(5000), revision: '' },
+                    'rev-512-ok': { version: '3.0', effectiveAt: new Date(5000), revision: 'r'.repeat(512) },
+                    'rev-513-fail': { version: '3.0', effectiveAt: new Date(5000), revision: 'r'.repeat(513) },
+                    'both-rev-revs': {
+                        version: '3.0',
+                        effectiveAt: new Date(5000),
+                        revision: 'r1',
+                        revisions: { en: 'r1' },
+                    },
                     'empty-revs': { version: '3.0', effectiveAt: new Date(5000), revisions: {} },
                 }
                 const upPayload = upMap[h.upCase]
@@ -4089,28 +4500,34 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     () => ({ terms: { version: '2.0', upcoming: upPayload } }) as never,
                     undefined,
                 )
-                const out = await settledDetailed(() =>
-                    resolver({ adapter: db.adapter, context: undefined, headers: new Headers(), now: new Date(1000) }),
-                )
-                if (!('returned' in out)) {
-                    observe('boundary', out)
-                    return
-                }
-                const up = out.returned[0]!.upcoming
-                observe('boundary', {
-                    returned:
-                        up === undefined
-                            ? 'UNDEFINED'
-                            : up === null
-                              ? null
-                              : {
-                                    version: up.version,
-                                    revision: up.revision,
-                                    revisions: up.revisions,
-                                    effectiveAtMs: up.effectiveAt.getTime(),
-                                    enforceAtMs: up.enforceAt.getTime(),
-                                },
+                const out = await settledDetailed(async () => {
+                    const resDocs = await resolver({
+                        adapter: db.adapter,
+                        context: undefined,
+                        headers: new Headers(),
+                        now: new Date(1000),
+                    })
+                    const up = resDocs[0]!.upcoming
+                    if (up === undefined) return 'UNDEFINED'
+                    if (up === null) return null
+                    if (h.upCase === 'ver-128-ok' || h.upCase === 'rev-512-ok') {
+                        return {
+                            versionLen: up.version.length,
+                            revisionLen: up.revision?.length ?? null,
+                            revisions: up.revisions,
+                            effectiveAtMs: up.effectiveAt.getTime(),
+                            enforceAtMs: up.enforceAt.getTime(),
+                        }
+                    }
+                    return {
+                        version: up.version,
+                        revision: up.revision,
+                        revisions: up.revisions,
+                        effectiveAtMs: up.effectiveAt.getTime(),
+                        enforceAtMs: up.enforceAt.getTime(),
+                    }
                 })
+                observe('boundary', out)
                 return
             }
 
@@ -4143,9 +4560,17 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                             upcoming: null,
                         },
                     },
-                    'switch-rev-to-revs': { override: { version: '1.7', revisions: { en: 'new-en' } } },
+                    'switch-rev-to-revs': { override: { version: '1.0', revisions: { en: 'new-en' } } },
                     'switch-revs-to-rev': {
-                        override: { version: '1.7', revision: 'new-r' },
+                        override: { version: '1.0', revision: 'new-r' },
+                        docOverride: { revisions: { en: 'base-en' }, revision: null },
+                    },
+                    'version-change-clears-revs': {
+                        override: { version: '1.5' },
+                        docOverride: { revisions: { en: 'base-en' }, revision: null },
+                    },
+                    'null-rev-keeps-revs': {
+                        override: { version: '1.0', revision: null },
                         docOverride: { revisions: { en: 'base-en' }, revision: null },
                     },
                     'eff-only': { override: { version: '1.8', effectiveAt: new Date(3000) } },
@@ -4154,6 +4579,18 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     },
                     'req-false-auto-rev': { override: { version: '1.9', required: false } },
                     'req-false-explicit-rev': { override: { version: '1.9', required: false, revocable: false } },
+                    'req-true-explicit-revocable': {
+                        override: { version: '1.0', required: true },
+                        docOverride: { required: true, revocable: true, explicitRevocable: true },
+                    },
+                    'req-false-explicit-non-revocable': {
+                        override: { version: '1.0', required: false },
+                        docOverride: { required: false, revocable: false, explicitRevocable: true },
+                    },
+                    'req-true-explicit-revocable-overridden': {
+                        override: { version: '1.0', required: true, revocable: false },
+                        docOverride: { required: true, revocable: true, explicitRevocable: true },
+                    },
                     'rev-only': { override: { version: '1.9', revocable: true } },
                     'scopes-path': { override: { version: '1.9', path: '/override', scopes: ['s1', 's2'] } },
                     'enf-before-base-eff': {
@@ -4165,10 +4602,10 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                         docOverride: { effectiveAt: new Date(5000), enforceAt: null },
                     },
                     'preserve-base-revs': {
-                        override: { version: '1.5' },
+                        override: { version: '1.0' },
                         docOverride: { revisions: { en: 'base-en' }, revision: null },
                     },
-                    'null-revs-keeps-rev': { override: { version: '1.6', revisions: null } },
+                    'null-revs-keeps-rev': { override: { version: '1.0', revisions: null } },
                 }
                 const spec = specs[h.variant]
                 const targetDocs = spec.docOverride
@@ -4191,15 +4628,16 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     () => ({ terms: spec.override }) as never,
                     undefined,
                 )
-                const out = await settledDetailed(() =>
-                    resolver({
+                const out = await settledDetailed(async () => {
+                    const evaluated = await resolver({
                         adapter: dbEmpty.adapter,
                         context: undefined,
                         headers: new Headers(),
                         now: new Date(1000),
-                    }),
-                )
-                observe('boundary', 'returned' in out ? { returned: serializeEvaluatedDoc(out.returned[0]!) } : out)
+                    })
+                    return serializeEvaluatedDoc(evaluated[0]!)
+                })
+                observe('boundary', out)
                 return
             }
 
