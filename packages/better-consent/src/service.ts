@@ -324,6 +324,23 @@ export async function presentConsentRecord(
     }
 }
 
+export async function tryPresentConsentRecords(
+    fields: ConsentFields<unknown>,
+    rows: readonly StoredConsentRecord[],
+): Promise<{
+    records: ConsentRecord<ConsentFields<unknown>, string, string | null>[] | null
+    output: 'ok' | 'failed'
+}> {
+    try {
+        return {
+            records: await Promise.all(rows.map((row) => presentConsentRecord(fields, row))),
+            output: 'ok',
+        }
+    } catch {
+        return { records: null, output: 'failed' }
+    }
+}
+
 export interface PlannedConsentWrite {
     document: string
     version: string
@@ -833,8 +850,9 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             serial?: boolean | undefined
         },
     ): Promise<{
-        records: ConsentRecord<ConsentFields<unknown>, string, string | null>[]
+        records: ConsentRecord<ConsentFields<unknown>, string, string | null>[] | null
         transferred: number
+        output: 'ok' | 'failed'
         hooks: ConsentHookResult
     }> {
         const filterSet = input.documents ? new Set(input.documents) : null
@@ -849,14 +867,14 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             }
         }
         if (input.fromUserId === input.toUserId) {
-            return { records: [], transferred: 0, hooks: { status: 'skipped', failed: [] } }
+            return { records: [], transferred: 0, output: 'ok', hooks: { status: 'skipped', failed: [] } }
         }
 
         const sourceRows = (await loadUserConsentRows(adapter, input.fromUserId, Boolean(input.serial))).filter(
             (row) => !filterSet || filterSet.has(row.document),
         )
         if (sourceRows.length === 0) {
-            return { records: [], transferred: 0, hooks: { status: 'skipped', failed: [] } }
+            return { records: [], transferred: 0, output: 'ok', hooks: { status: 'skipped', failed: [] } }
         }
 
         const targetRows = await loadUserConsentRows(adapter, input.toUserId)
@@ -866,7 +884,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         const seenSourceSignatures = new Set<string>()
         const prevSourceTsByDoc = new Map<string, Date>()
 
-        const inserted: StoredConsentRecord[] = []
+        const toInsert: Record<string, unknown>[] = []
         for (const row of sourceRows) {
             const rawCreatedAt = toDate(row.createdAt, 'consent createdAt')
             const rawSig = transferSignatureWithDate(row, rawCreatedAt)
@@ -884,32 +902,46 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                 if (Object.hasOwn(row, key)) customData[key] = row[key]
             }
 
-            const created = await adapter.create<Record<string, unknown>, StoredConsentRecord>({
-                model: 'consent',
-                data: {
-                    ...customData,
-                    userId: input.toUserId,
-                    document: row.document,
-                    version: row.version,
-                    action: row.action,
-                    variant: row.variant ?? null,
-                    revision: row.revision ?? null,
-                    createdAt: effectiveCreatedAt,
-                },
+            toInsert.push({
+                ...customData,
+                userId: input.toUserId,
+                document: row.document,
+                version: row.version,
+                action: row.action,
+                variant: row.variant ?? null,
+                revision: row.revision ?? null,
+                createdAt: effectiveCreatedAt,
             })
-            inserted.push(created)
         }
 
-        if (inserted.length === 0) {
-            return { records: [], transferred: 0, hooks: { status: 'skipped', failed: [] } }
+        if (toInsert.length === 0) {
+            return { records: [], transferred: 0, output: 'ok', hooks: { status: 'skipped', failed: [] } }
         }
 
-        const records = await Promise.all(inserted.map((row) => presentConsentRecord(config.consentFields, row)))
-        const context = await resolveUserContext(options.context, {
-            user: null,
-            session: null,
-            headers: input.headers,
-        })
+        let context: unknown
+        if (options.context !== undefined) {
+            const toUser = await adapter.findOne<ConsentUser>({
+                model: 'user',
+                where: [{ field: 'id', value: input.toUserId }],
+            })
+            context = await resolveUserContext(options.context, {
+                user: toUser ?? null,
+                session: null,
+                headers: input.headers,
+            })
+        }
+
+        const inserted: StoredConsentRecord[] = []
+        for (const data of toInsert) {
+            inserted.push(
+                await adapter.create<Record<string, unknown>, StoredConsentRecord>({
+                    model: 'consent',
+                    data,
+                }),
+            )
+        }
+
+        const { records, output } = await tryPresentConsentRecords(config.consentFields, inserted)
         const hooks = await runAfterHook(
             logger,
             options.hooks?.transfer?.after,
@@ -919,6 +951,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                 headers: input.headers,
                 context,
                 records,
+                output,
             },
             'transfer',
             input.toUserId,
@@ -926,7 +959,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             options.onHookError,
         )
 
-        return { records, transferred: records.length, hooks }
+        return { records, transferred: inserted.length, output, hooks }
     }
 
     return {

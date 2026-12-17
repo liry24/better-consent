@@ -329,4 +329,62 @@ describe('fields normalization & Standard Schema validation', () => {
             ),
         ).rejects.toThrow(/size limit/u)
     })
+
+    it('runs custom field transform.input and transform.output in prepare/present without leaking user transform onto schemaFields', async () => {
+        let inCalls = 0
+        let outCalls = 0
+        const config = buildConsentConfig(
+            runtimeOpts({
+                fields: {
+                    encodedNote: {
+                        type: 'string',
+                        required: false,
+                        transform: {
+                            input: (value) => {
+                                inCalls++
+                                return `enc:${typeof value === 'string' ? value : ''}`
+                            },
+                            output: (value) => {
+                                outCalls++
+                                return typeof value === 'string' && value.startsWith('enc:') ? value.slice(4) : value
+                            },
+                        },
+                    },
+                    meta: {
+                        type: 'json',
+                        transform: {
+                            input: (value) => {
+                                inCalls++
+                                return value
+                            },
+                            output: (value) => {
+                                outCalls++
+                                return value
+                            },
+                        },
+                    },
+                },
+            }),
+        )
+
+        expect(config.schema.consent?.fields.encodedNote?.transform).toBeUndefined()
+        expect(config.schema.consent?.fields.meta?.transform?.output).toBeTypeOf('function')
+
+        const prepared = await prepareFields(config.consentFields, {
+            encodedNote: 'hello',
+            meta: { at: '2026-01-01T00:00:00.000Z' },
+        })
+        expect(prepared).toEqual({
+            encodedNote: 'enc:hello',
+            meta: { at: '2026-01-01T00:00:00.000Z' },
+        })
+        expect(inCalls).toBe(2)
+
+        const presented = await presentFields(config.consentFields, prepared)
+        expect(presented).toEqual({
+            encodedNote: 'hello',
+            meta: { at: '2026-01-01T00:00:00.000Z' },
+        })
+        expect(outCalls).toBe(2)
+    })
 })

@@ -284,11 +284,49 @@ export function validateAndWrapCustomFields<TContext>(
             }
         }
         logical[key] = field
-        const { validate: _validate, resolve: _resolve, ...dbAttr } = field
+        const { validate: _validate, resolve: _resolve, transform: _transform, ...dbAttr } = field
         schemaFields[key] = wrapJsonFieldOutput(dbAttr)
     }
 
     return { logical, schemaFields }
+}
+
+async function finalizePreparedValue<TContext>(
+    key: string,
+    field: ConsentField<TContext>,
+    rawValue: unknown,
+    isResolved: boolean,
+): Promise<unknown> {
+    if (rawValue === undefined || rawValue === null) {
+        if (field.required !== false) {
+            invalidFields(
+                isResolved
+                    ? `Resolved consent field cannot be empty: ${key}`
+                    : `Required consent field is missing: ${key}`,
+            )
+        }
+        return null
+    }
+    if (field.transform?.input) {
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Better Auth DBFieldAttribute transform expects DBPrimitive while runtime values are validated by the transform wrapper.
+        return field.transform.input(rawValue as DBPrimitive)
+    }
+    const value = field.type === 'date' && typeof rawValue === 'string' ? new Date(rawValue) : rawValue
+    if (field.type === 'json') {
+        const normalized = normalizeJsonContainer(value)
+        if (normalized === undefined) {
+            invalidFields(
+                isResolved ? `Invalid resolved JSON consent field: ${key}` : `Invalid JSON consent field: ${key}`,
+            )
+        }
+        return normalized
+    }
+    if (!matchesFieldType(value, field)) {
+        invalidFields(
+            isResolved ? `Invalid resolved value for consent field: ${key}` : `Invalid value for consent field: ${key}`,
+        )
+    }
+    return value
 }
 
 export async function prepareFields<TContext>(
@@ -340,22 +378,7 @@ export async function prepareFields<TContext>(
             value = await runValidator(inputValidator, value)
         }
 
-        if (value === undefined || value === null) {
-            if (field.required !== false) invalidFields(`Required consent field is missing: ${key}`)
-            value = null
-        } else {
-            if (field.type === 'date' && typeof value === 'string') {
-                value = new Date(value)
-            }
-            if (field.type === 'json' && !field.transform?.input) {
-                const normalized = normalizeJsonContainer(value)
-                if (normalized === undefined) invalidFields(`Invalid JSON consent field: ${key}`)
-                value = normalized
-            } else if (!field.transform?.input && !matchesFieldType(value, field)) {
-                invalidFields(`Invalid value for consent field: ${key}`)
-            }
-        }
-        values[key] = value
+        values[key] = await finalizePreparedValue(key, field, value, false)
     }
 
     for (const [key, field] of deferredResolve) {
@@ -370,26 +393,15 @@ export async function prepareFields<TContext>(
                 message: `Failed to resolve managed consent field: ${key}`,
             })
         }
-        if (resolvedValue === undefined || resolvedValue === null) {
-            if (field.required !== false) invalidFields(`Resolved consent field cannot be empty: ${key}`)
-            resolvedValue = null
-        } else {
-            if (field.type === 'date' && typeof resolvedValue === 'string') {
-                resolvedValue = new Date(resolvedValue)
-            }
-            if (field.type === 'json' && !field.transform?.input) {
-                const normalized = normalizeJsonContainer(resolvedValue)
-                if (normalized === undefined) invalidFields(`Invalid resolved JSON consent field: ${key}`)
-                resolvedValue = normalized
-            } else if (!field.transform?.input && !matchesFieldType(resolvedValue, field)) {
-                invalidFields(`Invalid resolved value for consent field: ${key}`)
-            }
-        }
-        values[key] = resolvedValue
+        values[key] = await finalizePreparedValue(key, field, resolvedValue, true)
     }
 
     checkPayloadSize(values, maxBytes)
     return values
+}
+
+function outputError(message: string): never {
+    throw new APIError('INTERNAL_SERVER_ERROR', { code: 'CONSENT_OUTPUT_ERROR', message })
 }
 
 export async function presentFields<TContext>(
@@ -400,23 +412,21 @@ export async function presentFields<TContext>(
     for (const [key, field] of Object.entries(fields)) {
         if (field.returned === false) continue
         let value: unknown = row[key] ?? null
-        if (field.validator?.output) {
-            try {
+        try {
+            if (field.transform?.output) {
+                // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Better Auth DBFieldAttribute transform expects DBPrimitive at runtime.
+                value = await field.transform.output(value as DBPrimitive)
+            }
+            if (field.validator?.output) {
                 const validated = await field.validator.output['~standard'].validate(value)
                 if (validated.issues) {
-                    throw new APIError('INTERNAL_SERVER_ERROR', {
-                        code: 'CONSENT_OUTPUT_ERROR',
-                        message: `Stored consent field failed output validation: ${key}`,
-                    })
+                    outputError(`Stored consent field failed output validation: ${key}`)
                 }
                 value = validated.value ?? null
-            } catch (error) {
-                if (error instanceof APIError) throw error
-                throw new APIError('INTERNAL_SERVER_ERROR', {
-                    code: 'CONSENT_OUTPUT_ERROR',
-                    message: `Stored consent field failed output validation: ${key}`,
-                })
             }
+        } catch (error) {
+            if (error instanceof APIError) throw error
+            outputError(`Stored consent field failed output validation: ${key}`)
         }
         out[key] = value
     }
