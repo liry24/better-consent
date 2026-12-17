@@ -2847,9 +2847,11 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
     ],
 })
 
+type LocaleMode = 'default' | 'custom-normalized' | 'empty'
+
 interface ClientHistory {
     readonly pathname: string
-    readonly useCustomLocale: boolean
+    readonly localeMode: LocaleMode
     readonly useExemptStatus: boolean
     readonly startSignedIn: boolean
     readonly triggerAccountSwitchRace: boolean
@@ -2857,17 +2859,35 @@ interface ClientHistory {
     readonly triggerAcceptRefetch: boolean
 }
 
+const VALID_BCP47_MODEL_TAGS = new Set(['ja', 'en-us', 'es-419', 'zh-hans-cn', 'pt_br'])
+
 const clientHistoryArb: fc.Arbitrary<ClientHistory> = fc.record({
     pathname: fc.constantFrom(
         '/legal/terms',
         '/ja/legal/terms?tab=1',
+        '/JA/legal/terms',
         '/en-US/settings/account',
+        '/en-us/settings/account',
+        '/es-419/legal/terms',
+        '/zh-hans-CN/legal/terms',
+        '/zh-HANS-CN/legal/terms',
+        '/pt_br/legal/terms',
+        '/in-app/legal/terms',
+        '/id-123/legal/terms',
+        '/zz/legal/terms',
+        '/en-ZZ/legal/terms',
+        '/en-zz/legal/terms',
+        '/en-Xxxx/legal/terms',
+        '/en-Zzzz/legal/terms',
+        '/en-zzzz/legal/terms',
+        '/xx-US/legal/terms',
         '/intl-jp/legal/terms',
+        '/INTL-JP/legal/terms',
         '/legal/terms-other',
         '/dashboard/../legal/%74erms',
         '/bad/%E0%A4%A',
     ),
-    useCustomLocale: fc.boolean(),
+    localeMode: fc.constantFrom<LocaleMode>('default', 'custom-normalized', 'empty'),
     useExemptStatus: fc.boolean(),
     startSignedIn: fc.boolean(),
     triggerAccountSwitchRace: fc.boolean(),
@@ -2875,7 +2895,7 @@ const clientHistoryArb: fc.Arbitrary<ClientHistory> = fc.record({
     triggerAcceptRefetch: fc.boolean(),
 })
 
-function modelExempt(pathname: string, useCustomLocale: boolean, useExemptStatus: boolean): boolean {
+function modelExempt(pathname: string, localeMode: LocaleMode, useExemptStatus: boolean): boolean {
     let base = pathname.split('?')[0]?.split('#')[0] ?? '/'
     try {
         base = decodeURIComponent(base)
@@ -2892,10 +2912,13 @@ function modelExempt(pathname: string, useCustomLocale: boolean, useExemptStatus
     const parts = norm.slice(1).split('/').filter(Boolean)
     const cands = [norm]
     if (parts.length >= 2) {
-        const first = parts[0]!
-        const isLoc = useCustomLocale
-            ? ['intl-jp'].includes(first)
-            : /^[a-z]{2}(?:[-_](?:[a-zA-Z]{2,4}|[0-9]{3}))*$/u.test(first)
+        const firstLower = parts[0]!.toLowerCase()
+        const isLoc =
+            localeMode === 'custom-normalized'
+                ? firstLower === 'intl-jp'
+                : localeMode === 'default'
+                  ? VALID_BCP47_MODEL_TAGS.has(firstLower)
+                  : false
         if (isLoc) cands.push(`/${parts.slice(1).join('/')}`)
     }
     return cands.some(
@@ -2912,7 +2935,7 @@ function modelClient(h: ClientHistory): readonly Entry[] {
             ? !h.triggerAcceptRefetch
             : false
     return [
-        ['exempt', { returned: modelExempt(h.pathname, h.useCustomLocale, h.useExemptStatus) }],
+        ['exempt', { returned: modelExempt(h.pathname, h.localeMode, h.useExemptStatus) }],
         ['hasConsentAccepted', { returned: h.useExemptStatus }],
         ['hasConsentMarketing', { returned: false }],
         ['finalNeedsConsent', expectedNeeds],
@@ -2922,6 +2945,8 @@ function modelClient(h: ClientHistory): readonly Entry[] {
 const CLIENT_STATES = [
     'locale-exempt-matched',
     'custom-locale-matched',
+    'non-locale-rejected',
+    'empty-locales-disabled',
     'sibling-boundary-safe',
     'unauthenticated-idle',
     'stale-epoch-discarded',
@@ -2985,7 +3010,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                 enters: ['locale-exempt-matched', 'stale-epoch-discarded', 'accept-listener-refetched'],
                 build: () => ({
                     pathname: '/ja/legal/terms?tab=1',
-                    useCustomLocale: false,
+                    localeMode: 'default',
                     useExemptStatus: true,
                     startSignedIn: true,
                     triggerAccountSwitchRace: true,
@@ -2997,8 +3022,8 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                 name: 'custom-locale-and-signout',
                 enters: ['custom-locale-matched', 'signout-cleared'],
                 build: () => ({
-                    pathname: '/intl-jp/legal/terms',
-                    useCustomLocale: true,
+                    pathname: '/INTL-JP/legal/terms',
+                    localeMode: 'custom-normalized',
                     useExemptStatus: true,
                     startSignedIn: true,
                     triggerAccountSwitchRace: false,
@@ -3011,7 +3036,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                 enters: ['unauthenticated-idle', 'sibling-boundary-safe'],
                 build: () => ({
                     pathname: '/legal/terms-other',
-                    useCustomLocale: false,
+                    localeMode: 'default',
                     useExemptStatus: true,
                     startSignedIn: false,
                     triggerAccountSwitchRace: false,
@@ -3019,14 +3044,83 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAcceptRefetch: false,
                 }),
             },
+            {
+                name: 'empty-locales-disables-implicit',
+                enters: ['empty-locales-disabled'],
+                build: () => ({
+                    pathname: '/ja/legal/terms?tab=1',
+                    localeMode: 'empty',
+                    useExemptStatus: true,
+                    startSignedIn: false,
+                    triggerAccountSwitchRace: false,
+                    triggerSignOut: false,
+                    triggerAcceptRefetch: false,
+                }),
+            },
+            ...(
+                [
+                    '/in-app/legal/terms',
+                    '/id-123/legal/terms',
+                    '/zz/legal/terms',
+                    '/en-ZZ/legal/terms',
+                    '/en-zz/legal/terms',
+                    '/en-Xxxx/legal/terms',
+                    '/en-Zzzz/legal/terms',
+                    '/en-zzzz/legal/terms',
+                    '/xx-US/legal/terms',
+                ] as const
+            ).map((badPath) => ({
+                name: `reject-non-locale-${badPath.split('/')[1]}`,
+                enters: ['non-locale-rejected'] as const,
+                build: (): ClientHistory => ({
+                    pathname: badPath,
+                    localeMode: 'default',
+                    useExemptStatus: true,
+                    startSignedIn: false,
+                    triggerAccountSwitchRace: false,
+                    triggerSignOut: false,
+                    triggerAcceptRefetch: false,
+                }),
+            })),
+            ...(
+                [
+                    '/zh-hans-CN/legal/terms',
+                    '/zh-HANS-CN/legal/terms',
+                    '/pt_br/legal/terms',
+                    '/es-419/legal/terms',
+                ] as const
+            ).map((tagPath) => ({
+                name: `accept-bcp47-${tagPath.split('/')[1]}`,
+                enters: ['locale-exempt-matched'] as const,
+                build: (): ClientHistory => ({
+                    pathname: tagPath,
+                    localeMode: 'default',
+                    useExemptStatus: true,
+                    startSignedIn: false,
+                    triggerAccountSwitchRace: false,
+                    triggerSignOut: false,
+                    triggerAcceptRefetch: false,
+                }),
+            })),
         ],
     },
     reached: (h) => {
         const states: string[] = []
-        if (!h.useCustomLocale && h.useExemptStatus && modelExempt(h.pathname, false, true))
+        if (h.localeMode === 'default' && h.useExemptStatus && modelExempt(h.pathname, 'default', true))
             states.push('locale-exempt-matched')
-        if (h.useCustomLocale && h.useExemptStatus && h.pathname === '/intl-jp/legal/terms')
+        if (
+            h.localeMode === 'custom-normalized' &&
+            h.useExemptStatus &&
+            (h.pathname === '/intl-jp/legal/terms' || h.pathname === '/INTL-JP/legal/terms')
+        )
             states.push('custom-locale-matched')
+        if (
+            h.localeMode === 'default' &&
+            !modelExempt(h.pathname, 'default', true) &&
+            h.pathname.endsWith('/legal/terms')
+        )
+            states.push('non-locale-rejected')
+        if (h.localeMode === 'empty' && !modelExempt(h.pathname, 'empty', true)) states.push('empty-locales-disabled')
         if (h.pathname === '/legal/terms-other') states.push('sibling-boundary-safe')
         if (!h.startSignedIn) states.push('unauthenticated-idle')
         if (h.startSignedIn && !h.triggerSignOut && h.triggerAccountSwitchRace) {
@@ -3079,7 +3173,11 @@ oracleProperty<ClientHistory, readonly Entry[]>({
             outcome(() =>
                 mods.client.isConsentExemptPath(h.pathname, h.useExemptStatus ? baseStatus : null, {
                     exemptPaths: ['/settings/*'],
-                    ...(h.useCustomLocale ? { locales: ['intl-jp'] } : {}),
+                    ...(h.localeMode === 'custom-normalized'
+                        ? { locales: [' //intl-jp// '] }
+                        : h.localeMode === 'empty'
+                          ? { locales: [] }
+                          : {}),
                 }),
             ),
         )

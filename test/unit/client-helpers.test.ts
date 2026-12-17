@@ -64,12 +64,34 @@ describe('client helpers: hasConsent & isConsentExemptPath', () => {
         expect(isConsentExemptPath('/fr/support', status, opts)).toBe(true)
         expect(isConsentExemptPath('/help/faq', status, opts)).toBe(true)
 
-        // Custom locale list
+        // Custom locale list normalization (whitespace, surrounding slashes, and case-insensitive matching)
         expect(
-            isConsentExemptPath('/intl-jp/legal/terms', status, {
-                locales: ['intl-jp'],
+            isConsentExemptPath('/INTL-JP/legal/terms', status, {
+                locales: [' //intl-jp// ', ' /Fr/ '],
             }),
         ).toBe(true)
+        expect(
+            isConsentExemptPath('/fr/legal/terms', status, {
+                locales: [' //intl-jp// ', ' /Fr/ '],
+            }),
+        ).toBe(true)
+        expect(isConsentExemptPath('/ja/legal/terms', status, { locales: [] })).toBe(false)
+
+        // Valid BCP-47 locales with script/region (various cases and separators)
+        expect(isConsentExemptPath('/JA/legal/terms', status, opts)).toBe(true)
+        expect(isConsentExemptPath('/es-419/legal/terms', status, opts)).toBe(true)
+        expect(isConsentExemptPath('/zh-hans-CN/legal/terms', status, opts)).toBe(true)
+        expect(isConsentExemptPath('/zh-HANS-CN/legal/terms', status, opts)).toBe(true)
+        expect(isConsentExemptPath('/pt_br/legal/terms', status, opts)).toBe(true)
+
+        // Non-locale 2-letter/hyphenated segments and unknown/private-use subtags are never stripped
+        expect(isConsentExemptPath('/in-app/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/id-123/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/zz/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/en-ZZ/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/en-Xxxx/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/en-Zzzz/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/xx-US/legal/terms', status, opts)).toBe(false)
 
         // Path traversal normalization & prefix boundary protection
         expect(isConsentExemptPath('/dashboard/../legal/%74erms', status, opts)).toBe(true)

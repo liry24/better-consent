@@ -34,6 +34,12 @@ export type {
 
 export interface ConsentExemptPathOptions {
     exemptPaths?: readonly (string | RegExp)[] | undefined
+    /**
+     * Explicit locale path prefixes to strip before matching exempt routes (case-insensitive; surrounding whitespace and
+     * slashes are normalized). When omitted, only strict BCP-47 tags (`language[-script][-region]`) validated via
+     * `Intl.DisplayNames` are stripped. Pass `[]` to disable implicit locale stripping or an explicit allowlist when
+     * app routes share a 2-letter ISO 639-1 code (for example `/my/*` or `/id/*`).
+     */
     locales?: readonly string[] | undefined
 }
 
@@ -75,14 +81,51 @@ function normalizePathname(rawPathname: string): string {
     return `/${segments.join('/')}`
 }
 
-const bcp47TwoLetterLocale = /^[a-z]{2}(?:[-_](?:[a-zA-Z]{2,4}|[0-9]{3}))*$/u
+const bcp47LocalePattern = /^([a-z]{2})(?:[-_]([a-z]{4}))?(?:[-_]([a-z]{2}|[0-9]{3}))?$/iu
+const localeLanguageNames = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' })
+const localeScriptNames = new Intl.DisplayNames(['en'], { type: 'script', fallback: 'none' })
+const localeRegionNames = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' })
+
+function normalizeLocaleList(locales: readonly string[]): Set<string> {
+    return new Set(
+        locales.map((entry) => {
+            const trimmed = entry.trim()
+            let start = 0
+            while (trimmed[start] === '/') start++
+            const stripped = trimmed.slice(start)
+            let end = stripped.length
+            while (stripped[end - 1] === '/') end--
+            return stripped.slice(0, end).toLowerCase()
+        }),
+    )
+}
+
+function isValidScript(script: string): boolean {
+    const titleScript = `${script[0]!.toUpperCase()}${script.slice(1).toLowerCase()}`
+    return titleScript !== 'Zzzz' && Boolean(localeScriptNames.of(titleScript))
+}
+
+function isValidRegion(region: string): boolean {
+    const upperRegion = region.toUpperCase()
+    return upperRegion !== 'ZZ' && Boolean(localeRegionNames.of(upperRegion))
+}
+
+function isValidBcp47Locale(segment: string): boolean {
+    const match = bcp47LocalePattern.exec(segment)
+    return Boolean(
+        match &&
+        localeLanguageNames.of(match[1]!) &&
+        (!match[2] || isValidScript(match[2])) &&
+        (!match[3] || isValidRegion(match[3])),
+    )
+}
 
 function candidatePathnames(pathname: string, locales: readonly string[] | undefined): string[] {
     const normalized = normalizePathname(pathname)
     const parts = normalized.slice(1).split('/').filter(Boolean)
     if (parts.length < 2) return [normalized]
     const first = parts[0]!
-    const isLocale = locales ? locales.includes(first) : bcp47TwoLetterLocale.test(first)
+    const isLocale = locales ? normalizeLocaleList(locales).has(first.toLowerCase()) : isValidBcp47Locale(first)
     if (!isLocale) return [normalized]
     return [normalized, `/${parts.slice(1).join('/')}`]
 }

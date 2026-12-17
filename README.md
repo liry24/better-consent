@@ -96,6 +96,8 @@ const bypassGate = isConsentExemptPath('/ja/legal/terms', status)
 
 During SSR (`typeof window === 'undefined'`), module-scoped `authClient.consent.refetch()` calls and shared-atom fallbacks in `authClient.consent.isExemptPath()` are disabled so user state can never leak across server requests. Always use stateless `await authClient.consent.status({ fetchOptions: { headers } })` (or `auth.api.getUserConsentStatus`) and pass the resolved `status` explicitly to `isConsentExemptPath(pathname, status)`.
 
+When `locales` is omitted, `isConsentExemptPath` only strips strict BCP-47 locale prefixes validated via `Intl.DisplayNames` (rejecting non-locale prefixes like `/in-app/*` or `/id-123/*`). Explicit `locales` entries are normalized by trimming whitespace, stripping leading/trailing slashes, and matching case-insensitively; pass `locales: []` to disable prefix stripping or an explicit allowlist when top-level routes collide with valid 2-letter ISO 639-1 language codes (such as `/my/*` or `/id/*`).
+
 ## Version Sources
 
 ### 1. Static Code Definitions
