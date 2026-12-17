@@ -76,10 +76,8 @@ optimization project.
   `node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md` in full.
 - Before you act on review findings, read
   `node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md` in full.
-- Lint each oracle file and each changed production file after you edit it.
-  Fix every report. Do not disable a rule.
-- Typecheck each oracle file after you edit it (Vitest strips types without
-  checking them).
+- Lint: ESLint is not used here (the toolchain uses Oxlint + Oxfmt + TypeScript 7 via `vite-plus`), so `@tanstack/eslint-plugin-oracles` is not installed. Its guardrails are replaced by the `test/oracles/**/*.ts` override in [vite.config.ts](vite.config.ts) (no `.skip`/`.only`, no `test`/`it`/`describe`/`suite`/`bench` from `vitest`, no `@fast-check/vitest`, no `fc.assert`/`fc.check`/`fc.pre`), by the gap check, and by review. Run `vp check` (or `vp run lint`) on each oracle file and each changed production file after you edit it. Fix every report. Do not disable a rule.
+- Typecheck each oracle file after you edit it with `vp run typecheck` (Vitest strips types without checking them).
 - Oracle files: `test/oracles/**/*.oracle.test.ts`. Gap check: `vp run oracles:gaps --source <file> --seed 20261208`.
 
 <!-- END @tanstack/oracles -->
