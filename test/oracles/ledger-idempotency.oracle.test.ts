@@ -2223,6 +2223,38 @@ function modelUpgradeRevision(kind: UpgradeRevisionKind): readonly Entry[] {
             ],
             ['variantEmpty', invalidVariantError('docNoRev')],
             ['variantTooLong', invalidVariantError('docNoRev')],
+            [
+                'revokeRevisionValidation',
+                {
+                    returned: {
+                        emptyRev: {
+                            threw: 'APIError',
+                            statusCode: 400,
+                            code: 'CONSENT_INVALID_REVISION',
+                            message: 'Invalid consent revision for document "docNoRev"',
+                        },
+                        rev513: {
+                            threw: 'APIError',
+                            statusCode: 400,
+                            code: 'CONSENT_INVALID_REVISION',
+                            message: 'Invalid consent revision for document "docNoRev"',
+                        },
+                        revCtrl: {
+                            threw: 'APIError',
+                            statusCode: 400,
+                            code: 'CONSENT_INVALID_REVISION',
+                            message: 'Invalid consent revision for document "docNoRev"',
+                        },
+                        revNonStr: {
+                            threw: 'APIError',
+                            statusCode: 400,
+                            code: 'CONSENT_INVALID_REVISION',
+                            message: 'Invalid consent revision for document "docNoRev"',
+                        },
+                        rev512Ok: { returned: 512 },
+                    },
+                },
+            ],
         ]
     }
     return [
@@ -3153,7 +3185,10 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     documents: { terms: { version: 'v1', effectiveAt: new Date(2000) } },
                     legacyAcceptedAt,
                 } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-                const lSvc = mods.service.createConsentService(lOpts, mods.schema.buildConsentConfig(lOpts))
+                const lSvc = mods.service.createConsentService(
+                    lOpts,
+                    mods.schema.buildConsentConfig({ documents: lOpts.documents }),
+                )
                 const r = await lSvc.getStatusForActor(
                     db.adapter,
                     {
@@ -3572,6 +3607,41 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         ),
                     ),
                 )
+                const probeRevokeRev = (revision: unknown) =>
+                    settledDetailed(async () => {
+                        const out = await svc3.revokeConsent(
+                            db3.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            {
+                                documents: [{ document: 'docNoRev', revision: revision as string }],
+                            },
+                            new Date(4500),
+                        )
+                        return out.records![0]!.revision?.length ?? 0
+                    })
+                const emptyRev = await probeRevokeRev('')
+                const rev513 = await probeRevokeRev('r'.repeat(513))
+                const revCtrl = await probeRevokeRev('bad\nrev')
+                const revNonStr = await probeRevokeRev(123)
+                await svc3.acceptConsent(
+                    db3.adapter,
+                    logger,
+                    sess,
+                    new Headers(),
+                    { documents: [{ document: 'docNoRev', version: 'v1' }] },
+                    new Date(4400),
+                )
+                observe('revokeRevisionValidation', {
+                    returned: {
+                        emptyRev,
+                        rev513,
+                        revCtrl,
+                        revNonStr,
+                        rev512Ok: await probeRevokeRev('r'.repeat(512)),
+                    },
+                })
                 return
             }
 

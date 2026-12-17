@@ -741,12 +741,43 @@ const revisionHistoryArb: fc.Arbitrary<RevisionHistory> = fc.record({
     variant: weighted(
         [2, fc.constant<string | null | undefined>(null)],
         [1, fc.constant<string | null | undefined>(undefined)],
-        [3, fc.constantFrom<string | null | undefined>('en', 'ja', 'fr', '', 'toString', 'exact-64', 'too-long')],
+        [
+            3,
+            fc.constantFrom<string | null | undefined>(
+                'en',
+                'ja',
+                'fr',
+                '',
+                'toString',
+                'exact-64',
+                'too-long',
+                'ctrl-low',
+                'ctrl-del',
+                'printable-edges',
+                'non-string',
+            ),
+        ],
     ),
     revision: weighted(
         [2, fc.constant<string | null | undefined>(null)],
         [1, fc.constant<string | null | undefined>(undefined)],
-        [4, fc.constantFrom<string | null | undefined>('rev-single', 'h-en', 'h-ja', 'h-shared', 'wrong')],
+        [
+            4,
+            fc.constantFrom<string | null | undefined>(
+                'rev-single',
+                'h-en',
+                'h-ja',
+                'h-shared',
+                'wrong',
+                '',
+                'exact-512',
+                'too-long-513',
+                'ctrl-low',
+                'ctrl-del',
+                'printable-edges',
+                'non-string',
+            ),
+        ],
     ),
 })
 
@@ -772,15 +803,43 @@ function buildRevDoc(mode: RevisionMode): EvaluatedDocumentState {
     }
 }
 
+function resolveModelVariantInput(variant: string | null | undefined): unknown {
+    if (variant === 'too-long') return 'v'.repeat(65)
+    if (variant === 'exact-64') return 'v'.repeat(64)
+    if (variant === 'ctrl-low') return 'a\x1fb'
+    if (variant === 'ctrl-del') return 'a\x7fb'
+    if (variant === 'printable-edges') return ' ~'
+    if (variant === 'non-string') return 123
+    return variant ?? null
+}
+
+function resolveModelRevisionInput(revision: string | null | undefined): unknown {
+    if (revision === 'too-long-513') return 'r'.repeat(513)
+    if (revision === 'exact-512') return 'r'.repeat(512)
+    if (revision === 'ctrl-low') return 'a\x1fb'
+    if (revision === 'ctrl-del') return 'a\x7fb'
+    if (revision === 'printable-edges') return ' ~'
+    if (revision === 'non-string') return 123
+    return revision ?? null
+}
+
+function hasInvalidControl(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const c = value.charCodeAt(i)
+        if (c < 0x20 || c === 0x7f) return true
+    }
+    return false
+}
+
 function modelResolveRevision(history: RevisionHistory): readonly Entry[] {
-    const rawVariant =
-        history.variant === 'too-long'
-            ? 'v'.repeat(65)
-            : history.variant === 'exact-64'
-              ? 'v'.repeat(64)
-              : (history.variant ?? null)
-    const rawRevision = history.revision ?? null
-    if (rawVariant !== null && (!rawVariant.length || rawVariant.length > 64)) {
+    const rawVariant = resolveModelVariantInput(history.variant)
+    if (
+        rawVariant !== null &&
+        (typeof rawVariant !== 'string' ||
+            !rawVariant.length ||
+            rawVariant.length > 64 ||
+            hasInvalidControl(rawVariant))
+    ) {
         return [
             [
                 'result',
@@ -789,6 +848,26 @@ function modelResolveRevision(history: RevisionHistory): readonly Entry[] {
                     statusCode: 400,
                     code: 'CONSENT_INVALID_VARIANT',
                     message: 'Invalid consent variant for document "terms"',
+                },
+            ],
+        ]
+    }
+    const rawRevision = resolveModelRevisionInput(history.revision)
+    if (
+        rawRevision !== null &&
+        (typeof rawRevision !== 'string' ||
+            !rawRevision.length ||
+            rawRevision.length > 512 ||
+            hasInvalidControl(rawRevision))
+    ) {
+        return [
+            [
+                'result',
+                {
+                    threw: 'APIError',
+                    statusCode: 400,
+                    code: 'CONSENT_INVALID_REVISION',
+                    message: 'Invalid consent revision for document "terms"',
                 },
             ],
         ]
@@ -870,7 +949,9 @@ const REV_STATES = [
     'map-ambiguous-variant',
     'map-prototype-key-rejected',
     'exact-64-variant',
-    'invalid-variant-length',
+    'invalid-variant-input',
+    'exact-512-revision',
+    'invalid-revision-input',
 ] as const
 
 oracleProperty<RevisionHistory, readonly Entry[]>({
@@ -878,13 +959,13 @@ oracleProperty<RevisionHistory, readonly Entry[]>({
     owns: ['packages/better-consent/src/service.ts'],
     law: {
         statement:
-            'For every document revision configuration and submitted (variant, revision), resolveRevisionAndVariant enforces 400 on invalid variant lengths and 409 on missing, mismatched, or prototype-inherited revisions/variants while inferring unique variant matches cleanly.',
+            'For every document revision configuration and submitted (variant, revision), resolveRevisionAndVariant enforces 400 on invalid variant/revision types, bounds, and control characters, and 409 on missing, mismatched, or prototype-inherited revisions/variants while inferring unique variant matches cleanly.',
         authority: 'Spec §4.2 i18n text-hash validation.',
         limits: 'Multi-item batch atomicity is covered by ledger-idempotency.oracle.test.ts.',
     },
     histories: {
         arbitrary: revisionHistoryArb,
-        runs: 200,
+        runs: 220,
         fixedSeeds: SEEDS,
         states: REV_STATES,
         constructed: [
@@ -930,29 +1011,92 @@ oracleProperty<RevisionHistory, readonly Entry[]>({
             },
             {
                 name: 'bad-variant',
-                enters: ['invalid-variant-length'],
+                enters: ['invalid-variant-input'],
                 build: () => ({ mode: 'none', variant: 'too-long', revision: null }),
+            },
+            {
+                name: 'bad-variant-ctrl-low',
+                enters: ['invalid-variant-input'],
+                build: () => ({ mode: 'none', variant: 'ctrl-low', revision: null }),
+            },
+            {
+                name: 'bad-variant-ctrl-del',
+                enters: ['invalid-variant-input'],
+                build: () => ({ mode: 'none', variant: 'ctrl-del', revision: null }),
+            },
+            {
+                name: 'bad-variant-non-str',
+                enters: ['invalid-variant-input'],
+                build: () => ({ mode: 'none', variant: 'non-string', revision: null }),
+            },
+            {
+                name: 'exact-512-rev',
+                enters: ['exact-512-revision'],
+                build: () => ({ mode: 'none', variant: null, revision: 'exact-512' }),
+            },
+            {
+                name: 'printable-edges-ok',
+                enters: ['none-passthrough'],
+                build: () => ({ mode: 'none', variant: 'printable-edges', revision: 'printable-edges' }),
+            },
+            {
+                name: 'bad-rev-empty',
+                enters: ['invalid-revision-input'],
+                build: () => ({ mode: 'none', variant: null, revision: '' }),
+            },
+            {
+                name: 'bad-rev-513',
+                enters: ['invalid-revision-input'],
+                build: () => ({ mode: 'none', variant: null, revision: 'too-long-513' }),
+            },
+            {
+                name: 'bad-rev-ctrl-low',
+                enters: ['invalid-revision-input'],
+                build: () => ({ mode: 'none', variant: null, revision: 'ctrl-low' }),
+            },
+            {
+                name: 'bad-rev-ctrl-del',
+                enters: ['invalid-revision-input'],
+                build: () => ({ mode: 'none', variant: null, revision: 'ctrl-del' }),
+            },
+            {
+                name: 'bad-rev-non-str',
+                enters: ['invalid-revision-input'],
+                build: () => ({ mode: 'none', variant: null, revision: 'non-string' }),
             },
         ],
     },
     reached: (history) => {
         const states: string[] = []
-        if (history.variant === 'exact-64') states.push('exact-64-variant')
-        if (history.variant === 'too-long' || history.variant === '') states.push('invalid-variant-length')
-        if (history.mode === 'none') states.push('none-passthrough')
-        if (history.mode === 'single' && history.revision === 'rev-single') states.push('single-match')
-        if (history.mode === 'single' && history.revision !== 'rev-single') states.push('single-mismatch')
-        if (history.mode === 'unique-map' && history.variant === 'ja' && history.revision === 'h-ja') {
-            states.push('map-variant-match')
-        }
-        if (history.mode === 'unique-map' && !history.variant && history.revision === 'h-en') {
-            states.push('map-inferred-variant')
-        }
-        if (history.mode === 'shared-map' && !history.variant && history.revision === 'h-shared') {
-            states.push('map-ambiguous-variant')
-        }
-        if ((history.mode === 'unique-map' || history.mode === 'shared-map') && history.variant === 'toString') {
-            states.push('map-prototype-key-rejected')
+        const rawVar = resolveModelVariantInput(history.variant)
+        const varBad =
+            rawVar !== null &&
+            (typeof rawVar !== 'string' || !rawVar.length || rawVar.length > 64 || hasInvalidControl(rawVar))
+        const rawRev = resolveModelRevisionInput(history.revision)
+        const revBad =
+            !varBad &&
+            rawRev !== null &&
+            (typeof rawRev !== 'string' || !rawRev.length || rawRev.length > 512 || hasInvalidControl(rawRev))
+        if (history.variant === 'exact-64' && !revBad) states.push('exact-64-variant')
+        if (varBad) states.push('invalid-variant-input')
+        if (history.revision === 'exact-512' && !varBad) states.push('exact-512-revision')
+        if (revBad) states.push('invalid-revision-input')
+        if (!varBad && !revBad) {
+            if (history.mode === 'none') states.push('none-passthrough')
+            if (history.mode === 'single' && history.revision === 'rev-single') states.push('single-match')
+            if (history.mode === 'single' && history.revision !== 'rev-single') states.push('single-mismatch')
+            if (history.mode === 'unique-map' && history.variant === 'ja' && history.revision === 'h-ja') {
+                states.push('map-variant-match')
+            }
+            if (history.mode === 'unique-map' && !history.variant && history.revision === 'h-en') {
+                states.push('map-inferred-variant')
+            }
+            if (history.mode === 'shared-map' && !history.variant && history.revision === 'h-shared') {
+                states.push('map-ambiguous-variant')
+            }
+            if ((history.mode === 'unique-map' || history.mode === 'shared-map') && history.variant === 'toString') {
+                states.push('map-prototype-key-rejected')
+            }
         }
         return states
     },
@@ -960,16 +1104,12 @@ oracleProperty<RevisionHistory, readonly Entry[]>({
     driver: async (history, observe) => {
         const service = await loadService(observe)
         if (!service) return
-        const variantArg =
-            history.variant === 'too-long'
-                ? 'v'.repeat(65)
-                : history.variant === 'exact-64'
-                  ? 'v'.repeat(64)
-                  : history.variant
+        const variantArg = resolveModelVariantInput(history.variant) as string | null
+        const revisionArg = resolveModelRevisionInput(history.revision) as string | null
         observe(
             'result',
             await settledDetailed(() =>
-                service.resolveRevisionAndVariant(buildRevDoc(history.mode), variantArg, history.revision),
+                service.resolveRevisionAndVariant(buildRevDoc(history.mode), variantArg, revisionArg),
             ),
         )
     },

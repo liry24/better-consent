@@ -132,7 +132,24 @@ function applyFieldOverrides(
         }
         result[key] = next
     }
+    const seenCols = new Set<string>(['id'])
+    for (const [key, attr] of Object.entries(result)) {
+        const physical = attr.fieldName ?? key
+        const col = physical.replace(/([a-z0-9])([A-Z])/gu, '$1_$2').toLowerCase()
+        if (seenCols.has(col)) {
+            throw new Error(`Colliding ${tableLabel} column mapping for ${key}: ${physical}`)
+        }
+        seenCols.add(col)
+    }
     return result
+}
+
+function isValidEnforcePattern(pattern: unknown): boolean {
+    if (pattern instanceof RegExp) return true
+    if (typeof pattern !== 'string') return false
+    if (pattern === '/*') return true
+    const base = pattern.endsWith('/*') ? pattern.slice(0, -2) : pattern.endsWith('*') ? pattern.slice(0, -1) : pattern
+    return normalizeAuthPath(base) !== null
 }
 
 function validateModelName(name: string | undefined, defaultName: string): string {
@@ -322,6 +339,96 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
             throw new Error(
                 'consent() requires resolveCache.key when both context and resolve are configured with resolveCache',
             )
+        }
+    }
+
+    if (options.context !== undefined && typeof options.context !== 'function') {
+        throw new Error('consent() context must be a function')
+    }
+    if (options.resolve !== undefined && typeof options.resolve !== 'function') {
+        throw new Error('consent() resolve must be a function')
+    }
+    if (options.onHookError !== undefined && typeof options.onHookError !== 'function') {
+        throw new Error('consent() onHookError must be a function')
+    }
+    if (options.allowImpersonation !== undefined && typeof options.allowImpersonation !== 'boolean') {
+        throw new Error('consent() allowImpersonation must be a boolean')
+    }
+    if (
+        options.legacyAcceptedAt !== undefined &&
+        typeof options.legacyAcceptedAt !== 'function' &&
+        (!(options.legacyAcceptedAt instanceof Date) || !Number.isFinite(options.legacyAcceptedAt.getTime()))
+    ) {
+        throw new Error('consent() legacyAcceptedAt must be a finite Date or function')
+    }
+    if (options.limits !== undefined) {
+        if (!isPlainObject(options.limits)) {
+            throw new Error('consent() limits must be an object')
+        }
+        if (
+            options.limits.maxBytes !== undefined &&
+            (typeof options.limits.maxBytes !== 'number' ||
+                !Number.isInteger(options.limits.maxBytes) ||
+                options.limits.maxBytes < 1)
+        ) {
+            throw new Error('consent() limits.maxBytes must be a positive integer')
+        }
+        if (
+            options.limits.maxBatch !== undefined &&
+            (typeof options.limits.maxBatch !== 'number' ||
+                !Number.isInteger(options.limits.maxBatch) ||
+                options.limits.maxBatch < 1)
+        ) {
+            throw new Error('consent() limits.maxBatch must be a positive integer')
+        }
+    }
+    if (options.signup !== undefined) {
+        if (!isPlainObject(options.signup)) {
+            throw new Error('consent() signup must be an object')
+        }
+        if (
+            options.signup.mode !== undefined &&
+            options.signup.mode !== 'off' &&
+            options.signup.mode !== 'accept' &&
+            options.signup.mode !== 'require'
+        ) {
+            throw new Error('consent() signup.mode must be off, accept, or require')
+        }
+        if (
+            options.signup.field !== undefined &&
+            (typeof options.signup.field !== 'string' ||
+                !options.signup.field.length ||
+                forbiddenNames.has(options.signup.field))
+        ) {
+            throw new Error('consent() signup.field must be a safe non-empty string')
+        }
+        if (
+            options.signup.paths !== undefined &&
+            (!Array.isArray(options.signup.paths) ||
+                options.signup.paths.some((p) => typeof p !== 'string' || normalizeAuthPath(p) === null))
+        ) {
+            throw new Error('consent() signup.paths must contain valid relative paths')
+        }
+    }
+    if (options.enforce !== undefined) {
+        if (!isPlainObject(options.enforce)) {
+            throw new Error('consent() enforce must be an object')
+        }
+        if (options.enforce.enabled !== undefined && typeof options.enforce.enabled !== 'boolean') {
+            throw new Error('consent() enforce.enabled must be a boolean')
+        }
+        if (
+            options.enforce.paths !== undefined &&
+            (!Array.isArray(options.enforce.paths) || options.enforce.paths.some((p) => !isValidEnforcePattern(p)))
+        ) {
+            throw new Error('consent() enforce.paths must contain valid relative path patterns or RegExps')
+        }
+        if (
+            options.enforce.excludePaths !== undefined &&
+            (!Array.isArray(options.enforce.excludePaths) ||
+                options.enforce.excludePaths.some((p) => !isValidEnforcePattern(p)))
+        ) {
+            throw new Error('consent() enforce.excludePaths must contain valid relative path patterns or RegExps')
         }
     }
 
