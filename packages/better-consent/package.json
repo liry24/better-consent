@@ -1,6 +1,6 @@
 {
     "name": "better-consent",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Headless terms, policy consent ledger and optional opt-in management plugin for Better Auth",
     "homepage": "https://github.com/liry24/better-consent#readme",
     "license": "MIT",
