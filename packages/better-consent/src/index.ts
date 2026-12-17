@@ -459,12 +459,20 @@ export function consent<
         ...(enforceHook ? [enforceHook] : []),
         ...(signupIntegration.beforeHook ? [signupIntegration.beforeHook] : []),
     ]
+    const afterHooks = signupIntegration.afterHook ? [signupIntegration.afterHook] : []
 
     return {
         id: 'consent' as const,
         options,
         schema: config.schema,
-        ...(beforeHooks.length > 0 ? { hooks: { before: beforeHooks } } : {}),
+        ...(beforeHooks.length > 0 || afterHooks.length > 0
+            ? {
+                  hooks: {
+                      ...(beforeHooks.length > 0 ? { before: beforeHooks } : {}),
+                      ...(afterHooks.length > 0 ? { after: afterHooks } : {}),
+                  },
+              }
+            : {}),
         init(authContext) {
             validatePluginOrder(authContext.options.plugins)
             if (!signupIntegration.createAfterDatabaseHook) return undefined

@@ -1,3 +1,5 @@
+import { runWithRequestState } from '@better-auth/core/context'
+import { APIError } from 'better-auth/api'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as z from 'zod'
 
@@ -210,5 +212,83 @@ describe('signup simultaneous consent integration', () => {
             false,
         )
         failOutput = false
+    })
+
+    it('clears requestState after synthetic duplicate or failed signup so subsequent createUser in shared ALS never forges consent', async () => {
+        const app = await setupConsent(
+            {
+                documents: { terms: { version: '1', revision: 't1' } },
+                signup: { mode: 'require' },
+            },
+            {
+                emailAndPassword: { enabled: true, requireEmailVerification: true, autoSignIn: false },
+            },
+        )
+        cleanups.push(app.close)
+
+        await app.auth.api.signUpEmail({
+            body: {
+                name: 'Alice',
+                email: 'alice@example.com',
+                password: 'password1234',
+                consent: [{ document: 'terms', version: '1', revision: 't1' }],
+            } as unknown as NonNullable<Parameters<typeof app.auth.api.signUpEmail>[0]>['body'],
+        })
+
+        const authCtx = await app.auth.$context
+
+        // Synthetic duplicate attempt inside a shared ALS must not leak consent onto a later createUser
+        const dupVictim = await runWithRequestState(new WeakMap(), async () => {
+            await app.auth.api.signUpEmail({
+                body: {
+                    name: 'Alice Dup',
+                    email: 'alice@example.com',
+                    password: 'password1234',
+                    consent: [{ document: 'terms', version: '1', revision: 't1' }],
+                } as unknown as NonNullable<Parameters<typeof app.auth.api.signUpEmail>[0]>['body'],
+            })
+            return authCtx.internalAdapter.createUser(
+                {
+                    email: 'victim@example.com',
+                    name: 'Victim',
+                },
+                { method: 'test' },
+            )
+        })
+        const dupVictimConsents = await app.auth.api.listUserConsents({ body: { userId: dupVictim.id } })
+        expect(dupVictimConsents.records).toHaveLength(0)
+
+        // Failed validation (e.g. password too short) must clear requestState in hooks.after even for the same email
+        const { sameEmailLater, secondVictim } = await runWithRequestState(new WeakMap(), async () => {
+            await expect(
+                app.auth.api.signUpEmail({
+                    body: {
+                        name: 'Short Pw',
+                        email: 'shortpw@example.com',
+                        password: '123',
+                        consent: [{ document: 'terms', version: '1', revision: 't1' }],
+                    } as unknown as NonNullable<Parameters<typeof app.auth.api.signUpEmail>[0]>['body'],
+                }),
+            ).rejects.toThrow(APIError)
+
+            const createdSameEmail = await authCtx.internalAdapter.createUser(
+                {
+                    email: 'shortpw@example.com',
+                    name: 'Same Email Later',
+                },
+                { method: 'test' },
+            )
+            const createdSecondVictim = await authCtx.internalAdapter.createUser(
+                {
+                    email: 'victim2@example.com',
+                    name: 'Victim 2',
+                },
+                { method: 'test' },
+            )
+            return { sameEmailLater: createdSameEmail, secondVictim: createdSecondVictim }
+        })
+
+        expect((await app.auth.api.listUserConsents({ body: { userId: sameEmailLater.id } })).records).toHaveLength(0)
+        expect((await app.auth.api.listUserConsents({ body: { userId: secondVictim.id } })).records).toHaveLength(0)
     })
 })

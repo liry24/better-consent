@@ -1375,6 +1375,11 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
                 {
                     hasBefore: true,
                     beforeNull: !hooksActive,
+                    hasAfterHook: true,
+                    afterHookNull: !hooksActive,
+                    afterMatcher: hooksActive
+                        ? { signupMatched: true, otherMatched: false, undefMatched: false }
+                        : null,
                     hasAfter: true,
                     afterUndef: !hooksActive,
                     undefPathMatched: hooksActive ? false : null,
@@ -1421,6 +1426,23 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
                           degradedThrew: false,
                           degradedConsentCount: 2,
                           degradedAfterHook: { output: 'failed', recordsIsNull: true, acceptedCount: 2 },
+                      }
+                    : null,
+                afterHookAndUserBinding: h.runOutsideHookInvoke
+                    ? {
+                          beforeHookClearsStateCount: 0,
+                          afterHookClearsStateCount: 0,
+                          afterHookOutsideAlsThrew: false,
+                          bindingCounts: {
+                              matchedNormalized: 1,
+                              wrongEmail: 0,
+                              missingEmail: 0,
+                              wrongPhone: 0,
+                              missingPhone: 0,
+                              mismatchThenSameMatch: 0,
+                              whitespaceOnly: 1,
+                              nonString: 1,
+                          },
                       }
                     : null,
             },
@@ -1601,6 +1623,19 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                           NonNullable<typeof integration.beforeHook>['matcher']
                       >[0])
                     : null
+                const afterMatcher = integration.afterHook
+                    ? {
+                          signupMatched: integration.afterHook.matcher({
+                              path: '/sign-up/email',
+                          } as unknown as Parameters<NonNullable<typeof integration.afterHook>['matcher']>[0]),
+                          otherMatched: integration.afterHook.matcher({ path: '/other' } as unknown as Parameters<
+                              NonNullable<typeof integration.afterHook>['matcher']
+                          >[0]),
+                          undefMatched: integration.afterHook.matcher({ path: undefined } as unknown as Parameters<
+                              NonNullable<typeof integration.afterHook>['matcher']
+                          >[0]),
+                      }
+                    : null
 
                 const pluginSignupOption =
                     h.signupConfigKind === 'omitted'
@@ -1663,6 +1698,9 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                 observe('boundary', {
                     hasBefore: Object.hasOwn(integration, 'beforeHook'),
                     beforeNull: integration.beforeHook === null,
+                    hasAfterHook: Object.hasOwn(integration, 'afterHook'),
+                    afterHookNull: integration.afterHook === null,
+                    afterMatcher,
                     hasAfter: Object.hasOwn(integration, 'createAfterDatabaseHook'),
                     afterUndef: integration.createAfterDatabaseHook === undefined,
                     undefPathMatched,
@@ -2032,6 +2070,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
 
             let outsideAlsBeforeHookThrew: boolean | null = null
             let txRollbackAndOutputDegraded: Record<string, unknown> | null = null
+            let afterHookAndUserBinding: Record<string, unknown> | null = null
             if (h.runOutsideHookInvoke) {
                 const directRt = { documents: { terms: { version: '1.0', required: false, revocable: true } } }
                 const directCfg = mods.schemaMod.buildConsentConfig(directRt)
@@ -2145,6 +2184,143 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                     degradedConsentCount: txDb.snapshot('consent').length,
                     degradedAfterHook: txAfterHooks[0] ?? null,
                 }
+
+                // Verify afterHook clears requestState even for a matching email, is safe outside ALS,
+                // and matchesPreparedUser enforces normalized email + phone binding.
+                const bindRt = { documents: { terms: { version: '1.0', required: false, revocable: true } } }
+                const bindCfg = mods.schemaMod.buildConsentConfig(bindRt)
+                const bindSvc = mods.serviceMod.createConsentService(bindRt, bindCfg)
+                const bindIntegration = mods.signupMod.createSignupIntegration(bindRt, bindCfg, bindSvc, {
+                    mode: 'accept',
+                })
+                const bindBeforeFn = bindIntegration.beforeHook!.handler as unknown as (
+                    input: unknown,
+                ) => Promise<unknown>
+                const bindAfterFn = bindIntegration.afterHook!.handler as unknown as (
+                    input: unknown,
+                ) => Promise<unknown>
+                const bindDb = createMemoryDb()
+                const { logger: bindLogger } = createTestLogger()
+                const bindDbAfter = bindIntegration.createAfterDatabaseHook!({
+                    adapter: bindDb.adapter,
+                    logger: bindLogger,
+                })
+
+                const outsideAfterHookOutcome = await settled(async () => {
+                    if (await hasRequestState()) throw new Error('unexpected request state')
+                    await bindAfterFn({ path: '/sign-up/email', headers: new Headers(), context: authCtx })
+                    return 'ok'
+                })
+
+                const consentList = [{ document: 'terms', version: '1.0' }]
+                const runClearedBeforeHook = async () => {
+                    const beforeLen = bindDb.snapshot('consent').length
+                    await runWithRequestState(new WeakMap(), async () => {
+                        await bindBeforeFn({
+                            path: '/sign-up/email',
+                            headers: new Headers(),
+                            body: { email: 'stale@example.com', consent: consentList },
+                            context: { adapter: bindDb.adapter },
+                        })
+                        await bindBeforeFn({
+                            path: '/sign-up/email',
+                            headers: new Headers(),
+                            body: { email: 'stale@example.com' },
+                            context: { adapter: bindDb.adapter },
+                        })
+                        await bindDbAfter({ id: 'u_stale', email: 'stale@example.com' })
+                    })
+                    return bindDb.snapshot('consent').length - beforeLen
+                }
+
+                const runClearedAfterHook = async () => {
+                    const beforeLen = bindDb.snapshot('consent').length
+                    await runWithRequestState(new WeakMap(), async () => {
+                        await bindBeforeFn({
+                            path: '/sign-up/email',
+                            headers: new Headers(),
+                            body: { email: 'clear@example.com', consent: consentList },
+                            context: { adapter: bindDb.adapter },
+                        })
+                        await bindAfterFn({
+                            path: '/sign-up/email',
+                            headers: new Headers(),
+                            context: { adapter: bindDb.adapter },
+                        })
+                        await bindDbAfter({ id: 'u_clear', email: 'clear@example.com' })
+                    })
+                    return bindDb.snapshot('consent').length - beforeLen
+                }
+
+                const runBindCase = async (
+                    body: Record<string, unknown>,
+                    user: { id: string; email?: string; phoneNumber?: string },
+                    followUpMatch?: { id: string; email?: string; phoneNumber?: string },
+                ) => {
+                    const beforeLen = bindDb.snapshot('consent').length
+                    await runWithRequestState(new WeakMap(), async () => {
+                        await bindBeforeFn({
+                            path: '/sign-up/email',
+                            headers: new Headers(),
+                            body,
+                            context: { adapter: bindDb.adapter },
+                        })
+                        await bindDbAfter(user)
+                        if (followUpMatch) {
+                            await bindDbAfter(followUpMatch)
+                        }
+                    })
+                    return bindDb.snapshot('consent').length - beforeLen
+                }
+
+                const strictBody = {
+                    email: '  Alice@Example.com  ',
+                    phoneNumber: '  +15550001  ',
+                    consent: consentList,
+                }
+                afterHookAndUserBinding = {
+                    beforeHookClearsStateCount: await runClearedBeforeHook(),
+                    afterHookClearsStateCount: await runClearedAfterHook(),
+                    afterHookOutsideAlsThrew: 'threw' in outsideAfterHookOutcome,
+                    bindingCounts: {
+                        matchedNormalized: await runBindCase(strictBody, {
+                            id: 'u_ok',
+                            email: '  ALICE@example.com  ',
+                            phoneNumber: ' +15550001 ',
+                        }),
+                        wrongEmail: await runBindCase(strictBody, {
+                            id: 'u_bad_email',
+                            email: 'bob@example.com',
+                            phoneNumber: '+15550001',
+                        }),
+                        missingEmail: await runBindCase(strictBody, {
+                            id: 'u_no_email',
+                            phoneNumber: '+15550001',
+                        }),
+                        wrongPhone: await runBindCase(strictBody, {
+                            id: 'u_bad_phone',
+                            email: 'alice@example.com',
+                            phoneNumber: '+19999999',
+                        }),
+                        missingPhone: await runBindCase(strictBody, {
+                            id: 'u_no_phone',
+                            email: 'alice@example.com',
+                        }),
+                        mismatchThenSameMatch: await runBindCase(
+                            strictBody,
+                            { id: 'u_mismatch_first', email: 'other@example.com', phoneNumber: '+15550001' },
+                            { id: 'u_match_second', email: 'alice@example.com', phoneNumber: '+15550001' },
+                        ),
+                        whitespaceOnly: await runBindCase(
+                            { email: '   ', phoneNumber: '   ', consent: consentList },
+                            { id: 'u_ws', email: 'any@example.com', phoneNumber: '+15550001' },
+                        ),
+                        nonString: await runBindCase(
+                            { email: 123, phoneNumber: 456, consent: consentList },
+                            { id: 'u_non_str', email: 'any@example.com' },
+                        ),
+                    },
+                }
             }
 
             observe('boundary', {
@@ -2154,6 +2330,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                 nestedCreateUserNoDupConsentCount,
                 sharedAlsDupThenOmitConsentCount,
                 txRollbackAndOutputDegraded,
+                afterHookAndUserBinding,
             })
         } catch (error) {
             observe('boundary', { unexpectedError: errorClass(error) })
