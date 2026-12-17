@@ -206,12 +206,17 @@ function normalizeDocument<TContext>(
 
     const required = raw.required !== false
     const revocable = raw.revocable ?? !required
+    if (raw.allowLegacy !== undefined && typeof raw.allowLegacy !== 'boolean') {
+        throw new Error(`Consent document "${id}" allowLegacy must be a boolean`)
+    }
+    const allowLegacy = raw.allowLegacy === true
 
     return {
         id,
         version: raw.version ?? null,
         required,
         revocable,
+        allowLegacy,
         revision: raw.revision ?? null,
         revisions,
         effectiveAt,

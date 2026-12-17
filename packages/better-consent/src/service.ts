@@ -41,7 +41,7 @@ export function evaluateConsentStatus(
     documents: readonly EvaluatedDocumentState[],
     events: readonly ConsentLedgerEvent[],
     now: Date,
-    legacyAcceptedAt: Date | null = null,
+    legacyAcceptedAt: Date | null | ReadonlyMap<string, Date | null> = null,
 ): ConsentStatus {
     const latestByDoc = new Map<string, ConsentLedgerEvent>()
     for (const event of events) {
@@ -52,7 +52,6 @@ export function evaluateConsentStatus(
     }
 
     const nowMs = now.getTime()
-    const validLegacyAt = asValidDate(legacyAcceptedAt)
     const docStatuses: ConsentDocumentStatus[] = []
     const pendingDocuments: string[] = []
     const enforcedDocuments: string[] = []
@@ -63,6 +62,9 @@ export function evaluateConsentStatus(
         const effectiveEnforceAt = doc.enforceAt ?? doc.effectiveAt
         const enforced = active && (effectiveEnforceAt === null || nowMs >= effectiveEnforceAt.getTime())
         const latest = latestByDoc.get(doc.id)
+        const validLegacyAt = asValidDate(
+            legacyAcceptedAt instanceof Map ? legacyAcceptedAt.get(doc.id) : legacyAcceptedAt,
+        )
 
         let accepted = false
         let legacyAccepted = false
@@ -85,11 +87,13 @@ export function evaluateConsentStatus(
                 revokedAt = latest.createdAt
             }
         } else if (
+            doc.applicable &&
+            (doc.required || doc.allowLegacy) &&
             doc.effectiveAt !== null &&
             validLegacyAt !== null &&
             validLegacyAt.getTime() >= doc.effectiveAt.getTime()
         ) {
-            // Legacy fallback applies only when the user has zero explicit events for this document.
+            // Legacy fallback applies only to applicable required (or explicitly allowLegacy) documents with zero explicit events.
             legacyAccepted = true
             accepted = true
             acceptedVersion = doc.version
@@ -188,8 +192,9 @@ function asValidDate(value: unknown): Date | null {
     return value instanceof Date && Number.isFinite(value.getTime()) ? value : null
 }
 
-async function resolveLegacyDate(
+async function resolveLegacyDates(
     legacyAcceptedAt: ConsentRuntimeOptions['legacyAcceptedAt'],
+    evaluatedDocs: readonly EvaluatedDocumentState[],
     input: {
         userId: string
         user: ConsentUser | null
@@ -197,18 +202,34 @@ async function resolveLegacyDate(
         context: unknown
         headers: Headers
     },
-): Promise<Date | null> {
+): Promise<Date | null | ReadonlyMap<string, Date | null>> {
     if (!legacyAcceptedAt) return null
-    if (legacyAcceptedAt instanceof Date) return asValidDate(legacyAcceptedAt)
-    try {
-        return asValidDate(await legacyAcceptedAt(input))
-    } catch (error) {
-        if (error instanceof APIError) throw error
-        throw new APIError('SERVICE_UNAVAILABLE', {
-            code: 'CONSENT_CONTEXT_UNAVAILABLE',
-            message: 'Failed to resolve legacy consent timestamp',
-        })
+    if (legacyAcceptedAt instanceof Date) {
+        const cutoff = asValidDate(legacyAcceptedAt)
+        if (!cutoff) return null
+        const rawCreatedAt = input.user?.createdAt
+        let userCreatedAt: Date
+        try {
+            userCreatedAt = toDate(rawCreatedAt)
+        } catch {
+            return null
+        }
+        return userCreatedAt.getTime() > cutoff.getTime() ? null : cutoff
     }
+    const perDoc = new Map<string, Date | null>()
+    for (const doc of evaluatedDocs) {
+        if (!doc.applicable || (!doc.required && !doc.allowLegacy)) continue
+        try {
+            perDoc.set(doc.id, asValidDate(await legacyAcceptedAt({ ...input, document: doc.id })))
+        } catch (error) {
+            if (error instanceof APIError) throw error
+            throw new APIError('SERVICE_UNAVAILABLE', {
+                code: 'CONSENT_CONTEXT_UNAVAILABLE',
+                message: 'Failed to resolve legacy consent timestamp',
+            })
+        }
+    }
+    return perDoc
 }
 
 function validateVariant(rawVariant: string | null | undefined, docId: string): string | null {
@@ -332,7 +353,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         evaluatedDocs: EvaluatedDocumentState[]
         events: ConsentLedgerEvent[]
         context: unknown
-        legacyAt: Date | null
+        legacyAt: Date | null | ReadonlyMap<string, Date | null>
     }> {
         const context = actor.hasExplicitContext
             ? actor.context
@@ -345,7 +366,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         const rows = actor.userId ? await loadUserConsentRows(adapter, actor.userId) : []
         const events = toLedgerEvents(rows)
         const legacyAt = actor.userId
-            ? await resolveLegacyDate(options.legacyAcceptedAt, {
+            ? await resolveLegacyDates(options.legacyAcceptedAt, evaluatedDocs, {
                   userId: actor.userId,
                   user: actor.user,
                   session: actor.session,
@@ -421,7 +442,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         evaluatedDocs: EvaluatedDocumentState[]
         events: ConsentLedgerEvent[]
         context: unknown
-        legacyAt: Date | null
+        legacyAt: Date | null | ReadonlyMap<string, Date | null>
         currentStatus: ConsentStatus
         planned: PlannedConsentWrite[]
         hooksConfig: NonNullable<ConsentRuntimeOptions['hooks']>[ConsentAction] | undefined

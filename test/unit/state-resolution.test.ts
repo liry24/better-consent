@@ -111,6 +111,42 @@ describe('consent state resolution & revision matching', () => {
         expect(revoked.documents[0]?.accepted).toBe(false)
         expect(revoked.documents[0]?.legacyAccepted).toBe(false)
         expect(revoked.documents[0]?.lastAction).toBe('revoke')
+
+        // Optional docs stay unaccepted under legacyAcceptedAt unless allowLegacy: true, and non-applicable docs are always excluded
+        const scopedDocs = [
+            makeDoc({ id: 'terms', required: true, applicable: true, effectiveAt }),
+            makeDoc({ id: 'marketing', required: false, revocable: true, applicable: true, effectiveAt }),
+            makeDoc({
+                id: 'legacyOpt',
+                required: false,
+                revocable: true,
+                allowLegacy: true,
+                applicable: true,
+                effectiveAt,
+            }),
+            makeDoc({ id: 'nonApp', required: true, allowLegacy: true, applicable: false, effectiveAt }),
+        ]
+        const scoped = evaluateConsentStatus(scopedDocs, [], new Date('2026-03-01T00:00:00.000Z'), legacyAt)
+        expect(scoped.documents.map((d) => [d.document, d.accepted, d.legacyAccepted])).toEqual([
+            ['terms', true, true],
+            ['marketing', false, false],
+            ['legacyOpt', true, true],
+            ['nonApp', false, false],
+        ])
+
+        // Per-document legacy timestamp map grants only matching eligible docs
+        const perDocMap = new Map<string, Date | null>([
+            ['terms', legacyAt],
+            ['marketing', legacyAt],
+            ['legacyOpt', new Date('2025-12-31T00:00:00.000Z')],
+        ])
+        const mapped = evaluateConsentStatus(scopedDocs, [], new Date('2026-03-01T00:00:00.000Z'), perDocMap)
+        expect(mapped.documents.map((d) => [d.document, d.accepted])).toEqual([
+            ['terms', true],
+            ['marketing', false],
+            ['legacyOpt', false],
+            ['nonApp', false],
+        ])
     })
 
     it('breaks equal createdAt ties by later array index and invalidates stale versions', () => {

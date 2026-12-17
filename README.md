@@ -167,7 +167,7 @@ Note on TypeScript inference: when using `documents.when` before `context` or pa
 ## Localized Revisions & Legacy Migration
 
 - **i18n**: Agreement state tracks `(userId, document, version)` so switching UI languages does not force re-consent. When `revision` or `revisions` is configured, `accept` validates that the submitted hash matches and persists `(variant, revision)` on the ledger row.
-- **Legacy cutoff (`legacyAcceptedAt`)**: Applies only when a user has zero explicit `consent` rows for a document and `legacyAcceptedAt >= doc.effectiveAt`. Once any explicit event (including `revoke`) is recorded, `legacyAcceptedAt` is never consulted again for that document.
+- **Legacy cutoff (`legacyAcceptedAt`)**: Applies only to applicable required documents (or optional documents with explicit `allowLegacy: true`) when a user has zero explicit `consent` rows for that document and `legacyAcceptedAt >= doc.effectiveAt`. Static `Date` cutoffs fail closed unless `user.createdAt <= legacyAcceptedAt`; function resolvers receive `document` alongside `{ userId, user, session, context, headers }`. Once any explicit event (including `revoke`) is recorded, `legacyAcceptedAt` is never consulted again for that document.
 
 ## Enforcement, Safelist & Plugin Order
 

@@ -167,6 +167,13 @@ describe('schema configuration & userReference', () => {
                 }),
             ),
         ).toThrow(/non-negative/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    documents: { terms: { version: '1', allowLegacy: 'yes' as unknown as boolean } },
+                }),
+            ),
+        ).toThrow(/allowLegacy/u)
     })
 })
 

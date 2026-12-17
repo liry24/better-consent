@@ -250,6 +250,7 @@ export type ConsentDocumentConstraint = {
     version?: string | undefined
     required?: boolean | undefined
     revocable?: boolean | undefined
+    allowLegacy?: boolean | undefined
     revision?: string | undefined
     revisions?: Readonly<Record<string, string>> | undefined
     effectiveAt?: Date | undefined
@@ -265,6 +266,8 @@ export interface ConsentDocumentConfig<TContext = undefined> {
     version?: string | undefined
     required?: boolean | undefined
     revocable?: boolean | undefined
+    /** Allow `legacyAcceptedAt` to mark an optional (`required: false`) document accepted before any explicit event. */
+    allowLegacy?: boolean | undefined
     revision?: string | undefined
     revisions?: Readonly<Record<string, string>> | undefined
     effectiveAt?: Date | undefined
@@ -468,12 +471,13 @@ export interface ConsentContextInput {
     body?: Readonly<Record<string, unknown>> | undefined
 }
 
-export interface ConsentLegacyAcceptedInput<TContext = undefined> {
+export interface ConsentLegacyAcceptedInput<TContext = undefined, TDoc extends string = string> {
     userId: string
     user: ConsentUser | null
     session: ConsentSession
     context: TContext
     headers: Headers
+    document: TDoc
 }
 
 export interface ConsentHookBeforeItem<TDoc extends string = string> {
@@ -586,7 +590,7 @@ export type ConsentOptions<
     legacyAcceptedAt?:
         | Date
         | ((
-              input: ConsentLegacyAcceptedInput<NoInfer<TContext>>,
+              input: ConsentLegacyAcceptedInput<NoInfer<TContext>, NoInfer<TDoc>>,
           ) => Date | null | undefined | Promise<Date | null | undefined>)
         | undefined
     enforce?: ConsentEnforceOptions | undefined
@@ -603,6 +607,7 @@ export interface NormalizedConsentDocument<TContext = undefined> {
     version: string | null
     required: boolean
     revocable: boolean
+    allowLegacy?: boolean | undefined
     revision: string | null
     revisions: Readonly<Record<string, string>> | null
     effectiveAt: Date | null
@@ -629,6 +634,7 @@ export interface EvaluatedDocumentState {
     version: string
     required: boolean
     revocable: boolean
+    allowLegacy?: boolean | undefined
     applicable: boolean
     revision: string | null
     revisions: Readonly<Record<string, string>> | null

@@ -389,4 +389,83 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
         }[]
         expect(orphaned).toHaveLength(4)
     })
+
+    it('enforces static legacyAcceptedAt cutoff against user.createdAt and limits legacy to required/applicable or allowLegacy docs', async () => {
+        const effectiveAt = new Date('2026-01-01T00:00:00.000Z')
+        const cutoff = new Date('2026-06-01T00:00:00.000Z')
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '1', required: true, effectiveAt },
+                marketing: { version: '1', required: false, revocable: true, effectiveAt },
+                legacyOptIn: { version: '1', required: false, revocable: true, allowLegacy: true, effectiveAt },
+                regional: {
+                    version: '1',
+                    required: true,
+                    effectiveAt,
+                    when: (ctx) => ctx.country === 'JP',
+                },
+            },
+            context: () => ({ country: 'US' }),
+            legacyAcceptedAt: cutoff,
+        })
+        cleanups.push(app.close)
+
+        const preCutoffUser = await app.createUserSession('legacy-old')
+        app.database
+            .prepare('UPDATE user SET createdAt = ? WHERE id = ?')
+            .run(new Date('2026-05-01T00:00:00.000Z').getTime(), preCutoffUser.id)
+        const postCutoffUser = await app.createUserSession('legacy-new')
+        app.database
+            .prepare('UPDATE user SET createdAt = ? WHERE id = ?')
+            .run(new Date('2026-06-02T00:00:00.000Z').getTime(), postCutoffUser.id)
+
+        // Pre-cutoff user satisfies required & allowLegacy docs only (optional without allowLegacy & non-applicable stay false)
+        const oldStatus = await app.auth.api.getUserConsentStatus({ body: { userId: preCutoffUser.id } })
+        expect(oldStatus.needsConsent).toBe(false)
+        expect(oldStatus.documents.map((d) => [d.document, d.accepted, d.legacyAccepted])).toEqual([
+            ['terms', true, true],
+            ['marketing', false, false],
+            ['legacyOptIn', true, true],
+            ['regional', false, false],
+        ])
+
+        // Post-cutoff user (e.g. OAuth signup outside signup hooks) must fail closed on static legacyAcceptedAt
+        const newStatus = await app.auth.api.getUserConsentStatus({ body: { userId: postCutoffUser.id } })
+        expect(newStatus.needsConsent).toBe(true)
+        expect(newStatus.documents.every((d) => !d.accepted && !d.legacyAccepted)).toBe(true)
+
+        await expect(app.auth.api.assertConsent({ body: { userId: postCutoffUser.id } })).rejects.toMatchObject({
+            statusCode: 403,
+            body: { code: 'CONSENT_REQUIRED', missingDocuments: ['terms'] },
+        })
+        await expect(app.auth.api.assertConsent({ body: { userId: preCutoffUser.id } })).resolves.toMatchObject({
+            needsConsent: false,
+        })
+
+        // HTTP /consent/status also sees post-cutoff createdAt cleanly
+        const httpNewRes = await app.request('/consent/status', { headers: postCutoffUser.headers })
+        expect(httpNewRes.status).toBe(200)
+        expect((await httpNewRes.json()) as { needsConsent: boolean }).toMatchObject({ needsConsent: true })
+
+        // Dynamic legacyAcceptedAt callback receives document identifier and skips non-applicable / non-legacy optional docs
+        const seenDocs: string[] = []
+        const fnApp = await setupConsent({
+            documents: {
+                terms: { version: '1', required: true, effectiveAt },
+                marketing: { version: '1', required: false, revocable: true, effectiveAt },
+                legacyOptIn: { version: '1', required: false, revocable: true, allowLegacy: true, effectiveAt },
+                regional: { version: '1', required: true, effectiveAt, when: () => false },
+            },
+            legacyAcceptedAt: ({ document }) => {
+                seenDocs.push(document)
+                return document === 'terms' ? cutoff : null
+            },
+        })
+        cleanups.push(fnApp.close)
+        const fnUser = await fnApp.createUserSession('fn-legacy')
+        const fnStatus = await fnApp.auth.api.getUserConsentStatus({ body: { userId: fnUser.id } })
+        expect(seenDocs).toEqual(['terms', 'legacyOptIn'])
+        expect(fnStatus.documents.find((d) => d.document === 'terms')?.accepted).toBe(true)
+        expect(fnStatus.documents.find((d) => d.document === 'legacyOptIn')?.accepted).toBe(false)
+    })
 })

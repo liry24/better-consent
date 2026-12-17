@@ -240,7 +240,7 @@ function captureSyncError(fn: () => unknown): string {
 }
 
 const makeSession = (impersonated: boolean) => ({
-    user: { id: 'alice', email: 'alice@example.com' },
+    user: { id: 'alice', email: 'alice@example.com', createdAt: new Date(500) },
     session: { id: 'sess_1', userId: 'alice', ...(impersonated ? { impersonatedBy: 'admin_1' } : {}) },
 })
 
@@ -2027,6 +2027,7 @@ function modelActorLegacy(kind: ActorLegacyKind): readonly Entry[] {
                             sessionId: 'sess_1',
                             context: { region: 'EU' },
                             xCtx: 'yes',
+                            document: 'terms',
                         },
                         applicable: true,
                         accepted: true,
@@ -2058,12 +2059,37 @@ function modelActorLegacy(kind: ActorLegacyKind): readonly Entry[] {
             {
                 returned: {
                     staticEqual: { legacyAccepted: true, accepted: true, acceptedAtMs: 2000 },
+                    staticUserEqualCutoff: { legacyAccepted: true, accepted: true, acceptedAtMs: 2000 },
+                    staticUserStringCreatedAt: { legacyAccepted: true, accepted: true, acceptedAtMs: 2000 },
+                    staticUserAfterCutoff: {
+                        legacyAccepted: false,
+                        accepted: false,
+                        acceptedAtMs: null,
+                        strictNull: true,
+                    },
+                    staticUserMissingCreatedAt: {
+                        legacyAccepted: false,
+                        accepted: false,
+                        acceptedAtMs: null,
+                        strictNull: true,
+                    },
+                    staticUserNull: { legacyAccepted: false, accepted: false, acceptedAtMs: null, strictNull: true },
+                    staticUserInvalidCreatedAt: {
+                        legacyAccepted: false,
+                        accepted: false,
+                        acceptedAtMs: null,
+                        strictNull: true,
+                    },
                     staticBefore: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
-                    staticInvalid: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
+                    staticInvalid: { legacyAccepted: false, accepted: false, acceptedAtMs: null, strictNull: true },
                     fnNull: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
                     fnUndefined: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
                     fnNonDate: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
                     fnInvalidDate: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
+                    fnScopeFilter: {
+                        seenDocs: ['reqApp', 'optLegacy'],
+                        accepted: { reqApp: true, optDefault: false, optLegacy: true, nonApp: false },
+                    },
                     fnApiError: {
                         threw: 'APIError',
                         statusCode: 403,
@@ -2808,6 +2834,7 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     session: unknown
                     context: unknown
                     headers: Headers
+                    document: string
                 }) => {
                     legacyCalls++
                     lastLegacyCall = {
@@ -2816,6 +2843,7 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         sessionId: extractSessionId(input.session),
                         context: input.context,
                         xCtx: input.headers.get('x-ctx'),
+                        document: input.document,
                     }
                     return new Date(2000)
                 },
@@ -2893,7 +2921,7 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                             countedAdapter,
                             {
                                 userId: 'u_leg',
-                                user: { id: 'u_leg' },
+                                user: { id: 'u_leg', createdAt: new Date(500) },
                                 session: makeSession(false),
                                 headers: new Headers({ 'x-ctx': 'yes' }),
                             },
@@ -2906,7 +2934,10 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                             accepted: res.status.documents[0]!.accepted,
                             legacyAccepted: res.status.documents[0]!.legacyAccepted,
                             acceptedAtMs: res.status.documents[0]!.acceptedAt?.getTime() ?? null,
-                            legacyAtMs: res.legacyAt?.getTime() ?? null,
+                            legacyAtMs:
+                                res.legacyAt instanceof Date
+                                    ? res.legacyAt.getTime()
+                                    : (res.legacyAt?.get('terms')?.getTime() ?? null),
                         }
                     }),
                 )
@@ -2978,7 +3009,11 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                 return
             }
 
-            const runLegacy = async (legacyAcceptedAt: unknown) => {
+            const runLegacy = async (
+                legacyAcceptedAt: unknown,
+                actorUser: { id: string; createdAt?: unknown } | null = { id: 'u_empty', createdAt: new Date(500) },
+                withStrictNull = false,
+            ) => {
                 const lOpts = {
                     documents: { terms: { version: 'v1', effectiveAt: new Date(2000) } },
                     legacyAcceptedAt,
@@ -2986,7 +3021,12 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                 const lSvc = mods.service.createConsentService(lOpts, mods.schema.buildConsentConfig(lOpts))
                 const r = await lSvc.getStatusForActor(
                     db.adapter,
-                    { userId: 'u_empty', user: { id: 'u_empty' }, session: sess, headers: new Headers() },
+                    {
+                        userId: 'u_empty',
+                        user: actorUser as Parameters<typeof lSvc.getStatusForActor>[1]['user'],
+                        session: sess,
+                        headers: new Headers(),
+                    },
                     new Date(2500),
                 )
                 const d = r.status.documents[0]!
@@ -2994,18 +3034,80 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     legacyAccepted: d.legacyAccepted,
                     accepted: d.accepted,
                     acceptedAtMs: d.acceptedAt?.getTime() ?? null,
+                    ...(withStrictNull ? { strictNull: Object.is(r.legacyAt, null) } : {}),
+                }
+            }
+            const runFnScopeFilter = async () => {
+                const seenDocs: string[] = []
+                const sOpts = {
+                    documents: {
+                        reqApp: { version: 'v1', required: true, effectiveAt: new Date(1000) },
+                        optDefault: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                        optLegacy: {
+                            version: 'v1',
+                            required: false,
+                            revocable: true,
+                            allowLegacy: true,
+                            effectiveAt: new Date(1000),
+                        },
+                        nonApp: { version: 'v1', required: true, effectiveAt: new Date(1000), when: () => false },
+                    },
+                    legacyAcceptedAt: ({ document }: { document: string }) => {
+                        seenDocs.push(document)
+                        return new Date(2000)
+                    },
+                } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                const sSvc = mods.service.createConsentService(sOpts, mods.schema.buildConsentConfig(sOpts))
+                const r = await sSvc.getStatusForActor(
+                    db.adapter,
+                    {
+                        userId: 'u_empty',
+                        user: { id: 'u_empty', createdAt: new Date(500) },
+                        session: sess,
+                        headers: new Headers(),
+                    },
+                    new Date(2500),
+                )
+                return {
+                    seenDocs,
+                    accepted: Object.fromEntries(r.status.documents.map((doc) => [doc.document, doc.accepted])),
                 }
             }
             observe(
                 'legacyCases',
                 await settledDetailed(async () => ({
                     staticEqual: await runLegacy(new Date(2000)),
+                    staticUserEqualCutoff: await runLegacy(new Date(2000), {
+                        id: 'u_empty',
+                        createdAt: new Date(2000),
+                    }),
+                    staticUserStringCreatedAt: await runLegacy(new Date(2000), {
+                        id: 'u_empty',
+                        createdAt: '1970-01-01T00:00:01.000Z',
+                    }),
+                    staticUserAfterCutoff: await runLegacy(
+                        new Date(2000),
+                        { id: 'u_empty', createdAt: new Date(2001) },
+                        true,
+                    ),
+                    staticUserMissingCreatedAt: await runLegacy(new Date(2000), { id: 'u_empty' }, true),
+                    staticUserNull: await runLegacy(new Date(2000), null, true),
+                    staticUserInvalidCreatedAt: await runLegacy(
+                        new Date(2000),
+                        { id: 'u_empty', createdAt: 'not-a-date' },
+                        true,
+                    ),
                     staticBefore: await runLegacy(new Date(1999)),
-                    staticInvalid: await runLegacy(new Date(Number.NaN)),
+                    staticInvalid: await runLegacy(
+                        new Date(Number.NaN),
+                        { id: 'u_empty', createdAt: new Date(500) },
+                        true,
+                    ),
                     fnNull: await runLegacy(() => null),
                     fnUndefined: await runLegacy(() => undefined),
                     fnNonDate: await runLegacy(() => '2026-01-01T00:00:00.000Z'),
                     fnInvalidDate: await runLegacy(() => new Date(Number.NaN)),
+                    fnScopeFilter: await runFnScopeFilter(),
                     fnApiError: await settledDetailed(() =>
                         runLegacy(() => {
                             throw new APIError('FORBIDDEN', { code: 'LEGACY_DENIED', message: 'Legacy blocked' })
@@ -3238,12 +3340,14 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                             revision: 'doc-rev',
                             required: false,
                             revocable: true,
+                            allowLegacy: true,
                             effectiveAt: new Date(1000),
                         },
                         docNoRev: {
                             version: 'v1',
                             required: false,
                             revocable: true,
+                            allowLegacy: true,
                             effectiveAt: new Date(1000),
                         },
                     },

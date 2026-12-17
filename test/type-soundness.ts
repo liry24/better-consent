@@ -65,10 +65,11 @@ const auth = betterAuth({
                     return context.country
                 },
             },
-            legacyAcceptedAt: ({ context, userId }) => {
+            legacyAcceptedAt: ({ context, userId, document }) => {
                 assertType<Equal<typeof context.isSeller, boolean>>()
                 assertType<Equal<typeof userId, string>>()
-                return null
+                assertType<Equal<typeof document, 'terms' | 'euPrivacy' | 'sellerTerms'>>()
+                return document === 'terms' ? new Date('2026-01-01T00:00:00.000Z') : null
             },
             documents: {
                 terms: {
@@ -90,6 +91,7 @@ const auth = betterAuth({
                     version: '1.0.0',
                     required: false,
                     revocable: true,
+                    allowLegacy: true,
                     scopes: ['seller'],
                     when: (ctx) => ctx.isSeller,
                 },

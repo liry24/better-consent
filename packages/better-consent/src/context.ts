@@ -387,6 +387,7 @@ export function createDocumentResolver(
                 version,
                 required,
                 revocable,
+                allowLegacy: Boolean(doc.allowLegacy),
                 applicable,
                 revision,
                 revisions,
