@@ -919,38 +919,61 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             return { records: [], transferred: 0, output: 'ok', hooks: { status: 'skipped', failed: [] } }
         }
 
-        const sourceRows = (await loadUserConsentRows(adapter, input.fromUserId, Boolean(input.serial))).filter(
+        const serial = Boolean(input.serial)
+        const sourceRows = (await loadUserConsentRows(adapter, input.fromUserId, serial)).filter(
             (row) => !filterSet || filterSet.has(row.document),
         )
         if (sourceRows.length === 0) {
             return { records: [], transferred: 0, output: 'ok', hooks: { status: 'skipped', failed: [] } }
         }
 
-        const targetRows = await loadUserConsentRows(adapter, input.toUserId)
-        const existingSignatures = new Set(
-            targetRows.map((row) => transferSignatureWithDate(row, toDate(row.createdAt))),
-        )
-        const seenSourceSignatures = new Set<string>()
-        const prevSourceTsByDoc = new Map<string, Date>()
+        const targetRows = await loadUserConsentRows(adapter, input.toUserId, serial)
+        const targetSigs = new Set<string>()
+        const targetMsByDoc = new Map<string, Set<number>>()
+        const targetSigsByDocMs = new Map<string, string[]>()
+        for (const row of targetRows) {
+            const targetCreatedAt = toDate(row.createdAt, 'consent createdAt')
+            const targetMs = targetCreatedAt.getTime()
+            const sig = transferSignatureWithDate(row, targetCreatedAt)
+            targetSigs.add(sig)
+            let msSet = targetMsByDoc.get(row.document)
+            if (!msSet) {
+                msSet = new Set<number>()
+                targetMsByDoc.set(row.document, msSet)
+            }
+            msSet.add(targetMs)
+            const docMsKey = `${row.document}\u0000${targetMs}`
+            const sigList = targetSigsByDocMs.get(docMsKey)
+            if (sigList) sigList.push(sig)
+            else targetSigsByDocMs.set(docMsKey, [sig])
+        }
 
-        const toInsert: Record<string, unknown>[] = []
+        // Collapse only consecutive identical events per document so non-consecutive same-ms toggles survive.
+        const prevSourceRawSigByDoc = new Map<string, string>()
+        const sourceGroupsByDoc = new Map<string, { rawMs: number; rows: StoredConsentRecord[] }[]>()
         for (const row of sourceRows) {
             const rawCreatedAt = toDate(row.createdAt, 'consent createdAt')
+            const rawMs = rawCreatedAt.getTime()
             const rawSig = transferSignatureWithDate(row, rawCreatedAt)
-            if (seenSourceSignatures.has(rawSig)) continue
-            seenSourceSignatures.add(rawSig)
+            if (prevSourceRawSigByDoc.get(row.document) === rawSig) continue
+            prevSourceRawSigByDoc.set(row.document, rawSig)
 
-            const effectiveCreatedAt = nextMonotonicTimestamp(prevSourceTsByDoc.get(row.document), rawCreatedAt)
-            prevSourceTsByDoc.set(row.document, effectiveCreatedAt)
+            let groups = sourceGroupsByDoc.get(row.document)
+            if (!groups) {
+                groups = []
+                sourceGroupsByDoc.set(row.document, groups)
+            }
+            const lastGroup = groups.at(-1)
+            if (lastGroup && lastGroup.rawMs === rawMs) lastGroup.rows.push(row)
+            else groups.push({ rawMs, rows: [row] })
+        }
 
-            const effectiveSig = transferSignatureWithDate(row, effectiveCreatedAt)
-            if (existingSignatures.has(rawSig) || existingSignatures.has(effectiveSig)) continue
-
+        const toInsert: Record<string, unknown>[] = []
+        const pushInsert = (row: StoredConsentRecord, createdAt: Date): void => {
             const customData: Record<string, unknown> = {}
             for (const [key] of Object.entries(config.consentFields)) {
                 if (Object.hasOwn(row, key)) customData[key] = row[key]
             }
-
             toInsert.push({
                 ...customData,
                 userId: input.toUserId,
@@ -959,8 +982,78 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                 action: row.action,
                 variant: row.variant ?? null,
                 revision: row.revision ?? null,
-                createdAt: effectiveCreatedAt,
+                createdAt,
             })
+        }
+
+        for (const [docId, groups] of sourceGroupsByDoc) {
+            const docTargetMs = targetMsByDoc.get(docId)
+            for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+                const { rawMs, rows } = groups[groupIndex]!
+                const nextGroupMs = groups[groupIndex + 1]?.rawMs ?? Infinity
+                const targetAtRawMs = targetSigsByDocMs.get(`${docId}\u0000${rawMs}`) ?? []
+
+                let prevTs: number | undefined
+                let lastAction: ConsentAction | null = null
+                let targetCursor = 0
+                const bumpedPlan: { row: StoredConsentRecord; createdAt: Date }[] = []
+                const rawDate = new Date(rawMs)
+
+                for (const row of rows) {
+                    const rawSig = transferSignatureWithDate(row, rawDate)
+                    const bumpedMs = prevTs === undefined ? rawMs : prevTs + 1
+                    const bumpedDate = new Date(bumpedMs)
+                    const bumpedSig = transferSignatureWithDate(row, bumpedDate)
+
+                    if (prevTs !== undefined && targetSigs.has(bumpedSig)) {
+                        prevTs = bumpedMs
+                        lastAction = row.action
+                        continue
+                    }
+                    if (bumpedPlan.length === 0 && (prevTs === undefined || prevTs === rawMs)) {
+                        const matchIdx = targetAtRawMs.indexOf(rawSig, targetCursor)
+                        if (matchIdx !== -1) {
+                            targetCursor = matchIdx + 1
+                            prevTs = rawMs
+                            lastAction = row.action
+                            continue
+                        }
+                    }
+                    if (lastAction === row.action && targetSigs.has(rawSig)) {
+                        continue
+                    }
+                    prevTs = bumpedMs
+                    lastAction = row.action
+                    bumpedPlan.push({ row, createdAt: bumpedDate })
+                }
+
+                if (bumpedPlan.length === 0) continue
+
+                const maxEndMs = rawMs + rows.length - 1
+                let blocked = maxEndMs >= nextGroupMs
+                if (!blocked && docTargetMs) {
+                    for (const targetMs of docTargetMs) {
+                        if (targetMs > rawMs && targetMs <= maxEndMs) {
+                            blocked = true
+                            break
+                        }
+                    }
+                }
+                if (!blocked) {
+                    for (const planned of bumpedPlan) {
+                        pushInsert(planned.row, planned.createdAt)
+                    }
+                    continue
+                }
+
+                const plannedRaw = new Set<string>()
+                for (const row of rows) {
+                    const rawSig = transferSignatureWithDate(row, rawDate)
+                    if (targetSigs.has(rawSig) || plannedRaw.has(rawSig)) continue
+                    plannedRaw.add(rawSig)
+                    pushInsert(row, rawDate)
+                }
+            }
         }
 
         if (toInsert.length === 0) {
