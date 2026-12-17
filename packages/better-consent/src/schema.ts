@@ -296,6 +296,26 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
         ) {
             throw new Error('consent() resolveCache.ttlMs must be a finite non-negative number')
         }
+        if (
+            options.resolveCache.maxEntries !== undefined &&
+            (typeof options.resolveCache.maxEntries !== 'number' ||
+                !Number.isInteger(options.resolveCache.maxEntries) ||
+                options.resolveCache.maxEntries < 1)
+        ) {
+            throw new Error('consent() resolveCache.maxEntries must be a positive integer')
+        }
+        if (options.resolveCache.key !== undefined && typeof options.resolveCache.key !== 'function') {
+            throw new Error('consent() resolveCache.key must be a function')
+        }
+        if (
+            typeof options.context === 'function' &&
+            typeof options.resolve === 'function' &&
+            typeof options.resolveCache.key !== 'function'
+        ) {
+            throw new Error(
+                'consent() requires resolveCache.key when both context and resolve are configured with resolveCache',
+            )
+        }
     }
 
     return {

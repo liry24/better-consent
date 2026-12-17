@@ -32,6 +32,7 @@ import type { DBAdapter } from '@better-auth/core/db/adapter'
 import { oracleProperty } from '@tanstack/oracles'
 import { APIError } from 'better-auth/api'
 import * as fc from 'fast-check'
+import { vi } from 'vitest'
 
 import type {
     ConsentFields,
@@ -2249,39 +2250,38 @@ function modelCacheAndContext(h: CacheHistory): readonly Entry[] {
             : { returned: { bucket: 'EU' } },
     ])
 
-    const cache = new Map<string, { valueVer: string | null; lkgVer: string | null; expiresAt: number }>()
+    const cache = new Map<string, { valueVer: string; lkgVer: string; expiresAt: number }>()
     let loaderCalls = 0
 
     for (let i = 0; i < h.calls.length; i++) {
         const call = h.calls[i]!
-        let b = cache.get(call.bucket)
-        if (b) {
+        const existing = cache.get(call.bucket)
+        if (existing && call.nowMs < existing.expiresAt) {
             cache.delete(call.bucket)
-            cache.set(call.bucket, b)
-            if (b.valueVer !== null && call.nowMs < b.expiresAt) {
-                out.push([`call[${i}]`, { returned: { docs: modelCacheCallDocs(b.valueVer, call.bucket) } }])
-                continue
-            }
-        } else {
-            if (cache.size >= h.maxEntries) {
-                for (const oldest of cache.keys()) {
-                    cache.delete(oldest)
-                    break
-                }
-            }
-            b = { valueVer: null, lkgVer: null, expiresAt: -1 }
-            cache.set(call.bucket, b)
+            cache.set(call.bucket, existing)
+            out.push([`call[${i}]`, { returned: { docs: modelCacheCallDocs(existing.valueVer, call.bucket) } }])
+            continue
         }
 
         loaderCalls++
         if (call.resolveState === 'ok') {
             const ver = `v-${call.bucket}-${loaderCalls}`
-            b.lkgVer = ver
-            b.valueVer = ver
-            b.expiresAt = call.nowMs + h.ttlMs
+            if (cache.has(call.bucket)) {
+                cache.delete(call.bucket)
+            } else if (cache.size >= h.maxEntries) {
+                for (const oldest of cache.keys()) {
+                    cache.delete(oldest)
+                    break
+                }
+            }
+            cache.set(call.bucket, {
+                lkgVer: ver,
+                valueVer: ver,
+                expiresAt: call.nowMs + h.ttlMs,
+            })
             out.push([`call[${i}]`, { returned: { docs: modelCacheCallDocs(ver, call.bucket) } }])
-        } else if (h.staleIfError && b.lkgVer !== null) {
-            out.push([`call[${i}]`, { returned: { docs: modelCacheCallDocs(b.lkgVer, call.bucket) } }])
+        } else if (h.staleIfError && existing) {
+            out.push([`call[${i}]`, { returned: { docs: modelCacheCallDocs(existing.lkgVer, call.bucket) } }])
         } else {
             out.push([
                 `call[${i}]`,
@@ -2373,44 +2373,129 @@ oracleProperty<CacheHistory, readonly Entry[]>({
                     ],
                 }),
             },
+            {
+                name: 'failed-unknown-key-no-evict',
+                enters: [
+                    'bucket-isolation',
+                    'ttl-exact-expiry-miss',
+                    'stale-if-error-hit',
+                    'lru-eviction',
+                    'fail-closed-503',
+                ],
+                build: () => ({
+                    contextThrows: false,
+                    staleIfError: true,
+                    ttlMs: 100,
+                    maxEntries: 1,
+                    calls: [
+                        { bucket: 'EU', nowMs: 1000, resolveState: 'ok' },
+                        { bucket: 'JP', nowMs: 1050, resolveState: 'fail' },
+                        { bucket: 'EU', nowMs: 1100, resolveState: 'fail' },
+                        { bucket: 'US', nowMs: 1100, resolveState: 'ok' },
+                        { bucket: 'EU', nowMs: 2500, resolveState: 'fail' },
+                    ],
+                }),
+            },
+            {
+                name: 'refresh-existing-at-capacity-no-evict',
+                enters: [
+                    'bucket-isolation',
+                    'ttl-exact-expiry-miss',
+                    'cache-hit-same-bucket',
+                    'lru-recency-touch',
+                    'lru-eviction',
+                ],
+                build: () => ({
+                    contextThrows: false,
+                    staleIfError: false,
+                    ttlMs: 100,
+                    maxEntries: 2,
+                    calls: [
+                        { bucket: 'EU', nowMs: 1000, resolveState: 'ok' },
+                        { bucket: 'US', nowMs: 1050, resolveState: 'ok' },
+                        { bucket: 'EU', nowMs: 1100, resolveState: 'ok' },
+                        { bucket: 'US', nowMs: 1100, resolveState: 'fail' },
+                        { bucket: 'JP', nowMs: 1100, resolveState: 'ok' },
+                        { bucket: 'US', nowMs: 1100, resolveState: 'fail' },
+                    ],
+                }),
+            },
+            {
+                name: 'refresh-existing-promotes-mru',
+                enters: [
+                    'bucket-isolation',
+                    'ttl-exact-expiry-miss',
+                    'cache-hit-same-bucket',
+                    'lru-recency-touch',
+                    'lru-eviction',
+                    'fail-closed-503',
+                ],
+                build: () => ({
+                    contextThrows: false,
+                    staleIfError: false,
+                    ttlMs: 100,
+                    maxEntries: 2,
+                    calls: [
+                        { bucket: 'EU', nowMs: 1000, resolveState: 'ok' },
+                        { bucket: 'US', nowMs: 1050, resolveState: 'ok' },
+                        { bucket: 'EU', nowMs: 1100, resolveState: 'ok' },
+                        { bucket: 'JP', nowMs: 1100, resolveState: 'ok' },
+                        { bucket: 'EU', nowMs: 1100, resolveState: 'fail' },
+                        { bucket: 'US', nowMs: 1100, resolveState: 'fail' },
+                    ],
+                }),
+            },
+            {
+                name: 'refresh-newest-at-capacity-keeps-oldest-lkg',
+                enters: ['bucket-isolation', 'stale-if-error-hit'],
+                build: () => ({
+                    contextThrows: false,
+                    staleIfError: true,
+                    ttlMs: 100,
+                    maxEntries: 2,
+                    calls: [
+                        { bucket: 'US', nowMs: 1000, resolveState: 'ok' },
+                        { bucket: 'EU', nowMs: 1050, resolveState: 'ok' },
+                        { bucket: 'EU', nowMs: 2500, resolveState: 'ok' },
+                        { bucket: 'US', nowMs: 2500, resolveState: 'fail' },
+                    ],
+                }),
+            },
         ],
     },
     reached: (h) => {
         const states = new Set<string>()
         if (h.contextThrows) states.add('context-unavailable')
-        const cache = new Map<string, { value: boolean; lkg: boolean; expiresAt: number }>()
+        const cache = new Map<string, { lkg: boolean; expiresAt: number }>()
         const seenBuckets = new Set<string>()
         for (const call of h.calls) {
             seenBuckets.add(call.bucket)
             if (call.resolveState === 'invalid-date' || call.resolveState === 'both-rev') {
                 states.add('invalid-resolve-rejected')
             }
-            let b = cache.get(call.bucket)
-            if (b) {
-                cache.delete(call.bucket)
-                cache.set(call.bucket, b)
-                if (b.value && call.nowMs === b.expiresAt) states.add('ttl-exact-expiry-miss')
-                if (b.value && call.nowMs < b.expiresAt) {
+            const existing = cache.get(call.bucket)
+            if (existing) {
+                if (call.nowMs === existing.expiresAt) states.add('ttl-exact-expiry-miss')
+                if (call.nowMs < existing.expiresAt) {
+                    cache.delete(call.bucket)
+                    cache.set(call.bucket, existing)
                     states.add('cache-hit-same-bucket')
                     if (cache.size === h.maxEntries && h.maxEntries >= 2) states.add('lru-recency-touch')
                     continue
                 }
-            } else {
-                if (cache.size >= h.maxEntries) {
+            }
+            if (call.resolveState === 'ok') {
+                if (cache.has(call.bucket)) {
+                    cache.delete(call.bucket)
+                } else if (cache.size >= h.maxEntries) {
                     states.add('lru-eviction')
                     for (const oldest of cache.keys()) {
                         cache.delete(oldest)
                         break
                     }
                 }
-                b = { value: false, lkg: false, expiresAt: -1 }
-                cache.set(call.bucket, b)
-            }
-            if (call.resolveState === 'ok') {
-                b.value = true
-                b.lkg = true
-                b.expiresAt = call.nowMs + h.ttlMs
-            } else if (h.staleIfError && b.lkg) {
+                cache.set(call.bucket, { lkg: true, expiresAt: call.nowMs + h.ttlMs })
+            } else if (h.staleIfError && existing?.lkg) {
                 states.add('stale-if-error-hit')
             } else {
                 states.add('fail-closed-503')
@@ -2496,21 +2581,27 @@ oracleProperty<CacheHistory, readonly Entry[]>({
             },
         )
 
-        for (let i = 0; i < h.calls.length; i++) {
-            const call = h.calls[i]!
-            currentState = call.resolveState
-            const res = await settledDetailed(async () => {
-                const evaluated = await resolveDocuments({
-                    adapter: db.adapter,
-                    context: { bucket: call.bucket },
-                    headers: new Headers(),
-                    now: new Date(call.nowMs),
+        vi.useFakeTimers({ toFake: ['Date'] })
+        try {
+            for (let i = 0; i < h.calls.length; i++) {
+                const call = h.calls[i]!
+                currentState = call.resolveState
+                vi.setSystemTime(new Date(call.nowMs))
+                const res = await settledDetailed(async () => {
+                    const evaluated = await resolveDocuments({
+                        adapter: db.adapter,
+                        context: { bucket: call.bucket },
+                        headers: new Headers(),
+                        now: new Date('2099-01-01T00:00:00.000Z'),
+                    })
+                    return {
+                        docs: evaluated.map(serializeEvaluatedDoc),
+                    }
                 })
-                return {
-                    docs: evaluated.map(serializeEvaluatedDoc),
-                }
-            })
-            observe(`call[${i}]`, res)
+                observe(`call[${i}]`, res)
+            }
+        } finally {
+            vi.useRealTimers()
         }
     },
     check: traceCheck('context/cache-isolation-and-overrides'),
@@ -2855,6 +2946,7 @@ function modelCacheMode(mode: CacheBoundaryMode): Record<string, unknown> {
         sfCacheHitRevisionsIntact: { en: 'sf-en' },
         sfCacheHitScopesIntact: ['sf-scope'],
         sfCacheHitUpcomingIntact: 'sf-up',
+        sfFailedRetryOk: 'sf-retry-2',
     }
 }
 
@@ -3301,121 +3393,201 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     return
                 }
                 if (h.mode === 'keyed-and-nokey') {
-                    let noKeyCalls = 0
-                    const noKeyResolver = mods.context.createDocumentResolver(
-                        docs,
-                        docMap,
-                        false,
-                        () => {
-                            noKeyCalls++
-                            return { terms: { version: `v-default-${noKeyCalls}` } }
-                        },
-                        { ttlMs: 1000 },
-                    )
-                    const noKeyFirst = (
-                        await noKeyResolver({
-                            adapter: db.adapter,
-                            context: { region: 'EU' },
-                            headers: new Headers(),
-                            now: new Date(1000),
-                        })
-                    )[0]!.version
-                    const noKeySecond = (
-                        await noKeyResolver({
-                            adapter: db.adapter,
-                            context: { region: 'US' },
-                            headers: new Headers(),
-                            now: new Date(1050),
-                        })
-                    )[0]!.version
-
-                    let keyMode: 'ok' | 'api-err' | 'generic-err' = 'ok'
-                    let keyCalls = 0
-                    const keyedResolver = mods.context.createDocumentResolver(
-                        docs,
-                        docMap,
-                        false,
-                        ({ headers }) => {
-                            keyCalls++
-                            return { terms: { version: `v-${headers.get('x-bucket')}-${keyCalls}` } }
-                        },
-                        {
-                            ttlMs: 1000,
-                            key: ({ headers }) => {
-                                headers.set('x-key-mut', '1')
-                                if (keyMode === 'api-err') {
-                                    throw new APIError('BAD_REQUEST', { code: 'KEY_API', message: 'bad key api' })
-                                }
-                                if (keyMode === 'generic-err') throw new Error('key boom')
-                                return headers.get('x-bucket') ?? 'missing'
+                    vi.useFakeTimers({ toFake: ['Date'] })
+                    try {
+                        vi.setSystemTime(new Date(1000))
+                        let noKeyCalls = 0
+                        const noKeyResolver = mods.context.createDocumentResolver(
+                            docs,
+                            docMap,
+                            false,
+                            () => {
+                                noKeyCalls++
+                                return { terms: { version: `v-default-${noKeyCalls}` } }
                             },
-                        },
-                    )
-                    const keyHeaders = new Headers({ 'x-bucket': 'bA' })
-                    const keyHeaderA = (
-                        await keyedResolver({
-                            adapter: db.adapter,
-                            context: undefined,
-                            headers: keyHeaders,
-                            now: new Date(1000),
+                            { ttlMs: 1000 },
+                        )
+                        const noKeyFirst = (
+                            await noKeyResolver({
+                                adapter: db.adapter,
+                                context: { region: 'EU' },
+                                headers: new Headers(),
+                                now: new Date(1000),
+                            })
+                        )[0]!.version
+                        vi.setSystemTime(new Date(1050))
+                        const noKeySecond = (
+                            await noKeyResolver({
+                                adapter: db.adapter,
+                                context: { region: 'US' },
+                                headers: new Headers(),
+                                now: new Date(1050),
+                            })
+                        )[0]!.version
+
+                        let keyMode: 'ok' | 'api-err' | 'generic-err' = 'ok'
+                        let keyCalls = 0
+                        const keyedResolver = mods.context.createDocumentResolver(
+                            docs,
+                            docMap,
+                            false,
+                            ({ headers }) => {
+                                keyCalls++
+                                return { terms: { version: `v-${headers.get('x-bucket')}-${keyCalls}` } }
+                            },
+                            {
+                                ttlMs: 1000,
+                                key: ({ headers }) => {
+                                    headers.set('x-key-mut', '1')
+                                    if (keyMode === 'api-err') {
+                                        throw new APIError('BAD_REQUEST', { code: 'KEY_API', message: 'bad key api' })
+                                    }
+                                    if (keyMode === 'generic-err') throw new Error('key boom')
+                                    return headers.get('x-bucket') ?? 'missing'
+                                },
+                            },
+                        )
+                        vi.setSystemTime(new Date(1000))
+                        const keyHeaders = new Headers({ 'x-bucket': 'bA' })
+                        const keyHeaderA = (
+                            await keyedResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: keyHeaders,
+                                now: new Date(1000),
+                            })
+                        )[0]!.version
+                        const keyCallerHeadersClean = !keyHeaders.has('x-key-mut')
+                        const keyHeaderB = (
+                            await keyedResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: new Headers({ 'x-bucket': 'bB' }),
+                                now: new Date(1000),
+                            })
+                        )[0]!.version
+                        keyMode = 'api-err'
+                        const keyApiErr = await settledDetailed(() =>
+                            keyedResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(1000),
+                            }),
+                        )
+                        keyMode = 'generic-err'
+                        const keyGenericErr = await settledDetailed(() =>
+                            keyedResolver({
+                                adapter: db.adapter,
+                                context: undefined,
+                                headers: new Headers(),
+                                now: new Date(1000),
+                            }),
+                        )
+                        observe('boundary', {
+                            noKeyCacheFirst: noKeyFirst,
+                            noKeyCacheSecond: noKeySecond,
+                            noKeyLoaderCalls: noKeyCalls,
+                            keyHeaderA,
+                            keyHeaderB,
+                            keyCallerHeadersClean,
+                            keyApiErr,
+                            keyGenericErr,
                         })
-                    )[0]!.version
-                    const keyCallerHeadersClean = !keyHeaders.has('x-key-mut')
-                    const keyHeaderB = (
-                        await keyedResolver({
-                            adapter: db.adapter,
-                            context: undefined,
-                            headers: new Headers({ 'x-bucket': 'bB' }),
-                            now: new Date(1000),
-                        })
-                    )[0]!.version
-                    keyMode = 'api-err'
-                    const keyApiErr = await settledDetailed(() =>
-                        keyedResolver({
-                            adapter: db.adapter,
-                            context: undefined,
-                            headers: new Headers(),
-                            now: new Date(1000),
-                        }),
-                    )
-                    keyMode = 'generic-err'
-                    const keyGenericErr = await settledDetailed(() =>
-                        keyedResolver({
-                            adapter: db.adapter,
-                            context: undefined,
-                            headers: new Headers(),
-                            now: new Date(1000),
-                        }),
-                    )
-                    observe('boundary', {
-                        noKeyCacheFirst: noKeyFirst,
-                        noKeyCacheSecond: noKeySecond,
-                        noKeyLoaderCalls: noKeyCalls,
-                        keyHeaderA,
-                        keyHeaderB,
-                        keyCallerHeadersClean,
-                        keyApiErr,
-                        keyGenericErr,
-                    })
+                    } finally {
+                        vi.useRealTimers()
+                    }
                     return
                 }
                 if (h.mode === 'ttl-zero') {
-                    let ttlCalls = 0
-                    let ttlFail = false
-                    const ttlZeroResolver = mods.context.createDocumentResolver(
+                    vi.useFakeTimers({ toFake: ['Date'] })
+                    try {
+                        let ttlCalls = 0
+                        let ttlFail = false
+                        const ttlZeroResolver = mods.context.createDocumentResolver(
+                            docs,
+                            docMap,
+                            false,
+                            () => {
+                                ttlCalls++
+                                if (ttlFail) throw new Error('down')
+                                return {
+                                    terms: {
+                                        version: `v${ttlCalls}`,
+                                        revisions: { en: `r${ttlCalls}` },
+                                        scopes: [`s${ttlCalls}`],
+                                        upcoming: {
+                                            version: `u${ttlCalls}`,
+                                            revision: null,
+                                            revisions: null,
+                                            effectiveAt: new Date(9000),
+                                            enforceAt: new Date(9000),
+                                        },
+                                    },
+                                }
+                            },
+                            { ttlMs: 0, staleIfError: true },
+                        )
+                        vi.setSystemTime(new Date(1000))
+                        const t1 = await ttlZeroResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1000),
+                        })
+                        vi.setSystemTime(new Date(500))
+                        const t2 = await ttlZeroResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(500),
+                        })
+                        ;(t2[0]!.revisions as Record<string, string>).en = 'MUTATED'
+                        ;(t2[0]!.scopes as string[]).push('MUTATED')
+                        t2[0]!.upcoming!.version = 'MUTATED'
+                        ttlFail = true
+                        vi.setSystemTime(new Date(1500))
+                        const t3 = await ttlZeroResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1500),
+                        })
+                        observe('boundary', {
+                            ttlZeroFirstVer: t1[0]!.version,
+                            ttlZeroBackdatedVer: t2[0]!.version,
+                            ttlZeroLoaderCalls: ttlCalls,
+                            ttlZeroLkgRevisionsIntact: t3[0]!.revisions,
+                            ttlZeroLkgScopesIntact: t3[0]!.scopes,
+                            ttlZeroLkgUpcomingVerIntact: t3[0]!.upcoming?.version ?? null,
+                        })
+                    } finally {
+                        vi.useRealTimers()
+                    }
+                    return
+                }
+                vi.useFakeTimers({ toFake: ['Date'] })
+                try {
+                    vi.setSystemTime(new Date(1000))
+                    let releaseFlight!: () => void
+                    const gate = new Promise<void>((resolve) => {
+                        releaseFlight = resolve
+                    })
+                    let sfCalls = 0
+                    const sfResolver = mods.context.createDocumentResolver(
                         docs,
                         docMap,
                         false,
-                        () => {
-                            ttlCalls++
-                            if (ttlFail) throw new Error('down')
+                        async () => {
+                            sfCalls++
+                            await gate
                             return {
                                 terms: {
-                                    version: `v${ttlCalls}`,
-                                    revisions: { en: `r${ttlCalls}` },
-                                    scopes: [`s${ttlCalls}`],
+                                    version: `sf-${sfCalls}`,
+                                    revisions: { en: 'sf-en' },
+                                    scopes: ['sf-scope'],
                                     upcoming: {
-                                        version: `u${ttlCalls}`,
+                                        version: 'sf-up',
                                         revision: null,
                                         revisions: null,
                                         effectiveAt: new Date(9000),
@@ -3424,109 +3596,85 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                                 },
                             }
                         },
-                        { ttlMs: 0, staleIfError: true },
+                        { ttlMs: 1000 },
                     )
-                    const t1 = await ttlZeroResolver({
+                    const p1 = sfResolver({
                         adapter: db.adapter,
                         context: undefined,
                         headers: new Headers(),
                         now: new Date(1000),
                     })
-                    const t2 = await ttlZeroResolver({
+                    const p2 = sfResolver({
                         adapter: db.adapter,
                         context: undefined,
                         headers: new Headers(),
-                        now: new Date(500),
+                        now: new Date(1000),
                     })
-                    ;(t2[0]!.revisions as Record<string, string>).en = 'MUTATED'
-                    ;(t2[0]!.scopes as string[]).push('MUTATED')
-                    t2[0]!.upcoming!.version = 'MUTATED'
-                    ttlFail = true
-                    const t3 = await ttlZeroResolver({
+                    await Promise.resolve()
+                    releaseFlight()
+                    const [r1, r2] = await Promise.all([p1, p2])
+                    ;(r1[0]!.revisions as Record<string, string>).en = 'MUTATED_1'
+                    ;(r1[0]!.scopes as string[]).push('MUTATED_1')
+                    r1[0]!.upcoming!.version = 'MUTATED_1'
+                    const r2RevsSnapshot = { ...r2[0]!.revisions }
+                    const r2ScopesSnapshot = [...r2[0]!.scopes]
+                    const r2UpcomingVer = r2[0]!.upcoming?.version ?? null
+                    ;(r2[0]!.revisions as Record<string, string>).en = 'MUTATED_2'
+                    ;(r2[0]!.scopes as string[]).push('MUTATED_2')
+                    r2[0]!.upcoming!.version = 'MUTATED_2'
+                    vi.setSystemTime(new Date(1100))
+                    const r3 = await sfResolver({
                         adapter: db.adapter,
                         context: undefined,
                         headers: new Headers(),
-                        now: new Date(1500),
+                        now: new Date(1100),
                     })
+
+                    let retryFail = true
+                    let retryCalls = 0
+                    const retryResolver = mods.context.createDocumentResolver(
+                        docs,
+                        docMap,
+                        false,
+                        () => {
+                            retryCalls++
+                            if (retryFail) throw new Error('transient')
+                            return { terms: { version: `sf-retry-${retryCalls}` } }
+                        },
+                        { ttlMs: 1000 },
+                    )
+                    await settledDetailed(() =>
+                        retryResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1100),
+                        }),
+                    )
+                    retryFail = false
+                    const retryOk = (
+                        await retryResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1100),
+                        })
+                    )[0]!.version
+
                     observe('boundary', {
-                        ttlZeroFirstVer: t1[0]!.version,
-                        ttlZeroBackdatedVer: t2[0]!.version,
-                        ttlZeroLoaderCalls: ttlCalls,
-                        ttlZeroLkgRevisionsIntact: t3[0]!.revisions,
-                        ttlZeroLkgScopesIntact: t3[0]!.scopes,
-                        ttlZeroLkgUpcomingVerIntact: t3[0]!.upcoming?.version ?? null,
+                        sfSameVersion: r1[0]!.version === r2[0]!.version && r1[0]!.version === 'sf-1',
+                        sfLoaderCalls: sfCalls,
+                        sfSecondWaiterRevisionsIntact: r2RevsSnapshot,
+                        sfSecondWaiterScopesIntact: r2ScopesSnapshot,
+                        sfSecondWaiterUpcomingIntact: r2UpcomingVer,
+                        sfCacheHitRevisionsIntact: r3[0]!.revisions,
+                        sfCacheHitScopesIntact: r3[0]!.scopes,
+                        sfCacheHitUpcomingIntact: r3[0]!.upcoming?.version ?? null,
+                        sfFailedRetryOk: retryOk,
                     })
-                    return
+                } finally {
+                    vi.useRealTimers()
                 }
-                let releaseFlight!: () => void
-                const gate = new Promise<void>((resolve) => {
-                    releaseFlight = resolve
-                })
-                let sfCalls = 0
-                const sfResolver = mods.context.createDocumentResolver(
-                    docs,
-                    docMap,
-                    false,
-                    async () => {
-                        sfCalls++
-                        await gate
-                        return {
-                            terms: {
-                                version: `sf-${sfCalls}`,
-                                revisions: { en: 'sf-en' },
-                                scopes: ['sf-scope'],
-                                upcoming: {
-                                    version: 'sf-up',
-                                    revision: null,
-                                    revisions: null,
-                                    effectiveAt: new Date(9000),
-                                    enforceAt: new Date(9000),
-                                },
-                            },
-                        }
-                    },
-                    { ttlMs: 1000 },
-                )
-                const p1 = sfResolver({
-                    adapter: db.adapter,
-                    context: undefined,
-                    headers: new Headers(),
-                    now: new Date(1000),
-                })
-                const p2 = sfResolver({
-                    adapter: db.adapter,
-                    context: undefined,
-                    headers: new Headers(),
-                    now: new Date(1000),
-                })
-                await Promise.resolve()
-                releaseFlight()
-                const [r1, r2] = await Promise.all([p1, p2])
-                ;(r1[0]!.revisions as Record<string, string>).en = 'MUTATED_1'
-                ;(r1[0]!.scopes as string[]).push('MUTATED_1')
-                r1[0]!.upcoming!.version = 'MUTATED_1'
-                const r2RevsSnapshot = { ...r2[0]!.revisions }
-                const r2ScopesSnapshot = [...r2[0]!.scopes]
-                const r2UpcomingVer = r2[0]!.upcoming?.version ?? null
-                ;(r2[0]!.revisions as Record<string, string>).en = 'MUTATED_2'
-                ;(r2[0]!.scopes as string[]).push('MUTATED_2')
-                r2[0]!.upcoming!.version = 'MUTATED_2'
-                const r3 = await sfResolver({
-                    adapter: db.adapter,
-                    context: undefined,
-                    headers: new Headers(),
-                    now: new Date(1100),
-                })
-                observe('boundary', {
-                    sfSameVersion: r1[0]!.version === r2[0]!.version && r1[0]!.version === 'sf-1',
-                    sfLoaderCalls: sfCalls,
-                    sfSecondWaiterRevisionsIntact: r2RevsSnapshot,
-                    sfSecondWaiterScopesIntact: r2ScopesSnapshot,
-                    sfSecondWaiterUpcomingIntact: r2UpcomingVer,
-                    sfCacheHitRevisionsIntact: r3[0]!.revisions,
-                    sfCacheHitScopesIntact: r3[0]!.scopes,
-                    sfCacheHitUpcomingIntact: r3[0]!.upcoming?.version ?? null,
-                })
                 return
             }
 

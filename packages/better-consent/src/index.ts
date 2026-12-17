@@ -65,6 +65,7 @@ export type {
     ConsentHookStatus,
     ConsentHooks,
     ConsentJsonValue,
+    ConsentKeyedResolveCacheOptions,
     ConsentLegacyAcceptedInput,
     ConsentLimits,
     ConsentMutationAfterContext,

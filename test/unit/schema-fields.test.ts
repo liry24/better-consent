@@ -170,6 +170,44 @@ describe('schema configuration & userReference', () => {
         expect(() =>
             buildConsentConfig(
                 runtimeOpts({
+                    resolveCache: { ttlMs: 1000, maxEntries: 0 },
+                }),
+            ),
+        ).toThrow(/positive integer/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    resolveCache: { ttlMs: 1000, maxEntries: 1.5 },
+                }),
+            ),
+        ).toThrow(/positive integer/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    resolveCache: { ttlMs: 1000, key: 'not-a-fn' as never },
+                }),
+            ),
+        ).toThrow(/must be a function/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    context: () => ({ region: 'EU' }),
+                    resolve: () => ({}),
+                    resolveCache: { ttlMs: 1000 },
+                }),
+            ),
+        ).toThrow(/requires resolveCache\.key/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    resolve: () => ({}),
+                    resolveCache: { ttlMs: 1000 },
+                }),
+            ),
+        ).not.toThrow()
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
                     documents: { terms: { version: '1', allowLegacy: 'yes' as unknown as boolean } },
                 }),
             ),

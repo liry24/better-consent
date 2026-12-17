@@ -254,6 +254,26 @@ async function soundnessChecks() {
     void resolveCtxCheck
     void optionsCheck
 
+    // resolveCache.key requirement when context is configured (#8)
+    consent({
+        documents: { terms: { version: '1' } },
+        resolve: () => ({}),
+        resolveCache: { ttlMs: 1000 },
+    })
+    consent({
+        documents: { terms: { version: '1' } },
+        context: () => ({ region: 'EU' }),
+        resolve: () => ({}),
+        // @ts-expect-error -- resolveCache.key is required whenever context is configured
+        resolveCache: { ttlMs: 1000 },
+    })
+    consent({
+        documents: { terms: { version: '1' } },
+        context: () => ({ region: 'EU' }),
+        resolve: () => ({}),
+        resolveCache: { ttlMs: 1000, key: ({ context }) => context.region },
+    })
+
     // Custom field input/output edge cases (#13)
     const inferredFieldAuth = betterAuth({
         plugins: [

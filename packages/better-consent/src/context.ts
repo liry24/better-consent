@@ -17,8 +17,7 @@ import type {
 
 interface CacheBucket {
     cached?: { value: ConsentResolvedDocuments; expiresAt: number } | undefined
-    lastKnownGood?: ConsentResolvedDocuments | undefined
-    inFlight?: Promise<ConsentResolvedDocuments> | undefined
+    lastKnownGood: ConsentResolvedDocuments
 }
 
 export async function resolveUserContext(
@@ -202,11 +201,30 @@ export function createDocumentResolver(
     resolveCache: ConsentRuntimeOptions['resolveCache'],
 ) {
     const cache = new Map<string, CacheBucket>()
+    const inFlight = new Map<string, Promise<ConsentResolvedDocuments>>()
     const documentIds = documents.map((doc) => doc.id)
     const documentIdSet = new Set(documentMap.keys())
     const maxEntries = resolveCache?.maxEntries ?? 1000
 
-    async function callResolveSource(context: unknown, headers: Headers, now: Date): Promise<ConsentResolvedDocuments> {
+    function writeCacheBucket(bucketKey: string, resolved: ConsentResolvedDocuments, writtenAtMs: number): void {
+        if (cache.has(bucketKey)) {
+            cache.delete(bucketKey)
+        } else if (cache.size >= maxEntries) {
+            for (const oldestKey of cache.keys()) {
+                cache.delete(oldestKey)
+                break
+            }
+        }
+        cache.set(bucketKey, {
+            lastKnownGood: structuredClone(resolved),
+            cached:
+                resolveCache!.ttlMs > 0
+                    ? { value: structuredClone(resolved), expiresAt: writtenAtMs + resolveCache!.ttlMs }
+                    : undefined,
+        })
+    }
+
+    async function callResolveSource(context: unknown, headers: Headers): Promise<ConsentResolvedDocuments> {
         if (!resolveFn) return {}
         const runUncached = async (): Promise<ConsentResolvedDocuments> => {
             try {
@@ -236,51 +254,35 @@ export function createDocumentResolver(
             }
         }
 
-        const nowMs = now.getTime()
-        let bucket = cache.get(bucketKey)
-        if (bucket) {
+        const nowMs = Date.now()
+        const existingBucket = cache.get(bucketKey)
+        if (existingBucket?.cached && nowMs < existingBucket.cached.expiresAt) {
             cache.delete(bucketKey)
-            cache.set(bucketKey, bucket)
-            if (bucket.cached && nowMs < bucket.cached.expiresAt) {
-                return structuredClone(bucket.cached.value)
-            }
-        } else {
-            if (cache.size >= maxEntries) {
-                for (const oldestKey of cache.keys()) {
-                    cache.delete(oldestKey)
-                    break
-                }
-            }
-            bucket = {}
-            cache.set(bucketKey, bucket)
+            cache.set(bucketKey, existingBucket)
+            return structuredClone(existingBucket.cached.value)
         }
 
-        if (bucket.inFlight) {
-            const shared = await bucket.inFlight
-            return structuredClone(shared)
+        const pending = inFlight.get(bucketKey)
+        if (pending) {
+            return structuredClone(await pending)
         }
 
-        const activeBucket = bucket
         const promise = (async () => {
             try {
                 const resolved = await runUncached()
-                activeBucket.lastKnownGood = structuredClone(resolved)
-                activeBucket.cached =
-                    resolveCache.ttlMs > 0
-                        ? { value: structuredClone(resolved), expiresAt: now.getTime() + resolveCache.ttlMs }
-                        : undefined
+                writeCacheBucket(bucketKey, resolved, Date.now())
                 return resolved
             } catch (error) {
-                if (resolveCache.staleIfError && activeBucket.lastKnownGood !== undefined) {
-                    return structuredClone(activeBucket.lastKnownGood)
+                if (resolveCache.staleIfError && existingBucket) {
+                    return structuredClone(existingBucket.lastKnownGood)
                 }
                 throw error
             } finally {
-                activeBucket.inFlight = undefined
+                inFlight.delete(bucketKey)
             }
         })()
 
-        activeBucket.inFlight = promise
+        inFlight.set(bucketKey, promise)
         return structuredClone(await promise)
     }
 
@@ -294,7 +296,7 @@ export function createDocumentResolver(
         const dbReleases: Map<string, ConsentNormalizedReleasesMap> | null = releasesEnabled
             ? await resolveReleasesFromDb(input.adapter, documentIds, input.now, Boolean(input.serial))
             : null
-        const resolvedOverrides = await callResolveSource(input.context, input.headers, input.now)
+        const resolvedOverrides = await callResolveSource(input.context, input.headers)
         const applicabilities = await Promise.all(
             documents.map(async (doc) => {
                 if (!doc.when) return true

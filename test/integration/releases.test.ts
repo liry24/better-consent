@@ -149,6 +149,7 @@ describe('releases, resolveCache, fail-closed errors & jurisdiction context', ()
             resolveCache: {
                 ttlMs: 10_000,
                 staleIfError: true,
+                maxEntries: 2,
                 key: ({ context }) => context.region,
             },
         })
@@ -159,26 +160,56 @@ describe('releases, resolveCache, fail-closed errors & jurisdiction context', ()
         const euUser = await app.createUserSession('EU:marie')
         const usUser = await app.createUserSession('US:bob')
 
-        // Concurrent calls share single-flight per bucket while keeping EU/US buckets isolated
-        const [eu1, eu2, us1] = await Promise.all([
-            app.auth.api.getUserConsentStatus({ body: { userId: euUser.id } }),
-            app.auth.api.getUserConsentStatus({ body: { userId: euUser.id } }),
-            app.auth.api.getUserConsentStatus({ body: { userId: usUser.id } }),
-        ])
-        expect(resolveSpy).toHaveBeenCalledTimes(2)
-        expect(eu1.documents.find((d) => d.document === 'terms')?.version).toBe('eu-v2')
-        expect(eu2.documents.find((d) => d.document === 'euNotice')?.applicable).toBe(true)
-        expect(us1.documents.find((d) => d.document === 'terms')?.version).toBe('global-v1')
-        expect(us1.documents.find((d) => d.document === 'euNotice')?.applicable).toBe(false)
+        vi.useFakeTimers({ toFake: ['Date'] })
+        const baseTime = Date.now()
+        vi.setSystemTime(baseTime)
+        try {
+            // Concurrent calls share single-flight per bucket while keeping EU/US buckets isolated
+            const [eu1, eu2, us1] = await Promise.all([
+                app.auth.api.getUserConsentStatus({ body: { userId: euUser.id } }),
+                app.auth.api.getUserConsentStatus({ body: { userId: euUser.id } }),
+                app.auth.api.getUserConsentStatus({ body: { userId: usUser.id } }),
+            ])
+            expect(resolveSpy).toHaveBeenCalledTimes(2)
+            expect(eu1.documents.find((d) => d.document === 'terms')?.version).toBe('eu-v2')
+            expect(eu2.documents.find((d) => d.document === 'euNotice')?.applicable).toBe(true)
+            expect(us1.documents.find((d) => d.document === 'terms')?.version).toBe('global-v1')
+            expect(us1.documents.find((d) => d.document === 'euNotice')?.applicable).toBe(false)
 
-        // Cache expiry with staleIfError returns lastKnownGood for cached EU bucket, but uncached JP bucket fails closed 503
-        shouldFail = true
-        const future = new Date(Date.now() + 30_000)
-        const staleEu = await app.auth.api.getUserConsentStatus({ body: { userId: euUser.id, now: future } })
-        expect(staleEu.documents.find((d) => d.document === 'terms')?.version).toBe('eu-v2')
+            // Passing a far-future input.now does NOT extend or poison resolveCache wall-clock TTL
+            shouldFail = true
+            const hitBeforeExpiry = await app.auth.api.getUserConsentStatus({
+                body: { userId: euUser.id, now: new Date('2099-01-01T00:00:00.000Z') },
+            })
+            expect(hitBeforeExpiry.documents.find((d) => d.document === 'terms')?.version).toBe('eu-v2')
+            expect(resolveSpy).toHaveBeenCalledTimes(2)
+
+            // Once wall-clock advances past ttlMs, staleIfError serves EU's lastKnownGood while failing uncached JP never evicts EU
+            vi.setSystemTime(baseTime + 30_000)
+            await expect(
+                app.auth.api.getUserConsentStatus({
+                    body: { userId: usUser.id, context: { region: 'JP' } },
+                }),
+            ).rejects.toMatchObject({ statusCode: 503, body: { code: 'CONSENT_SOURCE_UNAVAILABLE' } })
+
+            const staleEu = await app.auth.api.getUserConsentStatus({ body: { userId: euUser.id } })
+            expect(staleEu.documents.find((d) => d.document === 'terms')?.version).toBe('eu-v2')
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('rejects resolveCache without key when context and resolve are configured at startup', async () => {
         await expect(
-            app.auth.api.getUserConsentStatus({ body: { userId: usUser.id, context: { region: 'JP' }, now: future } }),
-        ).rejects.toMatchObject({ statusCode: 503, body: { code: 'CONSENT_SOURCE_UNAVAILABLE' } })
+            setupConsent({
+                documents: { terms: {} },
+                context: () => ({ region: 'US' }),
+                resolve: () => ({ terms: { version: '1.0' } }),
+                resolveCache: { ttlMs: 10_000 } as unknown as NonNullable<
+                    Parameters<typeof setupConsent>[0]['resolveCache']
+                >,
+            }),
+        ).rejects.toThrow(/requires resolveCache\.key/u)
     })
 
     it('fails with 503 CONSENT_POLICY_UNCONFIGURED when dynamic sources return nothing for a versionless document', async () => {
