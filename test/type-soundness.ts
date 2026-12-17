@@ -1,3 +1,4 @@
+import type { DBPrimitive } from '@better-auth/core/db'
 import { betterAuth } from 'better-auth'
 import { createAuthClient } from 'better-auth/client'
 import * as v from 'valibot'
@@ -13,6 +14,8 @@ import type {
     ConsentAcceptBody,
     ConsentAcceptResult,
     ConsentDocumentStatus,
+    ConsentFieldInput,
+    ConsentFieldOutput,
     ConsentHookResult,
     ConsentRecord,
     ConsentRevokeResult,
@@ -232,5 +235,100 @@ async function soundnessChecks() {
     void genericBodyCheck
     void resolveCtxCheck
     void optionsCheck
+
+    // Custom field input/output edge cases (#13)
+    const inferredFieldAuth = betterAuth({
+        plugins: [
+            consent({
+                documents: { notice: { version: '1' } },
+                fields: {
+                    recordedAt: { type: 'date', validate: z.iso.datetime() },
+                    surface: { type: 'string', validate: z.string().default('banner') },
+                    explicitUndefDefault: { type: 'string', defaultValue: undefined },
+                    nullableTransform: {
+                        type: 'string',
+                        validate: z
+                            .string()
+                            .nullable()
+                            .transform((val) => val ?? 'fallback'),
+                    },
+                    transformedCount: {
+                        type: 'string',
+                        transform: {
+                            input: (value) => (typeof value === 'string' ? value : '0'),
+                            output: (value) => (typeof value === 'string' ? value.length : 0),
+                        },
+                    },
+                    outputOnlyCount: {
+                        type: 'string',
+                        transform: {
+                            output: (value) => (typeof value === 'string' ? value.length : 0),
+                        },
+                    },
+                },
+            }),
+        ],
+    })
+    type InferredFieldMap = {
+        recordedAt: { type: 'date'; validate: z.ZodISODateTime }
+        surface: { type: 'string'; validate: z.ZodDefault<z.ZodString> }
+        explicitUndefDefault: { type: 'string'; defaultValue: undefined }
+        nullableTransform: {
+            type: 'string'
+            validate: z.ZodPipe<z.ZodNullable<z.ZodString>, z.ZodTransform<string, string | null>>
+        }
+        transformedCount: {
+            type: 'string'
+            transform: { input: (value: DBPrimitive) => string; output: (value: DBPrimitive) => number }
+        }
+        outputOnlyCount: {
+            type: 'string'
+            transform: { output: (value: DBPrimitive) => number }
+        }
+    }
+    type InferredInput = ConsentFieldInput<InferredFieldMap>
+    type InferredOutput = ConsentFieldOutput<InferredFieldMap>
+    const validFieldInput: InferredInput = {
+        recordedAt: '2026-01-01T00:00:00.000Z',
+        explicitUndefDefault: 'required',
+        nullableTransform: null,
+        transformedCount: 42,
+        outputOnlyCount: 'hello',
+    }
+    assertType<Equal<InferredOutput['recordedAt'], Date>>()
+    assertType<Equal<InferredOutput['surface'], string>>()
+    assertType<Equal<InferredOutput['nullableTransform'], string>>()
+    assertType<Equal<InferredOutput['transformedCount'], number>>()
+    assertType<Equal<InferredOutput['outputOnlyCount'], number>>()
+    assertType<Equal<InferredInput['transformedCount'], Exclude<DBPrimitive, null | undefined>>>()
+    assertType<Equal<InferredInput['outputOnlyCount'], string>>()
+    assertType<Equal<InferredInput['nullableTransform'], string | null>>()
+    assertType<Equal<InferredInput['surface'], string | undefined>>()
+
+    const inferredClient = createAuthClient({ plugins: [consentClient<typeof inferredFieldAuth>()] })
+    const inferredRes = await inferredClient.consent.accept({
+        documents: [
+            {
+                document: 'notice',
+                version: '1',
+                fields: {
+                    recordedAt: '2026-01-01T00:00:00.000Z',
+                    explicitUndefDefault: 'present',
+                    nullableTransform: null,
+                    transformedCount: 42,
+                    outputOnlyCount: 'hello',
+                },
+            },
+        ],
+    })
+    if (inferredRes.data?.records?.[0]) {
+        const rec = inferredRes.data.records[0]
+        assertType<Equal<typeof rec.recordedAt, Date>>()
+        assertType<Equal<typeof rec.surface, string>>()
+        assertType<Equal<typeof rec.nullableTransform, string>>()
+        assertType<Equal<typeof rec.transformedCount, number>>()
+        assertType<Equal<typeof rec.outputOnlyCount, number>>()
+    }
+    void validFieldInput
 }
 void soundnessChecks

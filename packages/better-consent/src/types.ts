@@ -77,27 +77,74 @@ export type ConsentFieldConstraint = DBFieldAttribute & {
 
 export type ConsentFieldsConstraint = Record<string, ConsentFieldConstraint>
 
+type DecodedOutput<A extends DBFieldAttribute, R> = A extends { references: { field: 'id' } }
+    ? R extends null | undefined
+        ? R
+        : string
+    : A['type'] extends 'json' | 'string[]' | 'number[]'
+      ? R extends string
+          ? ConsentNativeValue<A['type']>
+          : R
+      : A['type'] extends 'date'
+        ? R extends string
+            ? R | Date
+            : R
+        : A['type'] extends 'boolean'
+          ? R extends number
+              ? R | boolean
+              : R
+          : R
+
+type AdapterOutput<A extends DBFieldAttribute> = DecodedOutput<
+    A,
+    A extends { transform: { output: (...args: never[]) => infer R } } ? Awaited<R> : ConsentNativeValue<A['type']>
+>
+
+type ValidatedOutput<A extends DBFieldAttribute, V extends StandardSchemaV1> = A['type'] extends 'date'
+    ? | Exclude<StandardSchemaV1.InferOutput<V>, string>
+      | (Extract<StandardSchemaV1.InferOutput<V>, string> extends never ? never : Date)
+    : StandardSchemaV1.InferOutput<V>
+
+type TransformInputValue<A extends DBFieldAttribute> = A extends {
+    transform: { input: (value: infer I) => unknown }
+}
+    ? Exclude<I, null | undefined>
+    : ConsentNativeValue<A['type']>
+
 type InputValue<A extends DBFieldAttribute> =
     | (A extends { validate: infer V extends StandardSchemaV1 }
           ? StandardSchemaV1.InferInput<V>
           : A extends { validator: { input: infer V extends StandardSchemaV1 } }
             ? StandardSchemaV1.InferInput<V>
-            : ConsentNativeValue<A['type']>)
+            : TransformInputValue<A>)
     | (A['required'] extends false ? null : never)
 
 type OutputValue<A extends DBFieldAttribute> = A extends { validator: { output: infer V extends StandardSchemaV1 } }
     ? StandardSchemaV1.InferOutput<V>
     : A extends { validate: infer V extends StandardSchemaV1 }
       ? A extends { transform: { input: unknown } } | { transform: { output: unknown } }
-          ? ConsentNativeValue<A['type']>
-          : StandardSchemaV1.InferOutput<V>
+          ? AdapterOutput<A>
+          : ValidatedOutput<A, V>
       : A extends { validator: { input: infer V extends StandardSchemaV1 } }
         ? A extends { transform: { input: unknown } } | { transform: { output: unknown } }
-            ? ConsentNativeValue<A['type']>
-            : StandardSchemaV1.InferOutput<V>
-        : ConsentNativeValue<A['type']>
+            ? AdapterOutput<A>
+            : ValidatedOutput<A, V>
+        : AdapterOutput<A>
 
-type HasDefault<A> = A extends { defaultValue: unknown } ? true : false
+type HasDefault<A> = A extends { defaultValue: infer D }
+    ? [Exclude<D, undefined>] extends [never]
+        ? false
+        : true
+    : false
+
+type OptionalInputKey<A extends DBFieldAttribute> =
+    HasDefault<A> extends true
+        ? true
+        : A['required'] extends false
+          ? true
+          : undefined extends InputValue<A>
+            ? true
+            : false
 
 type ConcreteKey<K> = string extends K ? never : K
 
@@ -106,15 +153,13 @@ type RequiredInputKeys<F extends Record<string, DBFieldAttribute>> = {
         ? never
         : F[K]['input'] extends false
           ? never
-          : HasDefault<F[K]> extends true
+          : OptionalInputKey<F[K]> extends true
             ? never
-            : F[K]['required'] extends false
-              ? never
-              : K
+            : K
 }[keyof F]
 
 export type ConsentFieldInput<F extends Record<string, DBFieldAttribute>> = {
-    [K in keyof F as K extends RequiredInputKeys<F> ? K : never]: NonNullable<InputValue<F[K]>>
+    [K in keyof F as K extends RequiredInputKeys<F> ? K : never]: Exclude<InputValue<F[K]>, undefined>
 } & {
     [
         K in keyof F as ConcreteKey<K> extends never
