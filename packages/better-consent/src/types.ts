@@ -303,6 +303,10 @@ export interface ConsentResolveCacheOptions<TContext = undefined> {
     key?: ((input: { context: TContext; headers: Headers }) => string) | undefined
 }
 
+export interface ConsentKeyedResolveCacheOptions<TContext = undefined> extends ConsentResolveCacheOptions<TContext> {
+    key: (input: { context: TContext; headers: Headers }) => string
+}
+
 export interface ConsentDocumentStatus<TDoc extends string = string> {
     document: TDoc
     version: string
@@ -588,7 +592,11 @@ export type ConsentOptions<
               documents: readonly NoInfer<TDoc>[]
           }) => ConsentResolvedDocuments<NoInfer<TDoc>> | Promise<ConsentResolvedDocuments<NoInfer<TDoc>>>)
         | undefined
-    resolveCache?: ConsentResolveCacheOptions<NoInfer<TContext>> | undefined
+    resolveCache?:
+        | ([TContext] extends [undefined]
+              ? ConsentResolveCacheOptions<NoInfer<TContext>>
+              : ConsentKeyedResolveCacheOptions<NoInfer<TContext>>)
+        | undefined
     legacyAcceptedAt?:
         | Date
         | ((
@@ -745,7 +753,8 @@ export type ConsentRuntimeOptions = Omit<
         ConsentSchemaOptions | undefined,
         ConsentReleasesOptions | undefined
     >,
-    'hooks'
+    'hooks' | 'resolveCache'
 > & {
     hooks?: ConsentHooks<string, unknown, ConsentFields<unknown>, string | null> | undefined
+    resolveCache?: ConsentResolveCacheOptions<unknown> | undefined
 }
