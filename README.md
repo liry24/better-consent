@@ -84,9 +84,14 @@ export const authClient = createAuthClient({
   ],
 })
 
-const { data: status } = authClient.consentStatus.get()
+// One-shot fetch
+const { data: status } = await authClient.consent.status()
 const canEmail = hasConsent(status, 'marketing')
 const bypassGate = isConsentExemptPath('/ja/legal/terms', status)
+
+// Reactive subscription (Better Auth exposes the `consentStatus` atom as `useConsentStatus`)
+// e.g. in framework clients: const { data: reactiveStatus } = authClient.useConsentStatus()
+// or in vanilla stores: authClient.$store.atoms.consentStatus.get()
 ```
 
 ## Version Sources
