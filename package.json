@@ -24,7 +24,7 @@
         "typecheck": "tsc --noEmit -p packages/better-consent/tsconfig.json && tsc --noEmit -p test/tsconfig.json",
         "unused": "knip && knip --production",
         "workspace:check": "sherif",
-        "bundle:size": "bun run build && bun scripts/measure-bundles.mjs --package-root packages/better-consent"
+        "bundle:size": "vp run build && bun scripts/measure-bundles.mjs --package-root packages/better-consent"
     },
     "devDependencies": {
         "@better-auth/core": "1.7.30",

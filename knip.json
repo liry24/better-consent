@@ -2,14 +2,8 @@
     "ignoreExportsUsedInFile": true,
     "workspaces": {
         ".": {
-            "entry": [
-                "test/**/*.test.ts",
-                "test/oracles/**/*.oracle.test.ts",
-                "test/types.ts",
-                "test/type-soundness.ts",
-                "vitest.oracle.config.ts"
-            ],
-            "project": ["*.ts", "test/**/*.ts"],
+            "entry": ["test/**/*.test.ts", "test/types.ts", "test/type-soundness.ts"],
+            "project": ["*.ts", "scripts/**/*.mjs", "test/**/*.ts"],
             "ignoreDependencies": ["auth"]
         },
         "packages/better-consent": {
