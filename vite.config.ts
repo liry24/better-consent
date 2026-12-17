@@ -46,6 +46,49 @@ export default defineConfig({
                     'no-await-in-loop': 'off',
                 },
             },
+            {
+                // Stand-in for @tanstack/eslint-plugin-oracles in this Oxlint + TypeScript 7 toolchain:
+                // oracle files register tests only through oracleProperty() without raw fast-check or disabled/focused tests.
+                files: ['test/oracles/**/*.ts'],
+                rules: {
+                    'vitest/no-disabled-tests': 'error',
+                    'vitest/no-focused-tests': 'error',
+                    'no-restricted-imports': [
+                        'error',
+                        {
+                            paths: [
+                                {
+                                    name: 'vitest',
+                                    importNames: ['bench', 'describe', 'it', 'suite', 'test'],
+                                    message: 'Oracle files register tests only through oracleProperty().',
+                                },
+                                {
+                                    name: '@fast-check/vitest',
+                                    message: 'Oracle files register tests only through oracleProperty().',
+                                },
+                            ],
+                        },
+                    ],
+                    'no-restricted-properties': [
+                        'error',
+                        {
+                            object: 'fc',
+                            property: 'assert',
+                            message: 'Oracle files run campaigns only through oracleProperty().',
+                        },
+                        {
+                            object: 'fc',
+                            property: 'check',
+                            message: 'Oracle files run campaigns only through oracleProperty().',
+                        },
+                        {
+                            object: 'fc',
+                            property: 'pre',
+                            message: 'Put legality in the history grammar or resolve(), not fc.pre().',
+                        },
+                    ],
+                },
+            },
         ],
     },
     tsconfig: 'test/tsconfig.json',
