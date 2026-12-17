@@ -209,7 +209,7 @@ function asValidDate(value: unknown): Date | null {
     return value instanceof Date && Number.isFinite(value.getTime()) ? value : null
 }
 
-async function resolveLegacyDates(
+export async function resolveLegacyDates(
     legacyAcceptedAt: ConsentRuntimeOptions['legacyAcceptedAt'],
     evaluatedDocs: readonly EvaluatedDocumentState[],
     input: {

@@ -3,6 +3,7 @@ import type { AuthQueryAtom } from 'better-auth/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { consentClient, hasConsent } from '../../packages/better-consent/src/client'
+import type { ConsentStatusAtom } from '../../packages/better-consent/src/client'
 import type { ConsentStatus } from '../../packages/better-consent/src/types'
 import { setupConsent } from '../utils'
 
@@ -160,7 +161,7 @@ describe('consentClient Nanostores & session isolation', () => {
             fetchOptions: { customFetchImpl, retry: 0 },
             sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
         })
-        const statusAtom = client.$store.atoms.consentStatus as AuthQueryAtom<ConsentStatus<'terms'>>
+        const statusAtom = client.$store.atoms.consentStatus as ConsentStatusAtom<'terms'>
         const unsubA = statusAtom.subscribe(() => {})
 
         await vi.waitFor(() => {
@@ -237,7 +238,7 @@ describe('consentClient Nanostores & session isolation', () => {
             fetchOptions: { customFetchImpl, retry: 0 },
             sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
         })
-        const statusAtom = client.$store.atoms.consentStatus as AuthQueryAtom<ConsentStatus<'terms'>>
+        const statusAtom = client.$store.atoms.consentStatus as ConsentStatusAtom<'terms'>
 
         // Calling refetch() on SSR must be a no-op and must not hit the server or populate shared atom state.
         await client.consent.refetch()
@@ -262,5 +263,84 @@ describe('consentClient Nanostores & session isolation', () => {
         expect(hasConsent(resB.data, 'terms')).toBe(false)
         expect(statusAtom.get().data).toBeNull()
         expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
+    })
+
+    it('preserves refetch({ query }) across $consentSignal resyncs and clears on refetch({}) or sign-out', async () => {
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '2026-01', path: '/legal/terms', effectiveAt: new Date('2026-01-01T00:00:00.000Z') },
+            },
+        })
+        cleanups.push(app.close)
+
+        const userA = await app.createUserSession('query-a')
+        const userB = await app.createUserSession('query-b')
+        let activeCookie = userA.headers.get('cookie') ?? ''
+        const statusSearches: string[] = []
+
+        const customFetchImpl: typeof fetch = async (input, init) => {
+            const request = new Request(input, init)
+            request.headers.set('origin', 'http://localhost:3000')
+            if (activeCookie) request.headers.set('cookie', activeCookie)
+            else request.headers.delete('cookie')
+
+            const url = new URL(request.url)
+            if (url.pathname.endsWith('/consent/status')) {
+                statusSearches.push(url.search)
+            }
+            return app.auth.handler(request)
+        }
+
+        const client = createAuthClient({
+            baseURL: 'http://localhost:3000',
+            plugins: [consentClient<typeof app.auth>()],
+            fetchOptions: { customFetchImpl, retry: 0 },
+            sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+        })
+        const statusAtom = client.$store.atoms.consentStatus as ConsentStatusAtom<'terms'>
+        const unsub = statusAtom.subscribe(() => {})
+        cleanups.push(unsub)
+
+        await vi.waitFor(() => {
+            expect(statusAtom.get().data?.needsConsent).toBe(true)
+        })
+
+        // Passing query params to refetch() persists into subsequent $consentSignal resyncs (after accept) and argless refetch()
+        await client.consent.refetch({ query: { locale: 'ja' } })
+        expect(statusSearches.at(-1)).toBe('?locale=ja')
+
+        const countBeforeAccept = statusSearches.length
+        await client.consent.accept({
+            documents: [{ document: 'terms', version: '2026-01' }],
+        })
+        await vi.waitFor(() => {
+            expect(statusSearches.length).toBeGreaterThan(countBeforeAccept)
+        })
+        expect(statusSearches.at(-1)).toBe('?locale=ja')
+
+        await client.consent.refetch()
+        expect(statusSearches.at(-1)).toBe('?locale=ja')
+
+        // Passing an empty query clears persisted parameters
+        await client.consent.refetch({})
+        expect(statusSearches.at(-1)).toBe('')
+
+        // Sign-out / account switch also clears persisted query parameters
+        await statusAtom.get().refetch({ query: { locale: 'fr' } })
+        expect(statusSearches.at(-1)).toBe('?locale=fr')
+
+        activeCookie = ''
+        client.$store.notify('$sessionSignal')
+        await vi.waitFor(() => {
+            expect(statusAtom.get().data).toBeNull()
+        })
+
+        const countBeforeUserB = statusSearches.length
+        activeCookie = userB.headers.get('cookie') ?? ''
+        client.$store.notify('$sessionSignal')
+        await vi.waitFor(() => {
+            expect(statusSearches.length).toBeGreaterThan(countBeforeUserB)
+        })
+        expect(statusSearches.at(-1)).toBe('')
     })
 })

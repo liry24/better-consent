@@ -1443,6 +1443,31 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
                               whitespaceOnly: 1,
                               nonString: 1,
                           },
+                          legacyDuringSignup: {
+                              inputSeen: {
+                                  userId: 'u_leg_1',
+                                  hasCreatedAt: true,
+                                  sessionIsNull: true,
+                                  context: { region: 'EU' },
+                                  channel: 'web',
+                                  docsCount: 2,
+                              },
+                              afterEvent: {
+                                  oldRequiredAccepted: true,
+                                  oldRequiredLegacy: true,
+                                  optNoLegacyAccepted: false,
+                                  xChannel: 'web',
+                                  headerMutatedInLegacyLeaked: false,
+                              },
+                              throwOutcomeReturned: true,
+                              throwAfterStatusLegacy: false,
+                              throwLoggedErrors: ['[better-consent] Failed to evaluate legacyAcceptedAt during signup'],
+                              variantBeforeRevisionOutcome: {
+                                  threw: 'APIError',
+                                  statusCode: 400,
+                                  code: 'CONSENT_INVALID_VARIANT',
+                              },
+                          },
                       }
                     : null,
             },
@@ -2323,6 +2348,157 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                             { id: 'u_non_str', email: 'any@example.com' },
                         ),
                     },
+                    legacyDuringSignup: await (async () => {
+                        let throwLegacy = false
+                        let capturedInput: Record<string, unknown> | null = null
+                        const capturedAfters: {
+                            oldRequiredAccepted: boolean
+                            oldRequiredLegacy: boolean
+                            optNoLegacyAccepted: boolean
+                            xChannel: string | null
+                            headerMutatedInLegacyLeaked: boolean
+                        }[] = []
+                        const legRt = {
+                            context: ({ body }: { body?: Record<string, unknown> }) => ({
+                                region: typeof body?.region === 'string' ? body.region : 'EU',
+                            }),
+                            documents: {
+                                terms: { version: '1.0', required: true },
+                                oldRequired: {
+                                    version: '1.0',
+                                    required: true,
+                                    effectiveAt: new Date(1000),
+                                    when: (c: unknown) => (c as { region?: string } | undefined)?.region === 'EU',
+                                },
+                                optNoLegacy: {
+                                    version: '1.0',
+                                    required: false,
+                                    revocable: true,
+                                    effectiveAt: new Date(1000),
+                                },
+                            },
+                            legacyAcceptedAt: (input: {
+                                userId: string
+                                user: { createdAt?: unknown } | null
+                                session: unknown
+                                context: unknown
+                                headers: Headers
+                                document: string
+                            }) => {
+                                input.headers.set('x-mutated', 'leaked')
+                                if (throwLegacy) throw new Error('legacy boom')
+                                if (!capturedInput) {
+                                    capturedInput = {
+                                        userId: input.userId,
+                                        hasCreatedAt: input.user?.createdAt instanceof Date,
+                                        sessionIsNull: input.session === null,
+                                        context: input.context,
+                                        channel: input.headers.get('x-channel'),
+                                        docsCount: 0,
+                                    }
+                                }
+                                capturedInput.docsCount = (capturedInput.docsCount as number) + 1
+                                return new Date(2000)
+                            },
+                            hooks: {
+                                accept: {
+                                    after: (ev: {
+                                        headers: Headers
+                                        status: {
+                                            documents: {
+                                                document: string
+                                                accepted: boolean
+                                                legacyAccepted: boolean
+                                            }[]
+                                        }
+                                    }) => {
+                                        const oldReq = ev.status.documents.find((d) => d.document === 'oldRequired')
+                                        const optDoc = ev.status.documents.find((d) => d.document === 'optNoLegacy')
+                                        capturedAfters.push({
+                                            oldRequiredAccepted: oldReq?.accepted ?? false,
+                                            oldRequiredLegacy: oldReq?.legacyAccepted ?? false,
+                                            optNoLegacyAccepted: optDoc?.accepted ?? false,
+                                            xChannel: ev.headers.get('x-channel'),
+                                            headerMutatedInLegacyLeaked: ev.headers.get('x-mutated') !== null,
+                                        })
+                                    },
+                                },
+                            },
+                        } as unknown as Parameters<typeof mods.schemaMod.buildConsentConfig>[0]
+                        const legCfg = mods.schemaMod.buildConsentConfig(legRt)
+                        const legSvc = mods.serviceMod.createConsentService(legRt, legCfg)
+                        const legInt = mods.signupMod.createSignupIntegration(legRt, legCfg, legSvc, {
+                            mode: 'accept',
+                        })
+                        const legBefore = legInt.beforeHook!.handler as unknown as (input: unknown) => Promise<unknown>
+                        const legDb = createMemoryDb()
+                        const { logger: legLogger, errors: legErrors } = createTestLogger()
+                        const legDbAfter = legInt.createAfterDatabaseHook!({
+                            adapter: legDb.adapter,
+                            logger: legLogger,
+                        })
+
+                        await runWithRequestState(new WeakMap(), async () => {
+                            await legBefore({
+                                path: '/sign-up/email',
+                                headers: new Headers({ 'x-channel': 'web' }),
+                                body: {
+                                    email: 'leg1@example.com',
+                                    region: 'EU',
+                                    consent: consentList,
+                                },
+                                context: { adapter: legDb.adapter },
+                            })
+                            await legDbAfter({ id: 'u_leg_1', email: 'leg1@example.com', createdAt: new Date(500) })
+                        })
+
+                        throwLegacy = true
+                        const throwRes = await settled(() =>
+                            runWithRequestState(new WeakMap(), async () => {
+                                await legBefore({
+                                    path: '/sign-up/email',
+                                    headers: new Headers({ 'x-channel': 'web' }),
+                                    body: {
+                                        email: 'leg2@example.com',
+                                        region: 'EU',
+                                        consent: consentList,
+                                    },
+                                    context: { adapter: legDb.adapter },
+                                })
+                                await legDbAfter({
+                                    id: 'u_leg_2',
+                                    email: 'leg2@example.com',
+                                    createdAt: new Date(500),
+                                })
+                                return 'ok'
+                            }),
+                        )
+
+                        const variantBeforeRevisionOutcome = await settled(() =>
+                            runWithRequestState(new WeakMap(), () =>
+                                legBefore({
+                                    path: '/sign-up/email',
+                                    headers: new Headers(),
+                                    body: {
+                                        email: 'var-rev@example.com',
+                                        consent: [
+                                            { document: 'terms', version: '1.0', variant: ['en'], revision: 123 },
+                                        ],
+                                    },
+                                    context: { adapter: legDb.adapter },
+                                }),
+                            ),
+                        )
+
+                        return {
+                            inputSeen: capturedInput,
+                            afterEvent: capturedAfters[0] ?? null,
+                            throwOutcomeReturned: 'returned' in throwRes,
+                            throwAfterStatusLegacy: capturedAfters[1]?.oldRequiredLegacy ?? null,
+                            throwLoggedErrors: legErrors.map((e) => e.message),
+                            variantBeforeRevisionOutcome,
+                        }
+                    })(),
                 }
             }
 

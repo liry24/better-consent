@@ -92,6 +92,9 @@ const bypassGate = isConsentExemptPath('/ja/legal/terms', status)
 // Reactive subscription (Better Auth exposes the `consentStatus` atom as `useConsentStatus`)
 // e.g. in framework clients: const { data: reactiveStatus } = authClient.useConsentStatus()
 // or in vanilla stores: authClient.$store.atoms.consentStatus.get()
+// Pass optional query params to refetch(); they persist across subsequent `$consentSignal` resyncs until cleared
+// via `refetch({})`, sign-out, or account switch:
+// await authClient.consent.refetch({ query: { locale: 'ja' } })
 ```
 
 During SSR (`typeof window === 'undefined'`), module-scoped `authClient.consent.refetch()` calls and shared-atom fallbacks in `authClient.consent.isExemptPath()` are disabled so user state can never leak across server requests. Always use stateless `await authClient.consent.status({ fetchOptions: { headers } })` (or `auth.api.getUserConsentStatus`) and pass the resolved `status` explicitly to `isConsentExemptPath(pathname, status)`.
@@ -206,6 +209,9 @@ consent({
 ```
 
 Validation runs in `hooks.before` and writes happen in `databaseHooks.user.create.after` via Better Auth's `defineRequestState`, supporting both HTTP requests and direct `auth.api.signUpEmail` calls while remaining safe with synthetic duplicate-email responses.
+
+- **Pre-signup contract**: Because `hooks.before` validates before the `user` row exists, `context`, field `resolve`, and `hooks.accept.before` receive `user: null`, `userId: ''`, and `session: null`.
+- **Post-signup status**: Once `databaseHooks.user.create.after` commits the consent rows, `legacyAcceptedAt` is evaluated for the created `user` (`session: null`) and failures are logged rather than aborting signup; `hooks.accept.after` receives the resulting `status` with `userId: user.id` and `session: null`.
 
 ## Schema Overrides & Account Deletion
 

@@ -1,10 +1,10 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- Better Auth inference markers and its untyped client store require narrowing. */
 import type { BetterFetchOption } from '@better-fetch/fetch'
 import type { BetterAuthClientPlugin, BetterAuthPlugin, ClientStore } from 'better-auth'
-import type { AuthQueryAtom, AuthQueryState } from 'better-auth/client'
+import type { AuthQueryState } from 'better-auth/client'
 import { useAuthQuery } from 'better-auth/client'
 import { atom, onMount } from 'nanostores'
-import type { WritableAtom } from 'nanostores'
+import type { PreinitializedWritableAtom, WritableAtom } from 'nanostores'
 
 import { consentFetchPlugin } from './client-transport'
 import type { consent } from './index'
@@ -44,6 +44,16 @@ export interface ConsentExemptPathOptions {
 }
 
 export interface ConsentClientOptions extends ConsentExemptPathOptions {}
+
+export interface ConsentRefetchParams {
+    query?: Record<string, unknown> | undefined
+}
+
+export type ConsentStatusAtom<TDoc extends string = string> = PreinitializedWritableAtom<
+    Omit<AuthQueryState<ConsentStatus<TDoc>>, 'refetch'> & {
+        refetch: (queryParams?: ConsentRefetchParams) => Promise<void>
+    }
+>
 
 type AuthStatus = 'pending' | 'authenticated' | 'unauthenticated'
 type ClientFetch = Parameters<NonNullable<BetterAuthClientPlugin['getAtoms']>>[0]
@@ -177,8 +187,9 @@ export function isConsentExemptPath<TDoc extends string = string>(
 }
 
 interface ConsentController<TDoc extends string> {
-    readonly consentStatus: AuthQueryAtom<ConsentStatus<TDoc>>
+    readonly consentStatus: ConsentStatusAtom<TDoc>
     readonly bindAuth: (next: () => AuthStatus) => void
+    readonly refetch: (queryParams?: ConsentRefetchParams) => Promise<void>
     readonly reset: () => void
     readonly clear: () => void
 }
@@ -194,6 +205,7 @@ function createConsentController<TDoc extends string>(
     let manual = 0
     let getAuthStatus: () => AuthStatus = defaultAuthStatus
     let requestCounter = 0
+    let lastQuery: Record<string, unknown> = {}
 
     const runManual = <T>(fn: () => T): T => {
         manual++
@@ -243,12 +255,21 @@ function createConsentController<TDoc extends string>(
 
     const consentStatus = useAuthQuery<ConsentStatus<TDoc>>(signal, '/consent/status', scopedFetch, () => ({
         method: 'GET',
+        query: { ...lastQuery },
     }))
     const rawRefetch = consentStatus.value.refetch
-    consentStatus.value.refetch = (queryParams) => runManual(() => rawRefetch(queryParams))
+    const refetch = async (queryParams?: ConsentRefetchParams): Promise<void> => {
+        if (isServer()) return
+        if (queryParams !== undefined) {
+            lastQuery = { ...queryParams.query }
+        }
+        await runManual(() => rawRefetch())
+    }
+    consentStatus.value.refetch = refetch
 
     const settle = (pending: boolean) => {
         epoch.set(epoch.get() + 1)
+        lastQuery = {}
         consentStatus.set({
             ...consentStatus.value,
             data: null,
@@ -259,11 +280,12 @@ function createConsentController<TDoc extends string>(
     }
 
     return {
-        consentStatus,
+        consentStatus: consentStatus as unknown as ConsentStatusAtom<TDoc>,
         bindAuth(next) {
             getAuthStatus = next
             if (getAuthStatus() === 'unauthenticated') settle(false)
         },
+        refetch,
         reset() {
             settle(true)
         },
@@ -285,7 +307,7 @@ interface ConsentClientPlugin<A extends AuthConstraint> {
         $consentSignal: WritableAtom<boolean>
         $consentEpoch: WritableAtom<number>
         $consentController: WritableAtom<ConsentController<DocsOf<A>>>
-        consentStatus: AuthQueryAtom<ConsentStatus<DocsOf<A>>>
+        consentStatus: ConsentStatusAtom<DocsOf<A>>
     }
     getActions: (
         $fetch: ClientFetch,
@@ -293,7 +315,7 @@ interface ConsentClientPlugin<A extends AuthConstraint> {
     ) => {
         consent: {
             readonly $InferServerPlugin?: ServerPlugin<A> | undefined
-            refetch: () => Promise<void>
+            refetch: (queryParams?: ConsentRefetchParams) => Promise<void>
             isExemptPath: (pathname: string, status?: ConsentStatus<DocsOf<A>> | null) => boolean
         }
     }
@@ -392,7 +414,7 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
 
             return {
                 consent: {
-                    async refetch() {
+                    async refetch(queryParams?: ConsentRefetchParams) {
                         if (isServer()) return
                         const activeId = activeAuth()
                         if (activeId !== undefined && activeId !== cachedUserId) {
@@ -403,7 +425,7 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
                                 else controller.clear()
                             }
                         }
-                        await controller.consentStatus.value.refetch()
+                        await controller.refetch(queryParams)
                     },
                     isExemptPath(pathname: string, status?: ConsentStatus<TDoc> | null) {
                         const activeId = activeAuth()

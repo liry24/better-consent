@@ -54,6 +54,13 @@ export type ConsentSession = {
     session: ConsentSessionData
 } | null
 
+/**
+ * Resolver context passed to custom field `resolve` functions.
+ *
+ * During simultaneous signup pre-validation (`hooks.before`), the user row does not exist yet, so `userId` is `''` and
+ * `session` is `null`. After `createUser`, regular authenticated endpoints receive the persisted `userId` and active
+ * `session`.
+ */
 export interface ConsentResolveContext<TContext = undefined, TDoc extends string = string> {
     document: TDoc
     version: string
@@ -415,7 +422,16 @@ export interface ConsentEnforceOptions {
     authoritativeSession?: boolean | undefined
 }
 
+/** Options for simultaneous consent capture during Better Auth signup endpoints. */
 export interface ConsentSignupOptions {
+    /**
+     * `'off'` disables signup capture; `'accept'` validates and persists provided consent items; `'require'` also
+     * rejects signups missing any active required applicable document.
+     *
+     * Note: Because `hooks.before` validates before the user record is inserted, `context`, field `resolve`, and
+     * `hooks.accept.before` run with `user: null`, `userId: ''`, and `session: null`. Once `databaseHooks.user.create.after`
+     * commits the consent rows, `legacyAcceptedAt` and `hooks.accept.after` run with the created `user` (`session: null`).
+     */
     mode?: 'off' | 'accept' | 'require' | undefined
     paths?: readonly string[] | undefined
     field?: string | undefined
@@ -479,6 +495,7 @@ export interface ConsentSchemaOptions {
         | undefined
 }
 
+/** Input passed to `options.context(...)`. During signup pre-validation (`hooks.before`), `user` and `session` are `null`. */
 export interface ConsentContextInput {
     user: ConsentUser | null
     session: ConsentSession
@@ -504,6 +521,10 @@ export interface ConsentHookBeforeItem<TDoc extends string = string> {
     fields: Readonly<Record<string, unknown>>
 }
 
+/**
+ * Payload passed to `hooks.accept.before` and `hooks.revoke.before`. During simultaneous signup (`hooks.before`), the
+ * user row does not exist yet, so `userId` is `''` and `session` is `null`.
+ */
 export interface ConsentMutationBeforeContext<TDoc extends string = string, TContext = undefined> {
     operation: ConsentAction
     userId: string
@@ -513,6 +534,10 @@ export interface ConsentMutationBeforeContext<TDoc extends string = string, TCon
     items: readonly ConsentHookBeforeItem<TDoc>[]
 }
 
+/**
+ * Payload passed to `hooks.accept.after` and `hooks.revoke.after`. For simultaneous signup completions, `userId` is the
+ * newly created user's ID and `session` is `null` (because signup may complete before a session is issued).
+ */
 export interface ConsentMutationAfterContext<
     TDoc extends string = string,
     TContext = undefined,

@@ -425,6 +425,10 @@ async function soundnessChecks() {
         assertType<Equal<typeof rec.transformedCount, number>>()
         assertType<Equal<typeof rec.outputOnlyCount, number>>()
     }
+    await inferredClient.consent.refetch({ query: { locale: 'ja' } })
+    await inferredClient.consent.refetch({})
+    await inferredClient.consent.refetch()
+    void inferredClient.useConsentStatus.get().refetch({ query: { locale: 'ja' } })
     void validFieldInput
 }
 void soundnessChecks

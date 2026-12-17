@@ -1567,6 +1567,15 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
                     ...(h.checkMountAutoSkip ? { pendingAutoSkipped: true } : {}),
                     refetchAwaitsResult: true,
                     fetchMethodIsGet: true,
+                    queryPersistence: {
+                        actionQuerySent: { locale: 'ja', tag: 'a' },
+                        signalResyncKeepsQuery: { locale: 'ja', tag: 'a' },
+                        arglessRefetchKeepsQuery: { locale: 'ja', tag: 'a' },
+                        atomRefetchUpdatesQuery: { locale: 'fr' },
+                        emptyObjClearsQuery: {},
+                        accountSwitchClearsQuery: {},
+                        signOutClearsQuery: {},
+                    },
                 },
             ],
         ]
@@ -1623,6 +1632,8 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
                             ssrActionRefetchNoop: true,
                             ssrScopedFetchNoop: true,
                             ssrColdStaysNull: true,
+                            ssrRefetchAtomUntouched: true,
+                            ssrQueryNotStored: {},
                             ssrExemptFallbackBlocked: true,
                             ssrExplicitStatusAllowed: true,
                         }
@@ -2140,11 +2151,113 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 releaseManual()
                 await manualPromise
                 cleanStores(atoms.$consentSignal)
+
+                const seenQueries: Record<string, unknown>[] = []
+                const qFetch = (async (_url: string, opts?: BetterFetchOption) => {
+                    const captured = (opts?.query as Record<string, unknown> | undefined) ?? {}
+                    seenQueries.push(structuredClone(captured))
+                    captured.tampered = 'bad'
+                    await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
+                    await opts?.onSuccess?.({
+                        data: sampleTermsStatus,
+                    } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                    return { data: sampleTermsStatus, error: null }
+                }) as unknown as FetchFn
+
+                const qSess = atom<MockSessionState>({
+                    data: { user: { id: 'u_q1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const qAtoms = plugin.getAtoms(qFetch)
+                const qActions = plugin.getActions(qFetch, {
+                    atoms: { ...qAtoms, session: qSess, $sessionSignal: atom(false) },
+                    notify: (name: string) => {
+                        if (name === '$consentSignal') {
+                            qAtoms.$consentSignal.set(!qAtoms.$consentSignal.get())
+                        }
+                    },
+                    listen: () => {},
+                })
+                const qUnsubStatus = qAtoms.consentStatus.subscribe(() => {})
+                const qUnsubSignal = qAtoms.$consentSignal.subscribe(() => {})
+                await Promise.resolve()
+                await Promise.resolve()
+                seenQueries.length = 0
+
+                const mutQuery: Record<string, unknown> = { locale: 'ja', tag: 'a' }
+                const pActionQuery = qActions.consent.refetch({ query: mutQuery })
+                mutQuery.locale = 'mutated'
+                await pActionQuery
+                const actionQuerySent = seenQueries.at(-1) ?? null
+
+                qAtoms.$consentSignal.set(!qAtoms.$consentSignal.get())
+                await Promise.resolve()
+                await Promise.resolve()
+                const signalResyncKeepsQuery = seenQueries.at(-1) ?? null
+
+                await qActions.consent.refetch()
+                const arglessRefetchKeepsQuery = seenQueries.at(-1) ?? null
+
+                await qAtoms.consentStatus.get().refetch({ query: { locale: 'fr' } })
+                const atomRefetchUpdatesQuery = seenQueries.at(-1) ?? null
+
+                await qActions.consent.refetch({})
+                const emptyObjClearsQuery = seenQueries.at(-1) ?? null
+
+                await qAtoms.consentStatus.get().refetch({ query: { locale: 'de' } })
+                seenQueries.length = 0
+                qSess.set({
+                    data: { user: { id: 'u_q2' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                await Promise.resolve()
+                await Promise.resolve()
+                const accountSwitchClearsQuery = seenQueries.at(-1) ?? null
+
+                await qActions.consent.refetch({ query: { locale: 'es' } })
+                qSess.set({
+                    data: null,
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                seenQueries.length = 0
+                qSess.set({
+                    data: { user: { id: 'u_q3' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                await Promise.resolve()
+                await Promise.resolve()
+                const signOutClearsQuery = seenQueries.at(-1) ?? null
+
+                qUnsubStatus()
+                qUnsubSignal()
+                cleanStores(qAtoms.consentStatus, qAtoms.$consentSignal)
+
                 observe('pending', {
                     bindAuthPending,
                     ...(pendingAutoSkipped !== undefined ? { pendingAutoSkipped } : {}),
                     refetchAwaitsResult: !settledBeforeGate && resolvedInMock,
                     fetchMethodIsGet: lastMethod === 'GET',
+                    queryPersistence: {
+                        actionQuerySent,
+                        signalResyncKeepsQuery,
+                        arglessRefetchKeepsQuery,
+                        atomRefetchUpdatesQuery,
+                        emptyObjClearsQuery,
+                        accountSwitchClearsQuery,
+                        signOutClearsQuery,
+                    },
                 })
                 return
             }
@@ -2663,8 +2776,11 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 cleanStores(lifeAtoms.$consentSignal)
 
                 let ssrFetches = 0
+                let lastColdSsrQuery: Record<string, unknown> | null = null
                 const ssrFetch = (async (_url: string, opts?: BetterFetchOption) => {
                     ssrFetches++
+                    lastColdSsrQuery = structuredClone((opts?.query as Record<string, unknown> | undefined) ?? {})
+                    await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
                     await opts?.onSuccess?.({
                         data: sampleTermsStatus,
                     } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
@@ -2684,12 +2800,19 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     notify: () => {},
                     listen: () => {},
                 })
-                // Prime cache while in browser mode so fallback would match in browser, then unmount transient listeners
+                // Prime cache while in browser mode AND mount listener on $consentSignal before switching to SSR
+                const unsubSsrStatus = ssrAtoms.consentStatus.subscribe(() => {})
+                const unsubSsrSignal = ssrAtoms.$consentSignal.subscribe(() => {})
+                ssrAtoms.$consentSignal.set(!ssrAtoms.$consentSignal.get())
                 await ssrActions.consent.refetch()
                 const fetchesAfterPrime = ssrFetches
-                cleanStores(ssrAtoms.consentStatus, ssrAtoms.$consentSignal)
-                // Switch to SSR (window === undefined)
+                // Switch to SSR (window === undefined) and fire $consentSignal -> exercises scopedFetch isServer() guard
                 vi.stubGlobal('window', undefined)
+                ssrAtoms.$consentSignal.set(!ssrAtoms.$consentSignal.get())
+                await Promise.resolve()
+                unsubSsrStatus()
+                unsubSsrSignal()
+                cleanStores(ssrAtoms.consentStatus, ssrAtoms.$consentSignal)
                 const epBeforeSsrRefetch = ssrAtoms.$consentEpoch?.get() ?? -1
                 ssrSession.set({
                     data: { user: { id: 'u2' } },
@@ -2734,21 +2857,30 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     isRefetching: false,
                     refetch: async () => {},
                 })
-                await coldSsrActions.consent.refetch()
-                await coldSsrAtoms.consentStatus.get().refetch()
+                await coldSsrActions.consent.refetch({ query: { leak: 'action' } })
+                await coldSsrAtoms.consentStatus.get().refetch({ query: { leak: 'atom' } })
                 const coldEp = coldSsrAtoms.$consentEpoch?.get() ?? -1
                 const ssrColdStaysNull =
                     coldSsrAtoms.consentStatus.get().data === null &&
                     ssrFetches === fetchesAfterPrime &&
                     coldNotify === 0 &&
                     coldEp === 0
+                const ssrRefetchAtomUntouched = !coldSsrAtoms.consentStatus.get().isRefetching
                 unsubCold()
                 cleanStores(coldSsrAtoms.consentStatus, coldSsrAtoms.$consentSignal)
+
+                // Restoring browser window after SSR refetch({ query }) must show SSR never persisted query into lastQuery
+                vi.stubGlobal('window', new EventTarget())
+                lastColdSsrQuery = null
+                await coldSsrActions.consent.refetch()
+                const ssrQueryNotStored = lastColdSsrQuery
 
                 observe('lifecycle', {
                     ssrActionRefetchNoop,
                     ssrScopedFetchNoop,
                     ssrColdStaysNull,
+                    ssrRefetchAtomUntouched,
+                    ssrQueryNotStored,
                     ssrExemptFallbackBlocked,
                     ssrExplicitStatusAllowed,
                 })
