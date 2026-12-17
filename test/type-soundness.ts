@@ -139,6 +139,18 @@ const auth = betterAuth({
                         }
                     },
                 },
+                transfer: {
+                    after: (event) => {
+                        assertType<Equal<IsAny<typeof event>, false>>()
+                        assertType<Equal<typeof event.output, 'ok' | 'failed'>>()
+                        assertType<Equal<null extends typeof event.records ? true : false, true>>()
+                        const first = event.records?.[0]
+                        if (first) {
+                            assertType<Equal<typeof first.userId, string>>()
+                            assertType<Equal<typeof first.locale, string>>()
+                        }
+                    },
+                },
             },
         }),
     ],
@@ -224,6 +236,8 @@ async function soundnessChecks() {
     })
     assertType<Equal<IsAny<typeof transferred>, false>>()
     assertType<Equal<typeof transferred.transferred, number>>()
+    assertType<Equal<typeof transferred.output, 'ok' | 'failed'>>()
+    assertType<Equal<null extends typeof transferred.records ? true : false, true>>()
 
     const genericRecordCheck: ConsentRecord<{ tag: { type: 'string' } }, 'terms'> | null = null
     const genericAcceptCheck: ConsentAcceptResult<'terms'> | null = null

@@ -523,7 +523,8 @@ export interface ConsentTransferContext<
     toUserId: string
     headers: Headers
     context: TContext
-    records: readonly ConsentRecord<F, TDoc, TUserId>[]
+    records: readonly ConsentRecord<F, TDoc, TUserId>[] | null
+    output: 'ok' | 'failed'
 }
 
 export interface ConsentHooks<
@@ -692,8 +693,9 @@ export interface TransferUserConsentsResult<
     TDoc extends string = string,
     TUserId extends string | null = string,
 > {
-    records: ConsentRecord<F, TDoc, TUserId>[]
+    records: ConsentRecord<F, TDoc, TUserId>[] | null
     transferred: number
+    output: 'ok' | 'failed'
     hooks: ConsentHookResult
 }
 

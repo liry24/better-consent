@@ -1109,6 +1109,7 @@ function modelLedger(h: LedgerHistory): readonly Entry[] {
                         returned: {
                             transferred: 0,
                             records: [],
+                            output: 'ok',
                             hooks: { status: 'skipped', failed: [] },
                         },
                         callbacks,
@@ -1136,6 +1137,7 @@ function modelLedger(h: LedgerHistory): readonly Entry[] {
                         returned: {
                             transferred: 0,
                             records: [],
+                            output: 'ok',
                             hooks: { status: 'skipped', failed: [] },
                         },
                         callbacks,
@@ -1150,6 +1152,7 @@ function modelLedger(h: LedgerHistory): readonly Entry[] {
                     toUserId: 'bob',
                     xReq,
                     context: ctxObj,
+                    output: 'ok',
                     records,
                 })
                 if (op.afterFails) {
@@ -1166,6 +1169,7 @@ function modelLedger(h: LedgerHistory): readonly Entry[] {
                         returned: {
                             transferred: copiedRows.length,
                             records,
+                            output: 'ok',
                             hooks: op.afterFails
                                 ? { status: 'failed', failed: ['transfer.after'] }
                                 : { status: 'completed', failed: [] },
@@ -1591,7 +1595,8 @@ oracleProperty<LedgerHistory, readonly Entry[]>({
                         toUserId: string
                         headers: Headers
                         context: unknown
-                        records: readonly ConsentRecord<ConsentFields<unknown>, string, string | null>[]
+                        output: 'ok' | 'failed'
+                        records: readonly ConsentRecord<ConsentFields<unknown>, string, string | null>[] | null
                     }) => {
                         callbackEvents.push({
                             kind: 'transfer.after',
@@ -1599,7 +1604,8 @@ oracleProperty<LedgerHistory, readonly Entry[]>({
                             toUserId: event.toUserId,
                             xReq: event.headers.get('x-req'),
                             context: event.context,
-                            records: event.records.map(summarizeRecord),
+                            output: event.output,
+                            records: event.records ? event.records.map(summarizeRecord) : null,
                         })
                         if (afterFailsFlag) throw new Error('transfer after failed')
                     },
@@ -1794,7 +1800,8 @@ oracleProperty<LedgerHistory, readonly Entry[]>({
                     })
                     return {
                         transferred: tr.transferred,
-                        records: tr.records.map(summarizeRecord),
+                        records: tr.records!.map(summarizeRecord),
+                        output: tr.output,
                         hooks: tr.hooks,
                     }
                 })
@@ -2010,7 +2017,10 @@ function modelLimitsHooks(kind: LimitsHooksKind): readonly Entry[] {
         ]
     }
     return [
-        ['transferNoHooks', { returned: { transferred: 51, hooks: { status: 'skipped', failed: [] } } }],
+        [
+            'transferNoHooks',
+            { returned: { transferred: 51, hooks: { status: 'skipped', failed: [] }, userFindOneCalls: 0 } },
+        ],
         ['transferEmptyHooks', { returned: { transferred: 2, hooks: { status: 'skipped', failed: [] } } }],
     ]
 }
@@ -2330,7 +2340,12 @@ function modelTransferEdges(kind: TransferEdgeKind): readonly Entry[] {
                 'sameUserFastReturn',
                 {
                     outcome: {
-                        returned: { transferred: 0, recordsLength: 0, hooks: { status: 'skipped', failed: [] } },
+                        returned: {
+                            transferred: 0,
+                            recordsLength: 0,
+                            output: 'ok',
+                            hooks: { status: 'skipped', failed: [] },
+                        },
                     },
                     findManyCalls: 0,
                 },
@@ -2339,7 +2354,12 @@ function modelTransferEdges(kind: TransferEdgeKind): readonly Entry[] {
                 'emptySourceSingleQuery',
                 {
                     outcome: {
-                        returned: { transferred: 0, recordsLength: 0, hooks: { status: 'skipped', failed: [] } },
+                        returned: {
+                            transferred: 0,
+                            recordsLength: 0,
+                            output: 'ok',
+                            hooks: { status: 'skipped', failed: [] },
+                        },
                     },
                     findManyCalls: 1,
                 },
@@ -2352,8 +2372,9 @@ function modelTransferEdges(kind: TransferEdgeKind): readonly Entry[] {
             {
                 returned: {
                     transferred: 4,
+                    output: 'ok',
                     hooks: { status: 'completed', failed: [] },
-                    transferCtxArgs: [{ hasUser: false, hasSession: false, xTr: '1' }],
+                    transferCtxArgs: [{ hasUser: true, userId: 'u_dst', hasSession: false, xTr: '1' }],
                     afterHookCount: 1,
                     secretLeaked: false,
                     createdPayloads: [
@@ -2421,6 +2442,36 @@ function modelTransferEdges(kind: TransferEdgeKind): readonly Entry[] {
                     relUtf8Version: 'v9',
                     relUtf8LastAction: 'accept',
                     toLedgerEventIds: ['10', '9'],
+                },
+            },
+        ],
+        [
+            'transferTransformAndPostCommitFailure',
+            {
+                returned: {
+                    contextErrorThrew: {
+                        threw: 'APIError',
+                        statusCode: 503,
+                        code: 'CONSENT_CONTEXT_UNAVAILABLE',
+                        message: 'Failed to resolve consent context',
+                    },
+                    consentCountAfterContextErr: 1,
+                    missingTargetUserCtxSawUser: false,
+                    okTransferOutput: 'ok',
+                    okTransferVal: 'raw-note',
+                    failedOutputTransfer: {
+                        transferred: 1,
+                        recordsIsNull: true,
+                        output: 'failed',
+                        hooks: { status: 'completed', failed: [] },
+                    },
+                    retryTransferredAfterFailedOutput: 0,
+                    afterEvents: [
+                        { output: 'ok', recordsIsNull: false, hasContext: true },
+                        { output: 'failed', recordsIsNull: true, hasContext: true },
+                    ],
+                    inputCalls: 1,
+                    outputCalls: 3,
                 },
             },
         ],
@@ -2670,12 +2721,20 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                             { documents: [{ document: 'd50', version: 'v1' }] },
                             new Date(2000),
                         )
-                        const tr = await svcA.transferUserConsents(dbA.adapter, logger, {
+                        let userFindOneCalls = 0
+                        const spiedNoHookAdapter: DBAdapter = {
+                            ...dbA.adapter,
+                            findOne: async (args) => {
+                                if (args.model === 'user') userFindOneCalls++
+                                return dbA.adapter.findOne(args)
+                            },
+                        }
+                        const tr = await svcA.transferUserConsents(spiedNoHookAdapter, logger, {
                             fromUserId: 'alice',
                             toUserId: 'bob',
                             headers: new Headers(),
                         })
-                        return { transferred: tr.transferred, hooks: tr.hooks }
+                        return { transferred: tr.transferred, hooks: tr.hooks, userFindOneCalls }
                     }),
                 )
                 const dbB = createMemoryDb()
@@ -3813,9 +3872,10 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     note: { type: 'string', required: false },
                     secret: { type: 'string', input: false, required: false, returned: false },
                 },
-                context: (input: { user: unknown; session: unknown; headers: Headers }) => {
+                context: (input: { user: { id?: string } | null; session: unknown; headers: Headers }) => {
                     transferCtxArgs.push({
                         hasUser: input.user !== null,
+                        userId: input.user?.id ?? null,
                         hasSession: input.session !== null,
                         xTr: input.headers.get('x-tr'),
                     })
@@ -3850,7 +3910,12 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         headers: new Headers(),
                         documents: ['terms'],
                     })
-                    return { transferred: tr.transferred, recordsLength: tr.records.length, hooks: tr.hooks }
+                    return {
+                        transferred: tr.transferred,
+                        recordsLength: tr.records!.length,
+                        output: tr.output,
+                        hooks: tr.hooks,
+                    }
                 })
                 observe('sameUserFastReturn', { outcome: rSame, findManyCalls })
                 findManyCalls = 0
@@ -3860,12 +3925,19 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         toUserId: 'u2',
                         headers: new Headers(),
                     })
-                    return { transferred: tr.transferred, recordsLength: tr.records.length, hooks: tr.hooks }
+                    return {
+                        transferred: tr.transferred,
+                        recordsLength: tr.records!.length,
+                        output: tr.output,
+                        hooks: tr.hooks,
+                    }
                 })
                 observe('emptySourceSingleQuery', { outcome: rEmpty, findManyCalls })
                 return
             }
 
+            db.seedRow('user', { id: 'u_other_first', email: 'other@example.com', name: 'OtherFirst' })
+            db.seedRow('user', { id: 'u_dst', email: 'dst@example.com', name: 'Dst' })
             await db.adapter.create({
                 model: 'consent',
                 data: {
@@ -3989,10 +4061,11 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     })
                     return {
                         transferred: tr.transferred,
+                        output: tr.output,
                         hooks: tr.hooks,
                         transferCtxArgs: [...transferCtxArgs],
                         afterHookCount,
-                        secretLeaked: tr.records.some((r) => Object.hasOwn(r, 'secret')),
+                        secretLeaked: tr.records!.some((r) => Object.hasOwn(r, 'secret')),
                         createdPayloads: [...createdPayloads],
                     }
                 }),
@@ -4308,6 +4381,118 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         relUtf8Version: relUtf8Mkt.version,
                         relUtf8LastAction: relUtf8Mkt.lastAction,
                         toLedgerEventIds: rawLedgerEvents.map((e) => e.id ?? null),
+                    }
+                }),
+            )
+            observe(
+                'transferTransformAndPostCommitFailure',
+                await settledDetailed(async () => {
+                    const dbT = createMemoryDb()
+                    let inCount = 0
+                    let outCount = 0
+                    let throwContext = false
+                    let failOut = false
+                    const seenUserFlags: boolean[] = []
+                    const afterSeen: { output: string; recordsIsNull: boolean; hasContext: boolean }[] = []
+                    const optsT = {
+                        documents: { terms: { version: 'v1', effectiveAt: new Date(1000) } },
+                        context: (input: { user: unknown }) => {
+                            if (throwContext) throw new Error('ctx boom')
+                            seenUserFlags.push(input.user !== null)
+                            return { ok: true }
+                        },
+                        fields: {
+                            enc: {
+                                type: 'string',
+                                transform: {
+                                    input: (val: unknown) => {
+                                        inCount++
+                                        return `enc:${typeof val === 'string' ? val : ''}`
+                                    },
+                                    output: (val: unknown) => {
+                                        outCount++
+                                        return typeof val === 'string' && val.startsWith('enc:') ? val.slice(4) : val
+                                    },
+                                },
+                                validator: {
+                                    output: {
+                                        '~standard': {
+                                            version: 1,
+                                            vendor: 'test',
+                                            validate: (val: unknown) =>
+                                                failOut ? { issues: [{ message: 'bad out' }] } : { value: val },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        hooks: {
+                            transfer: {
+                                after: (ev: { output: string; records: unknown[] | null; context: unknown }) => {
+                                    afterSeen.push({
+                                        output: ev.output,
+                                        recordsIsNull: ev.records === null,
+                                        hasContext: ev.context !== undefined,
+                                    })
+                                },
+                            },
+                        },
+                    } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                    const svcT = mods.service.createConsentService(optsT, mods.schema.buildConsentConfig(optsT))
+                    await svcT.acceptConsent(
+                        dbT.adapter,
+                        logger,
+                        mkSess('src_t'),
+                        new Headers(),
+                        { documents: [{ document: 'terms', version: 'v1', fields: { enc: 'raw-note' } }] },
+                        new Date(2000),
+                    )
+                    throwContext = true
+                    const contextErrorThrew = await settledDetailed(() =>
+                        svcT.transferUserConsents(dbT.adapter, logger, {
+                            fromUserId: 'src_t',
+                            toUserId: 'missing_dst',
+                            headers: new Headers(),
+                        }),
+                    )
+                    throwContext = false
+                    const consentCountAfterContextErr = (await dbT.adapter.findMany({ model: 'consent', limit: 50 }))
+                        .length
+
+                    seenUserFlags.length = 0
+                    const okTr = await svcT.transferUserConsents(dbT.adapter, logger, {
+                        fromUserId: 'src_t',
+                        toUserId: 'missing_dst',
+                        headers: new Headers(),
+                    })
+                    failOut = true
+                    const failTr = await svcT.transferUserConsents(dbT.adapter, logger, {
+                        fromUserId: 'src_t',
+                        toUserId: 'dst_fail_out',
+                        headers: new Headers(),
+                    })
+                    failOut = false
+                    const retryTr = await svcT.transferUserConsents(dbT.adapter, logger, {
+                        fromUserId: 'src_t',
+                        toUserId: 'dst_fail_out',
+                        headers: new Headers(),
+                    })
+                    return {
+                        contextErrorThrew,
+                        consentCountAfterContextErr,
+                        missingTargetUserCtxSawUser: seenUserFlags[0] ?? null,
+                        okTransferOutput: okTr.output,
+                        okTransferVal: (okTr.records?.[0] as unknown as Record<string, unknown>)?.['enc'],
+                        failedOutputTransfer: {
+                            transferred: failTr.transferred,
+                            recordsIsNull: failTr.records === null,
+                            output: failTr.output,
+                            hooks: failTr.hooks,
+                        },
+                        retryTransferredAfterFailedOutput: retryTr.transferred,
+                        afterEvents: afterSeen,
+                        inputCalls: inCount,
+                        outputCalls: outCount,
                     }
                 }),
             )
@@ -4734,6 +4919,7 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                     optionalNonInputNoDefaultOk: true,
                     nonJsonOptionalOutputNullSkipsTransform: null,
                     nonJsonOptionalOutputNonNullRuns: 'HI',
+                    schemaFieldsTxtNoTransform: true,
                     validStringArray: true,
                 },
             ],
@@ -4839,6 +5025,7 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                             optNull: null,
                             resDateOk: true,
                             resJson: { tag: 'ok' },
+                            resTf: 'tf:r',
                         },
                     },
                     resolveApiErrPassthrough: {
@@ -4853,7 +5040,29 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                     resolveExceedsMaxBytesErr: invalidFields400(
                         'Consent fields payload is not serializable or exceeds size limit',
                     ),
-                    presentOk: { returned: { shown: 'VAL', missingCol: null, undefToNull: null, hasHidden: false } },
+                    presentOk: {
+                        returned: {
+                            shown: 'VAL',
+                            missingCol: null,
+                            undefToNull: null,
+                            tfOut: 'RAW:DEC',
+                            tfOnly: 'raw!',
+                            valInOnly: 'v',
+                            hasHidden: false,
+                        },
+                    },
+                    presentTransformApiErrPassthrough: {
+                        threw: 'APIError',
+                        statusCode: 422,
+                        code: 'TF_OUT_API',
+                        message: 'custom transform output api err',
+                    },
+                    presentTransformGenericErr: {
+                        threw: 'APIError',
+                        statusCode: 500,
+                        code: 'CONSENT_OUTPUT_ERROR',
+                        message: 'Stored consent field failed output validation: tag',
+                    },
                     presentApiErrPassthrough: {
                         threw: 'APIError',
                         statusCode: 422,
@@ -5096,13 +5305,7 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                     {},
                     'consent',
                 )
-                observe(
-                    'res',
-                    await settledField(async () => {
-                        const prepared = await fields.prepareFields(built.logical, { count: 1 })
-                        return built.logical.count!.transform!.input!(prepared.count as ConsentRecord['version'])
-                    }),
-                )
+                observe('res', await settledField(() => fields.prepareFields(built.logical, { count: 1 })))
                 return
             }
 
@@ -5424,9 +5627,9 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                         fields.validateAndWrapCustomFields({ orphan: { type: 'string', input: false } }, {}, 'consent'),
                     ),
                     optionalNonInputNoDefaultOk: Object.hasOwn(optNonInput.logical, 'opt'),
-                    nonJsonOptionalOutputNullSkipsTransform:
-                        await optNonInput.schemaFields.txt!.transform!.output!(null),
-                    nonJsonOptionalOutputNonNullRuns: await optNonInput.schemaFields.txt!.transform!.output!('hi'),
+                    nonJsonOptionalOutputNullSkipsTransform: await optNonInput.logical.txt!.transform!.output!(null),
+                    nonJsonOptionalOutputNonNullRuns: await optNonInput.logical.txt!.transform!.output!('hi'),
+                    schemaFieldsTxtNoTransform: optNonInput.schemaFields.txt!.transform === undefined,
                     validStringArray: Object.hasOwn(optNonInput.logical, 'tags'),
                 })
                 return
@@ -5617,6 +5820,15 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                         optNull: { type: 'string', input: false, required: false, resolve: () => undefined },
                         resDate: { type: 'date', input: false, resolve: () => '2026-02-02T00:00:00.000Z' },
                         resJson: { type: 'json', input: false, resolve: () => ({ tag: 'ok' }) },
+                        resTf: {
+                            type: 'string',
+                            input: false,
+                            resolve: () => 'r',
+                            transform: {
+                                input: (val) => `tf:${typeof val === 'string' ? val : ''}`,
+                                output: (val) => val,
+                            },
+                        },
                     },
                     {},
                     'consent',
@@ -5633,6 +5845,25 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                                     '~standard': { version: 1, vendor: 'test', validate: () => ({ value: undefined }) },
                                 },
                             },
+                        },
+                        tfOut: {
+                            type: 'string',
+                            transform: {
+                                input: (val) => val,
+                                output: (val) => `${typeof val === 'string' ? val : ''}:dec`,
+                            },
+                            validator: { output: Z_UPPER_TRANSFORM },
+                        },
+                        tfOnly: {
+                            type: 'string',
+                            transform: {
+                                input: (val) => val,
+                                output: (val) => `${typeof val === 'string' ? val : ''}!`,
+                            },
+                        },
+                        valInOnly: {
+                            type: 'string',
+                            validator: { input: Z_STR },
                         },
                         hidden: { type: 'string', returned: false },
                     },
@@ -5651,6 +5882,7 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                             resDateOk:
                                 out.resDate instanceof Date && out.resDate.toISOString() === '2026-02-02T00:00:00.000Z',
                             resJson: out.resJson,
+                            resTf: out.resTf,
                         }
                     }),
                     resolveApiErrPassthrough: await settledField(() =>
@@ -5701,14 +5933,56 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                         ),
                     ),
                     presentOk: await settledField(async () => {
-                        const row = await fields.presentFields(presentCfg, { shown: 'val', hidden: 'h' })
+                        const row = await fields.presentFields(presentCfg, {
+                            shown: 'val',
+                            tfOut: 'raw',
+                            tfOnly: 'raw',
+                            valInOnly: 'v',
+                            hidden: 'h',
+                        })
                         return {
                             shown: row.shown,
                             missingCol: row.missingCol,
                             undefToNull: row.undefToNull,
+                            tfOut: row.tfOut,
+                            tfOnly: row.tfOnly,
+                            valInOnly: row.valInOnly,
                             hasHidden: Object.hasOwn(row, 'hidden'),
                         }
                     }),
+                    presentTransformApiErrPassthrough: await settledField(() =>
+                        fields.presentFields(
+                            {
+                                tag: {
+                                    type: 'string',
+                                    transform: {
+                                        output: () => {
+                                            throw new APIError('UNPROCESSABLE_ENTITY', {
+                                                code: 'TF_OUT_API',
+                                                message: 'custom transform output api err',
+                                            })
+                                        },
+                                    },
+                                },
+                            },
+                            { tag: 'x' },
+                        ),
+                    ),
+                    presentTransformGenericErr: await settledField(() =>
+                        fields.presentFields(
+                            {
+                                tag: {
+                                    type: 'string',
+                                    transform: {
+                                        output: () => {
+                                            throw new Error('tf output crashed')
+                                        },
+                                    },
+                                },
+                            },
+                            { tag: 'x' },
+                        ),
+                    ),
                     presentApiErrPassthrough: await settledField(() =>
                         fields.presentFields(
                             {

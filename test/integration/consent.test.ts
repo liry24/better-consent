@@ -615,4 +615,156 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
         expect(tr2.transferred).toBe(0)
         expect(tr2.hooks.status).toBe('skipped')
     })
+
+    it('copies physical transformed values without double transform, resolves toUser before insert, and preserves transfer.after on post-commit output errors', async () => {
+        let strInputCalls = 0
+        let strOutputCalls = 0
+        let jsonInputCalls = 0
+        let jsonOutputCalls = 0
+        let failOutputNow = false
+        let rejectContextNow = false
+        const contextSeenUsers: (string | null)[] = []
+        const transferAfterEvents: {
+            output: string
+            recordsNull: boolean
+            toUserId: string
+            ctxUser: string | null
+        }[] = []
+
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '1.0', required: true },
+            },
+            context: ({ user }) => {
+                if (rejectContextNow) throw new Error('context exploded')
+                const id = user?.id ?? null
+                contextSeenUsers.push(id)
+                return { resolvedFor: id }
+            },
+            fields: {
+                secretNote: {
+                    type: 'string',
+                    transform: {
+                        input: (val) => {
+                            strInputCalls++
+                            if (typeof val !== 'string' || val.startsWith('enc:')) {
+                                throw new Error(`unexpected re-transform input: ${JSON.stringify(val)}`)
+                            }
+                            return `enc:${val}`
+                        },
+                        output: (val) => {
+                            strOutputCalls++
+                            return typeof val === 'string' && val.startsWith('enc:') ? val.slice(4) : val
+                        },
+                    },
+                    validator: {
+                        output: z.string().refine(() => !failOutputNow, 'simulated output validation failure'),
+                    },
+                },
+                payload: {
+                    type: 'json',
+                    transform: {
+                        input: (val) => {
+                            jsonInputCalls++
+                            return val
+                        },
+                        output: (val) => {
+                            jsonOutputCalls++
+                            return val
+                        },
+                    },
+                },
+            },
+            hooks: {
+                transfer: {
+                    after: (event) => {
+                        transferAfterEvents.push({
+                            output: event.output,
+                            recordsNull: event.records === null,
+                            toUserId: event.toUserId,
+                            ctxUser: event.context.resolvedFor,
+                        })
+                    },
+                },
+            },
+        })
+        cleanups.push(app.close)
+
+        const src1 = await app.createUserSession('tf-src1')
+        const dst1 = await app.createUserSession('tf-dst1')
+        const dst2 = await app.createUserSession('tf-dst2')
+        const iso = '2026-08-01T12:34:56.000Z'
+
+        const acceptRes = await app.request('/consent/accept', {
+            headers: src1.headers,
+            body: {
+                documents: [
+                    {
+                        document: 'terms',
+                        version: '1.0',
+                        fields: { secretNote: 'confidential', payload: { at: iso } },
+                    },
+                ],
+            },
+        })
+        expect(acceptRes.status).toBe(200)
+        expect(strInputCalls).toBe(1)
+        expect(jsonInputCalls).toBe(1)
+        expect(strOutputCalls).toBe(1)
+        expect(jsonOutputCalls).toBe(1)
+
+        // Pre-insert context error must fail closed with 0 DB writes
+        rejectContextNow = true
+        await expect(
+            app.auth.api.transferUserConsents({ body: { fromUserId: src1.id, toUserId: dst1.id } }),
+        ).rejects.toMatchObject({ body: { code: 'CONSENT_CONTEXT_UNAVAILABLE' } })
+        expect(
+            app.database.prepare('SELECT COUNT(*) as cnt FROM consent WHERE userId = ?').get(dst1.id) as {
+                cnt: number
+            },
+        ).toEqual({ cnt: 0 })
+        expect(transferAfterEvents).toHaveLength(0)
+        rejectContextNow = false
+
+        // Normal transfer copies physical DB values without re-running transform.input and loads real toUser into context
+        contextSeenUsers.length = 0
+        const trOk = await app.auth.api.transferUserConsents({
+            body: { fromUserId: src1.id, toUserId: dst1.id },
+        })
+        expect(trOk.output).toBe('ok')
+        expect(trOk.transferred).toBe(1)
+        expect(strInputCalls).toBe(1)
+        expect(jsonInputCalls).toBe(1)
+        expect(contextSeenUsers).toEqual([dst1.id])
+        expect(trOk.records?.[0]?.secretNote).toBe('confidential')
+        expect(trOk.records?.[0]?.payload).toEqual({ at: iso })
+
+        // Post-commit validator.output failure still commits rows, runs transfer.after hook, and returns output: 'failed'
+        failOutputNow = true
+        const trFail = await app.auth.api.transferUserConsents({
+            body: { fromUserId: src1.id, toUserId: dst2.id },
+        })
+        expect(trFail).toMatchObject({
+            records: null,
+            transferred: 1,
+            output: 'failed',
+            hooks: { status: 'completed', failed: [] },
+        })
+        expect(transferAfterEvents).toHaveLength(2)
+        expect(transferAfterEvents[1]).toEqual({
+            output: 'failed',
+            recordsNull: true,
+            toUserId: dst2.id,
+            ctxUser: dst2.id,
+        })
+        failOutputNow = false
+
+        // Idempotent retry skips because rows were persisted
+        const trRetry = await app.auth.api.transferUserConsents({
+            body: { fromUserId: src1.id, toUserId: dst2.id },
+        })
+        expect(trRetry.transferred).toBe(0)
+        expect(trRetry.output).toBe('ok')
+        expect(trRetry.hooks.status).toBe('skipped')
+    })
 })
