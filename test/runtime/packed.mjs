@@ -1,33 +1,57 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // Keep this harness runnable at the published Node floor (>=22.0.0) without Vite+ or node:sqlite.
 const root = fileURLToPath(new URL('../../', import.meta.url))
-assert(process.env.CONSENT_TARBALL, 'CONSENT_TARBALL must identify the already-built artifact')
-const tarball = resolve(process.env.CONSENT_TARBALL)
 const directory = await mkdtemp(join(tmpdir(), 'consent-runtime-'))
 const version = process.env.CONSENT_BETTER_AUTH_VERSION ?? '^1.7.29'
 const env = { ...process.env, npm_config_cache: join(directory, '.npm-cache'), npm_config_engine_strict: 'true' }
 
-function run(program, args) {
-    return execFileSync(program, args, { cwd: directory, env, encoding: 'utf8', timeout: 240_000 })
+function run(program, args, cwd = directory) {
+    return execFileSync(program, args, { cwd, env, encoding: 'utf8', timeout: 240_000 })
 }
 function npm(args) {
     return process.platform === 'win32'
         ? run(process.execPath, [join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), ...args])
         : run('npm', args)
 }
-const hash = async () =>
-    createHash('sha256')
-        .update(await readFile(tarball))
-        .digest('hex')
 
 try {
+    let tarball = process.env.CONSENT_TARBALL ? resolve(process.env.CONSENT_TARBALL) : undefined
+    if (!tarball) {
+        assert(!process.env.CI, 'CONSENT_TARBALL must identify the already-built artifact')
+        const packDir = join(directory, 'pack')
+        await mkdir(packDir)
+        try {
+            run('bun', ['run', 'build'], root)
+            run(
+                'bun',
+                ['pm', 'pack', '--destination', packDir, '--ignore-scripts'],
+                join(root, 'packages/better-consent'),
+            )
+        } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            throw new Error(
+                `Failed to build local tarball; run with CONSENT_TARBALL=<path> vp run test:runtime (${detail})`,
+                {
+                    cause: error,
+                },
+            )
+        }
+        const archives = (await readdir(packDir)).filter((name) => name.endsWith('.tgz'))
+        assert.equal(archives.length, 1)
+        tarball = join(packDir, archives[0])
+    }
+
+    const hash = async () =>
+        createHash('sha256')
+            .update(await readFile(tarball))
+            .digest('hex')
     const before = await hash()
     const archiveName = `better-consent-${before}.tgz`
     const entries = run('tar', ['-tzf', tarball]).trim().split(/\r?\n/u)
