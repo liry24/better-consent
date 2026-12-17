@@ -145,5 +145,74 @@ async function assertions() {
     await staticClient.consent.accept({ documents: [{ document: 'tos', version: '1' }] })
     // @ts-expect-error publishConsentRelease is absent when releases.enabled is not true.
     await staticAuth.api.publishConsentRelease({ body: { document: 'tos', version: '2', effectiveAt: new Date() } })
+
+    const edgeFieldsAuth = betterAuth({
+        plugins: [
+            consent({
+                documents: { tos: { version: '1' } },
+                fields: {
+                    dateStr: { type: 'date', validate: z.iso.datetime() },
+                    optDefault: { type: 'string', validate: z.string().default('banner') },
+                    undefDefault: { type: 'string', defaultValue: undefined },
+                    nullableReq: {
+                        type: 'string',
+                        validate: z
+                            .string()
+                            .nullable()
+                            .transform((val) => val ?? 'anon'),
+                    },
+                    mapped: {
+                        type: 'string',
+                        transform: {
+                            input: (val) => (typeof val === 'string' || typeof val === 'number' ? String(val) : ''),
+                            output: (val) => (typeof val === 'string' ? Number(val) : 0),
+                        },
+                    },
+                },
+            }),
+        ],
+    })
+    const edgeClient = createAuthClient({ plugins: [consentClient<typeof edgeFieldsAuth>()] })
+    const edgeOk = await edgeClient.consent.accept({
+        documents: [
+            {
+                document: 'tos',
+                version: '1',
+                fields: {
+                    dateStr: '2026-06-01T00:00:00.000Z',
+                    undefDefault: 'ok',
+                    nullableReq: null,
+                    mapped: '123',
+                },
+            },
+        ],
+    })
+    if (edgeOk.data?.records?.[0]) {
+        const edgeRec = edgeOk.data.records[0]
+        const dt: Date = edgeRec.dateStr
+        const mappedNum: number = edgeRec.mapped
+        void dt
+        void mappedNum
+        // @ts-expect-error date column revives string-output validator to Date, not string.
+        const badDateStr: string = edgeRec.dateStr
+        // @ts-expect-error validator-less transform.output overrides string storage type to number.
+        const badMappedStr: string = edgeRec.mapped
+        void badDateStr
+        void badMappedStr
+    }
+    await edgeClient.consent.accept({
+        documents: [
+            {
+                document: 'tos',
+                version: '1',
+                // @ts-expect-error defaultValue: undefined must still require the field on input.
+                fields: {
+                    dateStr: '2026-06-01T00:00:00.000Z',
+                    nullableReq: 'val',
+                    mapped: '1',
+                },
+            },
+        ],
+    })
 }
 void assertions
