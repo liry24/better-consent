@@ -48,6 +48,7 @@ describe('Cloudflare D1 integration', () => {
                     database,
                     baseURL: 'http://localhost:3000',
                     secret: 'd1-consent-secret-at-least-thirty-two-characters',
+                    advanced: { disableOriginCheck: false, disableCSRFCheck: false },
                     logger: { disabled: true },
                     plugins: [
                         consent({

@@ -23,6 +23,7 @@ export async function verifyConsentTransport(database: NonNullable<BetterAuthOpt
         database,
         baseURL: 'http://localhost:3000',
         secret: 'consent-transport-test-secret-at-least-thirty-two-chars',
+        advanced: { disableOriginCheck: false, disableCSRFCheck: false },
         logger: { disabled: true },
         plugins: [
             consent({
