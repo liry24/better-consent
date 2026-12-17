@@ -318,6 +318,28 @@ async function presentRelease(
     }
 }
 
+function canonicalReleaseFieldValue(field: ConsentFields[string], value: unknown): unknown {
+    if (value === null || value === undefined) return undefined
+    if (field.type === 'date') {
+        try {
+            return toDate(value, 'release field date')
+        } catch {
+            return value
+        }
+    }
+    if (
+        (field.type === 'json' || field.type === 'string[]' || field.type === 'number[]') &&
+        typeof value === 'string'
+    ) {
+        try {
+            return JSON.parse(value) as unknown
+        } catch {
+            return value
+        }
+    }
+    return value
+}
+
 function releaseMatches(
     existing: StoredConsentReleaseRecord,
     proposed: {
@@ -335,7 +357,12 @@ function releaseMatches(
         sameValue(parseStoredRevisions(existing.revisions), proposed.revisions) &&
         existingEffectiveAt.getTime() === proposed.effectiveAt.getTime() &&
         existingEnforceAt.getTime() === proposed.enforceAt.getTime() &&
-        Object.keys(releaseFields).every((key) => sameValue(existing[key] ?? null, proposed.fields[key] ?? null))
+        Object.entries(releaseFields).every(([key, field]) =>
+            sameValue(
+                canonicalReleaseFieldValue(field, existing[key]),
+                canonicalReleaseFieldValue(field, proposed.fields[key]),
+            ),
+        )
     )
 }
 
@@ -443,7 +470,10 @@ export async function publishConsentRelease(
         }
         const updatedRow = await adapter.update<StoredConsentReleaseRecord>({
             model: 'consentRelease',
-            where: [{ field: 'id', value: existing.id }],
+            where: [
+                { field: 'id', value: existing.id },
+                { field: 'effectiveAt', operator: 'gt', value: now },
+            ],
             update: {
                 revision,
                 revisions,
@@ -453,6 +483,22 @@ export async function publishConsentRelease(
             },
         })
         if (!updatedRow) {
+            const latest = await adapter.findOne<StoredConsentReleaseRecord>({ model: 'consentRelease', where })
+            if (latest) {
+                if (releaseMatches(latest, proposed, releaseFields)) {
+                    return {
+                        release: await presentRelease(releaseFields, latest),
+                        created: false,
+                        updated: true,
+                    }
+                }
+                if (toDate(latest.effectiveAt, 'release effectiveAt').getTime() <= now.getTime()) {
+                    throw new APIError('CONFLICT', {
+                        code: 'CONSENT_RELEASE_IMMUTABLE',
+                        message: `Release (${input.document}, ${input.version}) is already effective and cannot be modified`,
+                    })
+                }
+            }
             throw new APIError('INTERNAL_SERVER_ERROR', {
                 code: 'CONSENT_RELEASE_FAILED',
                 message: 'Failed to update scheduled consent release',

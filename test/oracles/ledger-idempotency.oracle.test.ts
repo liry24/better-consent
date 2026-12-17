@@ -5093,6 +5093,7 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                     conflictingValidatorsErr: 'Conflicting consent input validators on field: clash',
                     invalidResolveErr: 'Invalid resolve handler on consent field: badRes',
                     resolveNeedsInputFalseErr: 'consent resolve requires input: false on field: clientRes',
+                    disallowedResolveErr: 'consentRelease fields do not support resolve: relRes',
                     missingDefaultOrResolveErr:
                         'Required non-input consent field needs a defaultValue or resolve: orphan',
                     optionalNonInputNoDefaultOk: true,
@@ -5800,6 +5801,14 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                             { clientRes: { type: 'string', resolve: () => 'x' } },
                             {},
                             'consent',
+                        ),
+                    ),
+                    disallowedResolveErr: captureSyncError(() =>
+                        fields.validateAndWrapCustomFields(
+                            { relRes: { type: 'string', input: false, resolve: () => 'x' } },
+                            {},
+                            'consentRelease',
+                            false,
                         ),
                     ),
                     missingDefaultOrResolveErr: captureSyncError(() =>

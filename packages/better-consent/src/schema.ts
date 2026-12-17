@@ -276,7 +276,12 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
             ...releaseBase,
             revisions: wrapJsonFieldOutput(releaseBase.revisions!),
         }
-        releaseCustom = validateAndWrapCustomFields(options.releases?.fields, wrappedReleaseBase, 'consentRelease')
+        releaseCustom = validateAndWrapCustomFields(
+            options.releases?.fields,
+            wrappedReleaseBase,
+            'consentRelease',
+            false,
+        )
         schema.consentRelease = {
             modelName: releaseModelName,
             fields: {
