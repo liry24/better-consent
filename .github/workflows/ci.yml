@@ -22,6 +22,7 @@ jobs:
             - run: vp run typecheck
             - run: vp run unused
             - run: vp run workspace:check
+            - run: vp run oracles:ownership
     build:
         runs-on: ubuntu-latest
         timeout-minutes: 15

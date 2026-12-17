@@ -4,6 +4,7 @@ import { normalizeAuthPath } from './enforce'
 import { isPlainObject, normalizeRevisionsMap, validateAndWrapCustomFields, wrapJsonFieldOutput } from './fields'
 import type {
     ConsentDocumentConfig,
+    ConsentFields,
     ConsentRuntimeOptions,
     ConsentSchemaOptions,
     NormalizedConsentDocument,
@@ -74,7 +75,6 @@ function applyFieldOverrides(
     defaults: Record<string, DBFieldAttribute>,
     overrides: object | undefined,
     tableLabel: string,
-    allowUserIdRef: boolean,
 ): Record<string, DBFieldAttribute> {
     const result: Record<string, DBFieldAttribute> = { ...defaults }
     if (overrides === undefined) return result
@@ -85,14 +85,13 @@ function applyFieldOverrides(
         if (rawOverride === undefined) continue
         if (!isPlainObject(rawOverride)) throw new Error(`Invalid ${tableLabel} schema field override: ${key}`)
         for (const attr of Object.keys(rawOverride)) {
-            const allowedForUserId =
-                allowUserIdRef && key === 'userId' && (attr === 'references' || attr === 'required')
+            const allowedForUserId = key === 'userId' && (attr === 'references' || attr === 'required')
             if (attr !== 'fieldName' && !allowedForUserId) {
                 throw new Error(`Unsupported ${tableLabel} base field override attribute ${attr} on ${key}`)
             }
         }
         const next: DBFieldAttribute = { ...result[key]! }
-        if ('fieldName' in rawOverride && rawOverride.fieldName !== undefined) {
+        if (rawOverride.fieldName !== undefined) {
             if (
                 typeof rawOverride.fieldName !== 'string' ||
                 !/^[a-zA-Z][a-zA-Z0-9_]{0,47}$/u.test(rawOverride.fieldName)
@@ -101,30 +100,28 @@ function applyFieldOverrides(
             }
             next.fieldName = rawOverride.fieldName
         }
-        if (allowUserIdRef && key === 'userId') {
-            if ('references' in rawOverride && rawOverride.references !== undefined) {
+        if (key === 'userId') {
+            let onDelete: UserDeleteAction = 'cascade'
+            if (rawOverride.references !== undefined) {
                 const ref = rawOverride.references
-                const refOnDelete =
-                    isPlainObject(ref) && ref.onDelete !== undefined ? asDeleteAction(ref.onDelete) : undefined
-                if (
-                    !isPlainObject(ref) ||
-                    ref.model !== 'user' ||
-                    ref.field !== 'id' ||
-                    (ref.onDelete !== undefined && refOnDelete === undefined)
-                ) {
+                if (!isPlainObject(ref) || ref.model !== 'user' || ref.field !== 'id') {
                     throw new Error('Consent userId must reference user.id with a supported onDelete action')
                 }
-                const onDelete = refOnDelete ?? 'cascade'
+                const parsedDelete = ref.onDelete === undefined ? 'cascade' : asDeleteAction(ref.onDelete)
+                if (parsedDelete === undefined) {
+                    throw new Error('Consent userId must reference user.id with a supported onDelete action')
+                }
+                onDelete = parsedDelete
                 next.references = { model: 'user', field: 'id', onDelete }
-                if (onDelete === 'set null' && !('required' in rawOverride)) {
+                if (onDelete === 'set null' && rawOverride.required === undefined) {
                     next.required = false
                 }
             }
-            if ('required' in rawOverride && rawOverride.required !== undefined) {
+            if (rawOverride.required !== undefined) {
                 if (typeof rawOverride.required !== 'boolean') {
                     throw new Error('Consent userId.required must be a boolean')
                 }
-                if (next.references?.onDelete === 'set null' && rawOverride.required) {
+                if (onDelete === 'set null' && rawOverride.required) {
                     throw new Error('Consent userId cannot be required when onDelete is set null')
                 }
                 next.required = rawOverride.required
@@ -145,11 +142,7 @@ function applyFieldOverrides(
 }
 
 function isValidEnforcePattern(pattern: unknown): boolean {
-    if (pattern instanceof RegExp) return true
-    if (typeof pattern !== 'string') return false
-    if (pattern === '/*') return true
-    const base = pattern.endsWith('/*') ? pattern.slice(0, -2) : pattern.endsWith('*') ? pattern.slice(0, -1) : pattern
-    return normalizeAuthPath(base) !== null
+    return pattern instanceof RegExp || (typeof pattern === 'string' && normalizeAuthPath(pattern) !== null)
 }
 
 function validateModelName(name: string | undefined, defaultName: string): string {
@@ -255,13 +248,14 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
     if (docEntries.length === 0) {
         throw new Error('consent() requires at least one declared document')
     }
-    const releasesEnabled = options.releases?.enabled === true
+    const releasesOptions = options.releases?.enabled === true ? options.releases : undefined
+    const releasesEnabled = releasesOptions !== undefined
     const hasDynamicSource = releasesEnabled || typeof options.resolve === 'function'
     const normalizedDocs = docEntries.map(([id, def]) => normalizeDocument(id, def, hasDynamicSource))
     const documentMap = new Map(normalizedDocs.map((doc) => [doc.id, doc]))
 
     const consentModelName = validateModelName(options.schema?.consent?.modelName, 'consent')
-    const consentBase = applyFieldOverrides(baseConsentFields, options.schema?.consent?.fields, 'consent', true)
+    const consentBase = applyFieldOverrides(baseConsentFields, options.schema?.consent?.fields, 'consent')
     const consentCustom = validateAndWrapCustomFields(options.fields, consentBase, 'consent')
 
     const schema: BetterAuthPluginDBSchema = {
@@ -275,12 +269,9 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
         },
     }
 
-    let releaseCustom: ReturnType<typeof validateAndWrapCustomFields<undefined>> = {
-        logical: {},
-        schemaFields: {},
-    }
+    let releaseFields: ConsentFields = {}
     let releaseModelName: string | undefined
-    if (releasesEnabled) {
+    if (releasesOptions) {
         releaseModelName = validateModelName(options.schema?.consentRelease?.modelName, 'consentRelease')
         if (releaseModelName.toLowerCase() === consentModelName.toLowerCase()) {
             throw new Error(`Colliding consent and consentRelease model names: ${releaseModelName}`)
@@ -289,18 +280,18 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
             baseReleaseFields,
             options.schema?.consentRelease?.fields,
             'consentRelease',
-            false,
         )
         const wrappedReleaseBase = {
             ...releaseBase,
             revisions: wrapJsonFieldOutput(releaseBase.revisions!),
         }
-        releaseCustom = validateAndWrapCustomFields(
-            options.releases?.fields,
+        const releaseCustom = validateAndWrapCustomFields(
+            releasesOptions.fields,
             wrappedReleaseBase,
             'consentRelease',
             false,
         )
+        releaseFields = releaseCustom.logical
         schema.consentRelease = {
             modelName: releaseModelName,
             fields: {
@@ -314,7 +305,6 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
     if (options.resolveCache !== undefined) {
         if (
             !isPlainObject(options.resolveCache) ||
-            typeof options.resolveCache.ttlMs !== 'number' ||
             !Number.isFinite(options.resolveCache.ttlMs) ||
             options.resolveCache.ttlMs < 0
         ) {
@@ -442,7 +432,7 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
         documents: normalizedDocs,
         documentMap,
         consentFields: consentCustom.logical,
-        releaseFields: releaseCustom.logical,
+        releaseFields,
         releasesEnabled,
         consentModelName,
         releaseModelName,

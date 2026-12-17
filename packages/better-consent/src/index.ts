@@ -468,10 +468,10 @@ export function consent<
         id: 'consent' as const,
         options,
         schema: config.schema,
-        ...(beforeHooks.length > 0 || afterHooks.length > 0
+        ...(beforeHooks.length > 0
             ? {
                   hooks: {
-                      ...(beforeHooks.length > 0 ? { before: beforeHooks } : {}),
+                      before: beforeHooks,
                       ...(afterHooks.length > 0 ? { after: afterHooks } : {}),
                   },
               }
