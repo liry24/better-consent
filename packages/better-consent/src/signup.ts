@@ -87,8 +87,11 @@ export function createSignupIntegration(
     const maxBytes = options.limits?.maxBytes ?? DEFAULT_MAX_FIELD_BYTES
     const maxBatch = options.limits?.maxBatch ?? 50
     const requestState = defineRequestState<PreparedSignupState | null>(() => null)
-    const matchesSignupPath = (ctx: { path?: string | undefined }) =>
-        Boolean(ctx.path && targetPaths.has(normalizeAuthPath(ctx.path)))
+    const matchesSignupPath = (ctx: { path?: string | undefined }) => {
+        if (!ctx.path) return false
+        const normalized = normalizeAuthPath(ctx.path)
+        return normalized !== null && targetPaths.has(normalized)
+    }
 
     const beforeHook: NonNullable<NonNullable<BetterAuthPlugin['hooks']>['before']>[number] = {
         matcher: matchesSignupPath,

@@ -1403,6 +1403,8 @@ type ControllerTransitionHistory =
               | 'en-root'
               | 'en-doc'
               | 'root-star'
+              | 'traversal-root-star'
+              | 'invalid-doc-path'
               | 'regex-hit'
               | 'regex-miss'
               | 'unknown'
@@ -1441,6 +1443,8 @@ const controllerTransitionArb: fc.Arbitrary<ControllerTransitionHistory> = weigh
                 'en-root' as const,
                 'en-doc' as const,
                 'root-star' as const,
+                'traversal-root-star' as const,
+                'invalid-doc-path' as const,
                 'regex-hit' as const,
                 'regex-miss' as const,
                 'unknown' as const,
@@ -1502,7 +1506,7 @@ function modelMetaAndHelpers(h: Extract<ControllerTransitionHistory, { op: 'meta
     const exemptMatches =
         h.routeKind === 'doc-single' ||
         h.routeKind === 'en-doc' ||
-        (h.routeKind === 'root-star' && h.useRootExempt) ||
+        ((h.routeKind === 'root-star' || h.routeKind === 'traversal-root-star') && h.useRootExempt) ||
         (h.routeKind === 'regex-hit' && true) ||
         (h.routeKind === 'unknown' && h.useRootExempt)
     return [
@@ -1693,6 +1697,28 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 }),
             },
             {
+                name: 'traversal-root-star-and-invalid-doc',
+                enters: ['root-star-exempt'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'meta-and-helpers',
+                    useRootExempt: true,
+                    useRegexExempt: false,
+                    docAccepted: true,
+                    routeKind: 'traversal-root-star',
+                }),
+            },
+            {
+                name: 'invalid-doc-path-ignored',
+                enters: [],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'meta-and-helpers',
+                    useRootExempt: false,
+                    useRegexExempt: false,
+                    docAccepted: false,
+                    routeKind: 'invalid-doc-path',
+                }),
+            },
+            {
                 name: 'clean-unauth-skip',
                 enters: ['clean-unauth-skip'],
                 build: (): ControllerTransitionHistory => ({
@@ -1868,6 +1894,17 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     return mods.client.isConsentExemptPath('/anything/here', null, {
                         exemptPaths: h.useRootExempt ? ['/*'] : [],
                     })
+                if (h.routeKind === 'traversal-root-star')
+                    return mods.client.isConsentExemptPath('/anything/here', null, {
+                        exemptPaths: h.useRootExempt ? ['/a/../*'] : [],
+                    })
+                if (h.routeKind === 'invalid-doc-path') {
+                    const badDocStatus: ConsentStatus<'terms'> = {
+                        ...statusObj,
+                        documents: [{ ...termsDoc, path: '//evil.com' }],
+                    }
+                    return mods.client.isConsentExemptPath('/terms', badDocStatus)
+                }
                 if (h.routeKind === 'regex-hit') {
                     return (
                         mods.client.isConsentExemptPath('/private', null, { exemptPaths: [regex] }) &&
@@ -2885,6 +2922,20 @@ const clientHistoryArb: fc.Arbitrary<ClientHistory> = fc.record({
         '/INTL-JP/legal/terms',
         '/legal/terms-other',
         '/dashboard/../legal/%74erms',
+        '/legal/terms/',
+        '/./legal/terms',
+        'legal/terms',
+        '//legal/terms',
+        '//ja/legal/terms',
+        '//evil.com/../legal/terms',
+        '/settings/a\\b',
+        '/settings/a\0b',
+        '/settings/a%2Fb',
+        '/settings/a%5Cb',
+        '/settings/a%00b',
+        '/settings/%2e',
+        '/settings/%2e%2e',
+        '/users/foo%2F..%2F..%2Flegal/terms',
         '/bad/%E0%A4%A',
     ),
     localeMode: fc.constantFrom<LocaleMode>('default', 'custom-normalized', 'empty'),
@@ -2896,17 +2947,33 @@ const clientHistoryArb: fc.Arbitrary<ClientHistory> = fc.record({
 })
 
 function modelExempt(pathname: string, localeMode: LocaleMode, useExemptStatus: boolean): boolean {
-    let base = pathname.split('?')[0]?.split('#')[0] ?? '/'
-    try {
-        base = decodeURIComponent(base)
-    } catch {
-        // Ignore malformed escape.
+    const base = pathname.replace(/[?#].*$/su, '')
+    if (!base.startsWith('/') || base.includes('//') || base.includes('\\') || base.includes('\0')) {
+        return false
     }
     const segs: string[] = []
     for (const s of base.split('/')) {
         if (!s || s === '.') continue
-        if (s === '..') segs.pop()
-        else segs.push(s)
+        if (s === '..') {
+            segs.pop()
+            continue
+        }
+        let decoded = s
+        try {
+            decoded = decodeURIComponent(s)
+        } catch {
+            // Ignore malformed escape.
+        }
+        if (
+            decoded.includes('/') ||
+            decoded.includes('\\') ||
+            decoded.includes('\0') ||
+            decoded === '.' ||
+            decoded === '..'
+        ) {
+            return false
+        }
+        segs.push(decoded)
     }
     const norm = `/${segs.join('/')}`
     const parts = norm.slice(1).split('/').filter(Boolean)
@@ -3102,6 +3169,36 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAcceptRefetch: false,
                 }),
             })),
+            ...(
+                [
+                    'legal/terms',
+                    '//legal/terms',
+                    '//ja/legal/terms',
+                    '//evil.com/../legal/terms',
+                    '/settings/a\\b',
+                    '/settings/a\0b',
+                    '/settings/a%2Fb',
+                    '/settings/a%5Cb',
+                    '/settings/a%00b',
+                    '/settings/%2e',
+                    '/settings/%2e%2e',
+                    '/users/foo%2F..%2F..%2Flegal/terms',
+                    '/legal/terms/',
+                    '/./legal/terms',
+                ] as const
+            ).map((edgePath, index) => ({
+                name: `path-edge-${index}-${edgePath.replace(/[^a-z0-9]+/giu, '_')}`,
+                enters: [] as const,
+                build: (): ClientHistory => ({
+                    pathname: edgePath,
+                    localeMode: 'default',
+                    useExemptStatus: true,
+                    startSignedIn: false,
+                    triggerAccountSwitchRace: false,
+                    triggerSignOut: false,
+                    triggerAcceptRefetch: false,
+                }),
+            })),
         ],
     },
     reached: (h) => {
@@ -3172,7 +3269,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
             'exempt',
             outcome(() =>
                 mods.client.isConsentExemptPath(h.pathname, h.useExemptStatus ? baseStatus : null, {
-                    exemptPaths: ['/settings/*'],
+                    exemptPaths: ['/settings/*', '//bad/*', '//bad'],
                     ...(h.localeMode === 'custom-normalized'
                         ? { locales: [' //intl-jp// '] }
                         : h.localeMode === 'empty'

@@ -2560,6 +2560,7 @@ type RawEntryCase =
     | 'eff-with-null-enf'
     | 'path-non-str'
     | 'path-no-slash'
+    | 'path-protocol-relative'
     | 'scopes-non-arr'
     | 'scopes-non-str'
     | 'scopes-empty-str'
@@ -2671,6 +2672,7 @@ const RAW_ENTRY_CASES: readonly RawEntryCase[] = [
     'eff-with-null-enf',
     'path-non-str',
     'path-no-slash',
+    'path-protocol-relative',
     'scopes-non-arr',
     'scopes-non-str',
     'scopes-empty-str',
@@ -2883,7 +2885,7 @@ function modelRawEntry(rawCase: RawEntryCase): unknown {
     if (rawCase === 'enf-eq-eff') return { returned: { effectiveAtMs: 2000, enforceAtMs: 2000 } }
     if (rawCase === 'null-eff-with-enf') return { returned: { effectiveAtMs: null, enforceAtMs: 1000 } }
     if (rawCase === 'eff-with-null-enf') return { returned: { effectiveAtMs: 1000, enforceAtMs: 1000 } }
-    if (rawCase === 'path-non-str' || rawCase === 'path-no-slash') {
+    if (rawCase === 'path-non-str' || rawCase === 'path-no-slash' || rawCase === 'path-protocol-relative') {
         return failSource503('Consent resolve() returned invalid path for "terms"')
     }
     return failSource503('Consent resolve() returned invalid scopes for "terms"')
@@ -3137,6 +3139,16 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                 name: 'raw-entry-non-object',
                 enters: ['raw-entry-rejected'],
                 build: (): ContextBoundaryHistory => ({ op: 'raw-entry', rawCase: 'entry-non-obj' }),
+            },
+            {
+                name: 'raw-entry-enf-invalid',
+                enters: ['raw-entry-rejected'],
+                build: (): ContextBoundaryHistory => ({ op: 'raw-entry', rawCase: 'enf-invalid' }),
+            },
+            {
+                name: 'raw-entry-path-protocol-relative',
+                enters: ['raw-entry-rejected'],
+                build: (): ContextBoundaryHistory => ({ op: 'raw-entry', rawCase: 'path-protocol-relative' }),
             },
             {
                 name: 'upcoming-valid',
@@ -3547,6 +3559,7 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     'eff-with-null-enf': { terms: { version: '2.0', effectiveAt: new Date(1000), enforceAt: null } },
                     'path-non-str': { terms: { version: '2.0', path: 123 } },
                     'path-no-slash': { terms: { version: '2.0', path: 'no-leading-slash' } },
+                    'path-protocol-relative': { terms: { version: '2.0', path: '//evil.com' } },
                     'scopes-non-arr': { terms: { version: '2.0', scopes: 'not-array' } },
                     'scopes-non-str': { terms: { version: '2.0', scopes: [123] } },
                     'scopes-empty-str': { terms: { version: '2.0', scopes: [''] } },

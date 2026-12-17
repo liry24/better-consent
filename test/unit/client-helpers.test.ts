@@ -93,10 +93,31 @@ describe('client helpers: hasConsent & isConsentExemptPath', () => {
         expect(isConsentExemptPath('/en-Zzzz/legal/terms', status, opts)).toBe(false)
         expect(isConsentExemptPath('/xx-US/legal/terms', status, opts)).toBe(false)
 
-        // Path traversal normalization & prefix boundary protection
+        // Path traversal normalization, trailing slash, dot segments & prefix boundary protection
+        expect(isConsentExemptPath('/legal/terms/', status, opts)).toBe(true)
+        expect(isConsentExemptPath('/./legal/terms', status, opts)).toBe(true)
         expect(isConsentExemptPath('/dashboard/../legal/%74erms', status, opts)).toBe(true)
         expect(isConsentExemptPath('/legal/terms-other', status, opts)).toBe(false)
         expect(isConsentExemptPath('/settings-other', status, opts)).toBe(false)
         expect(isConsentExemptPath('/dashboard', status, opts)).toBe(false)
+
+        // Reject external URLs, protocol-relative paths, encoded slashes/dot traversal, backslashes & null bytes
+        expect(isConsentExemptPath('//ja/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('//evil.com/../legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('https://evil.com/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/users/foo%2F..%2F..%2Flegal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/users/%2e%2e/legal/terms', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/settings/a\\b', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/settings/a\0b', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/settings/a%2Fb', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/settings/a%5Cb', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/settings/a%00b', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/settings/%2e', status, opts)).toBe(false)
+        expect(isConsentExemptPath('/settings/%2e%2e', status, opts)).toBe(false)
+
+        // Invalid document.path values are ignored safely rather than matching
+        const badDocStatus = sampleStatus([{ document: 'terms', accepted: false, path: '//evil.com' }])
+        expect(isConsentExemptPath('/legal/terms', badDocStatus)).toBe(false)
     })
 })

@@ -8,49 +8,74 @@ import type { ConsentEnforceOptions, ConsentSession, ConsentUser } from './types
 const hardcodedExactSafelist = new Set([
     '/get-session',
     '/sign-out',
-    '/delete-user',
+    '/revoke-sessions',
+    '/revoke-other-sessions',
     '/delete-anonymous-user',
     '/admin/stop-impersonating',
     '/verify-email',
+    '/send-verification-email',
+    '/request-password-reset',
+    '/magic-link/verify',
+    '/one-time-token/verify',
     '/error',
     '/ok',
 ])
 
 const hardcodedSegmentPrefixes = [
+    '/revoke-session',
     '/delete-user',
     '/sign-in',
     '/sign-up',
     '/callback',
     '/oauth2',
     '/two-factor',
+    '/multi-session',
+    '/reset-password',
+    '/email-otp',
+    '/phone-number',
     '/consent',
 ]
 
-export function normalizeAuthPath(rawPath: string): string {
+export function normalizeAuthPath(rawPath: string): string | null {
     const base = rawPath.replace(/[?#].*$/su, '')
-    let decoded = base
-    try {
-        decoded = decodeURIComponent(base)
-    } catch {
-        // Leave malformed percent escapes untouched rather than crashing middleware.
+    if (!base.startsWith('/') || base.includes('//')) {
+        return null
     }
     const segments: string[] = []
-    for (const segment of decoded.split('/')) {
-        if (!segment || segment === '.') continue
-        if (segment === '..') {
+    for (const rawSegment of base.split('/')) {
+        if (!rawSegment || rawSegment === '.') continue
+        if (rawSegment === '..') {
             segments.pop()
             continue
         }
-        segments.push(segment)
+        let decoded = rawSegment
+        try {
+            decoded = decodeURIComponent(rawSegment)
+        } catch {
+            // Leave malformed percent escapes untouched rather than crashing middleware.
+        }
+        if (
+            decoded.includes('/') ||
+            decoded.includes('\\') ||
+            decoded.includes('\0') ||
+            decoded === '.' ||
+            decoded === '..'
+        ) {
+            return null
+        }
+        segments.push(decoded)
     }
     return `/${segments.join('/')}`
 }
 
+function isNormalizedSafelistPath(normalized: string): boolean {
+    if (hardcodedExactSafelist.has(normalized)) return true
+    return hardcodedSegmentPrefixes.some((prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`))
+}
+
 export function isHardcodedSafelistPath(path: string): boolean {
     const normalized = normalizeAuthPath(path)
-    if (hardcodedExactSafelist.has(normalized)) return true
-    if (normalized.startsWith('/revoke-session')) return true
-    return hardcodedSegmentPrefixes.some((prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`))
+    return normalized !== null && isNormalizedSafelistPath(normalized)
 }
 
 export function matchesPathPattern(normalizedPath: string, pattern: string | RegExp): boolean {
@@ -59,26 +84,76 @@ export function matchesPathPattern(normalizedPath: string, pattern: string | Reg
         return pattern.test(normalizedPath)
     }
     if (pattern.endsWith('/*')) {
+        if (pattern === '/*') return true
         const prefix = normalizeAuthPath(pattern.slice(0, -2))
         if (prefix === '/') return true
-        return normalizedPath === prefix || normalizedPath.startsWith(`${prefix}/`)
+        return prefix !== null && (normalizedPath === prefix || normalizedPath.startsWith(`${prefix}/`))
     }
     if (pattern.endsWith('*')) {
         const prefix = normalizeAuthPath(pattern.slice(0, -1))
-        return normalizedPath.startsWith(prefix)
+        return prefix !== null && normalizedPath.startsWith(prefix)
     }
     return normalizedPath === normalizeAuthPath(pattern)
 }
 
-export function shouldEnforcePath(path: string | undefined, enforce: ConsentEnforceOptions | undefined): boolean {
-    if (!enforce?.enabled || !path) return false
-    const normalized = normalizeAuthPath(path)
-    if (isHardcodedSafelistPath(normalized)) return false
-    if (enforce.excludePaths?.some((pattern) => matchesPathPattern(normalized, pattern))) return false
+function extractRawUrlPathname(url: string): string {
+    const withoutQuery = url.replace(/[?#].*$/su, '')
+    const schemeMatch = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/iu.exec(withoutQuery)
+    if (schemeMatch) {
+        return withoutQuery.slice(schemeMatch[0].length) || '/'
+    }
+    return withoutQuery
+}
+
+function extractRequestAuthPath(
+    request: { url?: string | undefined } | undefined,
+    baseURL: string | undefined,
+): string | undefined {
+    const rawUrl = request?.url
+    if (!rawUrl) return undefined
+    const rawPathname = extractRawUrlPathname(rawUrl)
+    let basePath = '/api/auth'
+    if (baseURL) {
+        try {
+            basePath = new URL(baseURL, 'http://consent.invalid').pathname
+        } catch {
+            // Fall back to default Better Auth basePath.
+        }
+    }
+    const cleanBase = basePath.replace(/\/+$/u, '')
+    if (rawPathname === cleanBase) return '/'
+    if (rawPathname.startsWith(`${cleanBase}/`)) {
+        return rawPathname.slice(cleanBase.length)
+    }
+    return undefined
+}
+
+function shouldEnforceCandidates(candidates: readonly string[], enforce: ConsentEnforceOptions | undefined): boolean {
+    if (!enforce?.enabled || candidates.length === 0) return false
+    const normalizedCandidates: string[] = []
+    for (const candidate of candidates) {
+        const normalized = normalizeAuthPath(candidate)
+        if (normalized === null) return true
+        normalizedCandidates.push(normalized)
+    }
+    if (normalizedCandidates.every(isNormalizedSafelistPath)) return false
+    if (
+        enforce.excludePaths?.some((pattern) =>
+            normalizedCandidates.some((candidate) => matchesPathPattern(candidate, pattern)),
+        )
+    ) {
+        return false
+    }
     if (enforce.paths && enforce.paths.length > 0) {
-        return enforce.paths.some((pattern) => matchesPathPattern(normalized, pattern))
+        return enforce.paths.some((pattern) =>
+            normalizedCandidates.some((candidate) => matchesPathPattern(candidate, pattern)),
+        )
     }
     return true
+}
+
+export function shouldEnforcePath(path: string | undefined, enforce: ConsentEnforceOptions | undefined): boolean {
+    return shouldEnforceCandidates(path ? [path] : [], enforce)
 }
 
 const headerTransformPluginIds = new Set(['bearer'])
@@ -114,7 +189,13 @@ export function createEnforceHook(
 ): NonNullable<NonNullable<BetterAuthPlugin['hooks']>['before']>[number] | null {
     if (!enforce?.enabled) return null
     return {
-        matcher: (ctx) => shouldEnforcePath(ctx.path, enforce),
+        matcher: (ctx) => {
+            const candidates: string[] = []
+            if (ctx.path) candidates.push(ctx.path)
+            const requestPath = extractRequestAuthPath(ctx.request, ctx.context?.baseURL)
+            if (requestPath) candidates.push(requestPath)
+            return shouldEnforceCandidates(candidates, enforce)
+        },
         handler: createAuthMiddleware(async (ctx) => {
             const session = await getSessionFromCtx(ctx)
             if (!session || !session.user.id) return

@@ -1,5 +1,6 @@
 import type { BetterAuthPluginDBSchema, DBFieldAttribute } from '@better-auth/core/db'
 
+import { normalizeAuthPath } from './enforce'
 import { isPlainObject, normalizeRevisionsMap, validateAndWrapCustomFields, wrapJsonFieldOutput } from './fields'
 import type {
     ConsentDocumentConfig,
@@ -189,8 +190,8 @@ function normalizeDocument<TContext>(
     if (effectiveAt !== null && enforceAt !== null && enforceAt.getTime() < effectiveAt.getTime()) {
         throw new Error(`Consent document "${id}" enforceAt cannot precede effectiveAt`)
     }
-    if (raw.path !== undefined && (typeof raw.path !== 'string' || !raw.path.startsWith('/'))) {
-        throw new Error(`Consent document "${id}" path must start with "/"`)
+    if (raw.path !== undefined && (typeof raw.path !== 'string' || normalizeAuthPath(raw.path) === null)) {
+        throw new Error(`Consent document "${id}" path must start with "/" and be a valid relative path`)
     }
     if (raw.when !== undefined && typeof raw.when !== 'function') {
         throw new Error(`Consent document "${id}" when must be a function`)
