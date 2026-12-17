@@ -38,7 +38,7 @@ export async function resolveUserContext(
 
 function validateUpcoming(raw: unknown, docId: string): ConsentUpcomingRelease | null {
     if (raw === null) return null
-    if (!isPlainObject(raw) || typeof raw.version !== 'string' || !raw.version.length) {
+    if (!isPlainObject(raw) || typeof raw.version !== 'string' || !raw.version.length || raw.version.length > 128) {
         throw new APIError('SERVICE_UNAVAILABLE', {
             code: 'CONSENT_SOURCE_UNAVAILABLE',
             message: `Consent resolve() returned invalid upcoming release for "${docId}"`,
@@ -50,14 +50,20 @@ function validateUpcoming(raw: unknown, docId: string): ConsentUpcomingRelease |
             raw.enforceAt !== undefined && raw.enforceAt !== null
                 ? toDate(raw.enforceAt, 'upcoming enforceAt')
                 : effectiveAt
+        if (enforceAt.getTime() < effectiveAt.getTime()) {
+            throw new Error('Invalid enforceAt')
+        }
         let revision: string | null = null
         if (raw.revision !== undefined && raw.revision !== null) {
-            if (typeof raw.revision !== 'string' || !raw.revision.length) {
+            if (typeof raw.revision !== 'string' || !raw.revision.length || raw.revision.length > 512) {
                 throw new Error('Invalid revision')
             }
             revision = raw.revision
         }
         const revisions = parseStoredRevisions(raw.revisions)
+        if (revision !== null && revisions !== null) {
+            throw new Error('Release cannot define both revision and revisions')
+        }
         return { version: raw.version, revision, revisions, effectiveAt, enforceAt }
     } catch {
         throw new APIError('SERVICE_UNAVAILABLE', {
@@ -193,6 +199,104 @@ function validateResolvedOverrides(raw: unknown, documentIds: ReadonlySet<string
     return out
 }
 
+function mergeDocumentDefinitions(
+    documents: readonly NormalizedConsentDocument<unknown>[],
+    dbReleases: Map<string, ConsentNormalizedReleasesMap> | null,
+    resolvedOverrides: ConsentResolvedDocuments,
+): Omit<EvaluatedDocumentState, 'applicable'>[] {
+    const merged: Omit<EvaluatedDocumentState, 'applicable'>[] = []
+    for (const doc of documents) {
+        let version = doc.version
+        let revision = doc.revision
+        let revisions = doc.revisions
+        let effectiveAt = doc.effectiveAt
+        let enforceAt = doc.enforceAt
+        let required = doc.required
+        let revocable = doc.revocable
+        let path = doc.path
+        let scopes = doc.scopes
+        let upcoming = null
+
+        const dbRelease = dbReleases?.get(doc.id)
+        if (dbRelease) {
+            upcoming = dbRelease.upcoming
+            if (dbRelease.active) {
+                version = dbRelease.active.version
+                revision = dbRelease.active.revision
+                revisions = dbRelease.active.revisions
+                effectiveAt = dbRelease.active.effectiveAt
+                enforceAt = dbRelease.active.enforceAt
+            } else if (version === null && dbRelease.upcoming) {
+                version = dbRelease.upcoming.version
+                revision = dbRelease.upcoming.revision
+                revisions = dbRelease.upcoming.revisions
+                effectiveAt = dbRelease.upcoming.effectiveAt
+                enforceAt = dbRelease.upcoming.enforceAt
+            }
+        }
+
+        const override = resolvedOverrides[doc.id]
+        if (override) {
+            if (override.version !== version) {
+                revision = null
+                revisions = null
+            }
+            version = override.version
+            if (override.revisions !== undefined) {
+                revisions = override.revisions
+                if (override.revisions !== null) revision = null
+            }
+            if (override.revision !== undefined) {
+                revision = override.revision
+                if (override.revision !== null) revisions = null
+            }
+            if (override.effectiveAt !== undefined) {
+                effectiveAt = override.effectiveAt
+                enforceAt = override.effectiveAt
+            }
+            if (override.enforceAt !== undefined) enforceAt = override.enforceAt
+            if (override.required !== undefined) {
+                required = override.required
+                if (!doc.explicitRevocable) revocable = !required
+            }
+            if (override.revocable !== undefined) revocable = override.revocable
+            if (override.path !== undefined) path = override.path
+            if (override.scopes !== undefined) scopes = override.scopes
+            if (override.upcoming !== undefined) upcoming = override.upcoming
+        }
+
+        if (version === null) {
+            throw new APIError('SERVICE_UNAVAILABLE', {
+                code: 'CONSENT_POLICY_UNCONFIGURED',
+                message: `No active or initial consent policy configured for document "${doc.id}"`,
+            })
+        }
+
+        if (effectiveAt !== null && enforceAt !== null && enforceAt.getTime() < effectiveAt.getTime()) {
+            throw new APIError('SERVICE_UNAVAILABLE', {
+                code: 'CONSENT_SOURCE_UNAVAILABLE',
+                message: `Resolved enforceAt precedes effectiveAt for document "${doc.id}"`,
+            })
+        }
+
+        merged.push({
+            id: doc.id,
+            version,
+            required,
+            revocable,
+            allowLegacy: Boolean(doc.allowLegacy),
+            revision,
+            revisions,
+            effectiveAt,
+            enforceAt: enforceAt ?? effectiveAt,
+            path,
+            scopes,
+            upcoming,
+        })
+    }
+    return merged
+}
+
 export function createDocumentResolver(
     documents: readonly NormalizedConsentDocument<unknown>[],
     documentMap: Map<string, NormalizedConsentDocument<unknown>>,
@@ -224,7 +328,11 @@ export function createDocumentResolver(
         })
     }
 
-    async function callResolveSource(context: unknown, headers: Headers): Promise<ConsentResolvedDocuments> {
+    async function callResolveSource(
+        context: unknown,
+        headers: Headers,
+        dbReleases: Map<string, ConsentNormalizedReleasesMap> | null,
+    ): Promise<ConsentResolvedDocuments> {
         if (!resolveFn) return {}
         const runUncached = async (): Promise<ConsentResolvedDocuments> => {
             try {
@@ -270,6 +378,7 @@ export function createDocumentResolver(
         const promise = (async () => {
             try {
                 const resolved = await runUncached()
+                mergeDocumentDefinitions(documents, dbReleases, resolved)
                 writeCacheBucket(bucketKey, resolved, Date.now())
                 return resolved
             } catch (error) {
@@ -296,7 +405,7 @@ export function createDocumentResolver(
         const dbReleases: Map<string, ConsentNormalizedReleasesMap> | null = releasesEnabled
             ? await resolveReleasesFromDb(input.adapter, documentIds, input.now, Boolean(input.serial))
             : null
-        const resolvedOverrides = await callResolveSource(input.context, input.headers)
+        const resolvedOverrides = await callResolveSource(input.context, input.headers, dbReleases)
         const applicabilities = await Promise.all(
             documents.map(async (doc) => {
                 if (!doc.when) return true
@@ -312,97 +421,10 @@ export function createDocumentResolver(
             }),
         )
 
-        const evaluated: EvaluatedDocumentState[] = []
-        for (let index = 0; index < documents.length; index++) {
-            const doc = documents[index]!
-            const applicable = applicabilities[index]!
-
-            let version = doc.version
-            let revision = doc.revision
-            let revisions = doc.revisions
-            let effectiveAt = doc.effectiveAt
-            let enforceAt = doc.enforceAt
-            let required = doc.required
-            let revocable = doc.revocable
-            let path = doc.path
-            let scopes = doc.scopes
-            let upcoming = null
-
-            const dbRelease = dbReleases?.get(doc.id)
-            if (dbRelease) {
-                upcoming = dbRelease.upcoming
-                if (dbRelease.active) {
-                    version = dbRelease.active.version
-                    revision = dbRelease.active.revision
-                    revisions = dbRelease.active.revisions
-                    effectiveAt = dbRelease.active.effectiveAt
-                    enforceAt = dbRelease.active.enforceAt
-                } else if (version === null && dbRelease.upcoming) {
-                    version = dbRelease.upcoming.version
-                    revision = dbRelease.upcoming.revision
-                    revisions = dbRelease.upcoming.revisions
-                    effectiveAt = dbRelease.upcoming.effectiveAt
-                    enforceAt = dbRelease.upcoming.enforceAt
-                }
-            }
-
-            const override = resolvedOverrides[doc.id]
-            if (override) {
-                version = override.version
-                if (override.revisions !== undefined) {
-                    revisions = override.revisions
-                    if (override.revisions !== null) revision = null
-                }
-                if (override.revision !== undefined) {
-                    revision = override.revision
-                    if (override.revision !== null) revisions = null
-                }
-                if (override.effectiveAt !== undefined) {
-                    effectiveAt = override.effectiveAt
-                    enforceAt = override.effectiveAt
-                }
-                if (override.enforceAt !== undefined) enforceAt = override.enforceAt
-                if (override.required !== undefined) {
-                    required = override.required
-                    revocable = !required
-                }
-                if (override.revocable !== undefined) revocable = override.revocable
-                if (override.path !== undefined) path = override.path
-                if (override.scopes !== undefined) scopes = override.scopes
-                if (override.upcoming !== undefined) upcoming = override.upcoming
-            }
-
-            if (version === null) {
-                throw new APIError('SERVICE_UNAVAILABLE', {
-                    code: 'CONSENT_POLICY_UNCONFIGURED',
-                    message: `No active or initial consent policy configured for document "${doc.id}"`,
-                })
-            }
-
-            if (effectiveAt !== null && enforceAt !== null && enforceAt.getTime() < effectiveAt.getTime()) {
-                throw new APIError('SERVICE_UNAVAILABLE', {
-                    code: 'CONSENT_SOURCE_UNAVAILABLE',
-                    message: `Resolved enforceAt precedes effectiveAt for document "${doc.id}"`,
-                })
-            }
-
-            evaluated.push({
-                id: doc.id,
-                version,
-                required,
-                revocable,
-                allowLegacy: Boolean(doc.allowLegacy),
-                applicable,
-                revision,
-                revisions,
-                effectiveAt,
-                enforceAt: enforceAt ?? effectiveAt,
-                path,
-                scopes,
-                upcoming,
-            })
-        }
-
-        return evaluated
+        const merged = mergeDocumentDefinitions(documents, dbReleases, resolvedOverrides)
+        return merged.map((state, index) => ({
+            ...state,
+            applicable: applicabilities[index]!,
+        }))
     }
 }

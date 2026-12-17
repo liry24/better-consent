@@ -363,4 +363,117 @@ describe('releases, resolveCache, fail-closed errors & jurisdiction context', ()
             }),
         ).rejects.toThrow(/do not support resolve/u)
     })
+
+    it('preserves explicit revocable, clears stale hash on version change, rejects corrupt DB rows, and guards resolveCache LKG post-merge', async () => {
+        const baseEffectiveAt = new Date('2026-06-01T00:00:00.000Z')
+        let mode: 'ok' | 'bad-merge' | 'throw' = 'ok'
+        const cachedApp = await setupConsent({
+            documents: {
+                terms: {
+                    version: '1.0',
+                    revision: 'sha-v1',
+                    required: true,
+                    revocable: true,
+                    effectiveAt: baseEffectiveAt,
+                },
+            },
+            resolve: () => {
+                if (mode === 'throw') throw new Error('upstream down')
+                if (mode === 'bad-merge') {
+                    return {
+                        terms: {
+                            version: '3.0',
+                            enforceAt: new Date('2026-05-01T00:00:00.000Z'),
+                        },
+                    }
+                }
+                return {
+                    terms: {
+                        version: '2.0',
+                        required: true,
+                    },
+                }
+            },
+            resolveCache: { ttlMs: 1000, staleIfError: true },
+        })
+        cleanups.push(cachedApp.close)
+
+        const user1 = await cachedApp.createUserSession('merge-hardening')
+        vi.useFakeTimers({ toFake: ['Date'] })
+        const startMs = new Date('2026-06-02T00:00:00.000Z').getTime()
+        vi.setSystemTime(startMs)
+        try {
+            const firstStatus = await cachedApp.auth.api.getUserConsentStatus({ body: { userId: user1.id } })
+            expect(firstStatus.documents[0]).toMatchObject({
+                document: 'terms',
+                version: '2.0',
+                required: true,
+                revocable: true,
+                revision: null,
+            })
+
+            mode = 'bad-merge'
+            vi.setSystemTime(startMs + 2000)
+            const fallbackStatus = await cachedApp.auth.api.getUserConsentStatus({ body: { userId: user1.id } })
+            expect(fallbackStatus.documents[0]?.version).toBe('2.0')
+
+            mode = 'throw'
+            vi.setSystemTime(startMs + 2500)
+            const stillLkg = await cachedApp.auth.api.getUserConsentStatus({ body: { userId: user1.id } })
+            expect(stillLkg.documents[0]?.version).toBe('2.0')
+        } finally {
+            vi.useRealTimers()
+        }
+
+        // Corrupt SQLite consentRelease rows (enforceAt < effectiveAt and invalid JSON revisions) fail closed with 503
+        const relApp1 = await setupConsent({
+            documents: { terms: { version: '1.0' } },
+            releases: { enabled: true },
+        })
+        cleanups.push(relApp1.close)
+        const u2 = await relApp1.createUserSession('corrupt-date-order')
+        relApp1.database
+            .prepare(
+                'INSERT INTO consentRelease (id, document, version, revision, revisions, effectiveAt, enforceAt, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            )
+            .run(
+                'bad-date-row',
+                'terms',
+                '2.0',
+                'rev-2',
+                null,
+                '2026-06-02T00:00:00.000Z',
+                '2026-06-01T00:00:00.000Z',
+                '2026-06-01T00:00:00.000Z',
+            )
+        await expect(relApp1.auth.api.getUserConsentStatus({ body: { userId: u2.id } })).rejects.toMatchObject({
+            statusCode: 503,
+            body: { code: 'CONSENT_SOURCE_UNAVAILABLE' },
+        })
+
+        const relApp2 = await setupConsent({
+            documents: { terms: { version: '1.0' } },
+            releases: { enabled: true },
+        })
+        cleanups.push(relApp2.close)
+        const u3 = await relApp2.createUserSession('corrupt-json')
+        relApp2.database
+            .prepare(
+                'INSERT INTO consentRelease (id, document, version, revision, revisions, effectiveAt, enforceAt, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            )
+            .run(
+                'bad-json-row',
+                'terms',
+                '2.0',
+                null,
+                '{"en":123}',
+                '2026-06-01T00:00:00.000Z',
+                '2026-06-01T00:00:00.000Z',
+                '2026-06-01T00:00:00.000Z',
+            )
+        await expect(relApp2.auth.api.getUserConsentStatus({ body: { userId: u3.id } })).rejects.toMatchObject({
+            statusCode: 503,
+            body: { code: 'CONSENT_SOURCE_UNAVAILABLE' },
+        })
+    })
 })

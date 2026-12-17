@@ -624,6 +624,7 @@ export interface NormalizedConsentDocument<TContext = undefined> {
     version: string | null
     required: boolean
     revocable: boolean
+    explicitRevocable?: boolean | undefined
     allowLegacy?: boolean | undefined
     revision: string | null
     revisions: Readonly<Record<string, string>> | null
