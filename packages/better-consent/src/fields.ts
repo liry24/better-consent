@@ -190,6 +190,7 @@ export function validateAndWrapCustomFields<TContext>(
     rawFields: ConsentFields<TContext> | undefined,
     baseFields: Record<string, DBFieldAttribute>,
     label: string,
+    allowResolve = true,
 ): { logical: ConsentFields<TContext>; schemaFields: Record<string, DBFieldAttribute> } {
     const logical: ConsentFields<TContext> = {}
     const schemaFields: Record<string, DBFieldAttribute> = {}
@@ -236,6 +237,9 @@ export function validateAndWrapCustomFields<TContext>(
             throw new Error(`Conflicting ${label} input validators on field: ${key}`)
         }
         if (rawField.resolve !== undefined) {
+            if (!allowResolve) {
+                throw new Error(`${label} fields do not support resolve: ${key}`)
+            }
             if (typeof rawField.resolve !== 'function') {
                 throw new Error(`Invalid resolve handler on ${label} field: ${key}`)
             }

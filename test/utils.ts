@@ -7,10 +7,9 @@ import { testUtils } from 'better-auth/plugins'
 
 import { consent } from '../packages/better-consent/src/index'
 import type {
-    ConsentFields,
     ConsentFieldsConstraint,
     ConsentOptions,
-    ConsentReleasesOptions,
+    ConsentReleaseFields,
     ConsentSchemaOptions,
 } from '../packages/better-consent/src/index'
 
@@ -18,11 +17,11 @@ export async function setupConsent<
     const TDoc extends string,
     TContext = undefined,
     const F extends ConsentFieldsConstraint = {},
-    const RF extends ConsentFields = {},
+    const RF extends ConsentReleaseFields = {},
     const TSchema extends ConsentSchemaOptions | undefined = undefined,
-    const TReleases extends ConsentReleasesOptions<RF> | undefined = undefined,
+    const TReleasesEnabled extends boolean = false,
 >(
-    options: ConsentOptions<TDoc, TContext, F, RF, TSchema, TReleases>,
+    options: ConsentOptions<TDoc, TContext, F, RF, TSchema, TReleasesEnabled>,
     extra?: {
         filename?: string | undefined
         advanced?: BetterAuthOptions['advanced'] | undefined

@@ -274,6 +274,64 @@ async function soundnessChecks() {
         resolveCache: { ttlMs: 1000, key: ({ context }) => context.region },
     })
 
+    // releases.fields must reject resolve at compile time while preserving transform inference (#16)
+    consent({
+        documents: { terms: { version: '1' } },
+        releases: {
+            enabled: true,
+            fields: {
+                computed: {
+                    type: 'string',
+                    input: false,
+                    // @ts-expect-error -- release fields do not support per-user resolve()
+                    resolve: () => 'bad',
+                },
+            },
+        },
+    })
+    const releaseFieldAuth = betterAuth({
+        plugins: [
+            consent({
+                documents: { terms: { version: '1' } },
+                releases: {
+                    enabled: true,
+                    fields: {
+                        note: {
+                            type: 'string',
+                            transform: {
+                                input: (val) => (typeof val === 'string' ? val : ''),
+                                output: (val) => (typeof val === 'string' ? val.length : 0),
+                            },
+                        },
+                    },
+                },
+            }),
+        ],
+    })
+    const publishedRelease = await releaseFieldAuth.api.publishConsentRelease({
+        body: {
+            document: 'terms',
+            version: '1.0',
+            effectiveAt: new Date(),
+            fields: { note: 'hello' },
+        },
+    })
+    assertType<Equal<IsAny<typeof publishedRelease.release.note>, false>>()
+    assertType<Equal<typeof publishedRelease.release.note, number>>()
+    const listedReleases = await releaseFieldAuth.api.listConsentReleases({ body: {} })
+    assertType<Equal<typeof listedReleases.hasMore, boolean>>()
+
+    const disabledReleasesAuth = betterAuth({
+        plugins: [
+            consent({
+                documents: { terms: { version: '1' } },
+                releases: { enabled: false },
+            }),
+        ],
+    })
+    // @ts-expect-error -- publishConsentRelease endpoint must not be exposed when releases.enabled is false
+    void disabledReleasesAuth.api.publishConsentRelease
+
     // Custom field input/output edge cases (#13)
     const inferredFieldAuth = betterAuth({
         plugins: [

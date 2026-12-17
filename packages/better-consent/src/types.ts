@@ -246,6 +246,13 @@ export type StoredConsentReleaseRecord = {
 
 export type ConsentFields<TContext = undefined> = Record<string, ConsentField<TContext>>
 
+export type ConsentReleaseField = DBFieldAttribute & {
+    validate?: StandardSchemaV1 | undefined
+    resolve?: never
+}
+
+export type ConsentReleaseFields = Record<string, ConsentReleaseField>
+
 export type ConsentDocumentConstraint = {
     version?: string | undefined
     required?: boolean | undefined
@@ -410,9 +417,9 @@ export interface ConsentSignupOptions {
     field?: string | undefined
 }
 
-export interface ConsentReleasesOptions<RF extends ConsentFields = {}> {
-    enabled: boolean
-    fields?: RF | undefined
+export interface ConsentReleasesOptions<RF extends ConsentReleaseFields = {}, TEnabled extends boolean = boolean> {
+    enabled: TEnabled
+    fields?: (RF & { [K in keyof NoInfer<RF>]: ConsentReleaseField }) | undefined
 }
 
 export interface ConsentBaseFieldOverride {
@@ -577,14 +584,14 @@ export type ConsentOptions<
     TDoc extends string = string,
     TContext = undefined,
     F extends ConsentFieldsConstraint = {},
-    RF extends ConsentFields = {},
+    RF extends ConsentReleaseFields = {},
     TSchema extends ConsentSchemaOptions | undefined = undefined,
-    TReleases extends ConsentReleasesOptions<RF> | undefined = undefined,
+    TReleasesEnabled extends boolean = boolean,
 > = {
     documents: Record<TDoc, ConsentDocumentConfig<NoInfer<TContext>>>
     context?: ((input: ConsentContextInput) => TContext | Promise<TContext>) | undefined
     fields?: (F & { [K in keyof NoInfer<F>]: ConsentField<NoInfer<TContext>> }) | undefined
-    releases?: (TReleases & ConsentReleasesOptions<RF>) | undefined
+    releases?: ConsentReleasesOptions<RF, TReleasesEnabled> | undefined
     resolve?:
         | ((input: {
               context: NoInfer<TContext>
@@ -745,14 +752,7 @@ export interface ListConsentReleasesResult<
 }
 
 export type ConsentRuntimeOptions = Omit<
-    ConsentOptions<
-        string,
-        unknown,
-        ConsentFields<unknown>,
-        ConsentFields,
-        ConsentSchemaOptions | undefined,
-        ConsentReleasesOptions | undefined
-    >,
+    ConsentOptions<string, unknown, ConsentFields<unknown>, ConsentReleaseFields, ConsentSchemaOptions | undefined>,
     'hooks' | 'resolveCache'
 > & {
     hooks?: ConsentHooks<string, unknown, ConsentFields<unknown>, string | null> | undefined

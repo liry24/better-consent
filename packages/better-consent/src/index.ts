@@ -15,7 +15,7 @@ import type {
     ConsentFields,
     ConsentFieldsConstraint,
     ConsentOptions,
-    ConsentReleasesOptions,
+    ConsentReleaseFields,
     ConsentRevokeBody,
     ConsentRevokeResult,
     ConsentRuntimeOptions,
@@ -72,6 +72,8 @@ export type {
     ConsentMutationBeforeContext,
     ConsentOptions,
     ConsentRecord,
+    ConsentReleaseField,
+    ConsentReleaseFields,
     ConsentReleaseRecord,
     ConsentReleasesOptions,
     ConsentResolveCacheOptions,
@@ -236,10 +238,10 @@ export function consent<
     const TDoc extends string,
     TContext = undefined,
     const F extends ConsentFieldsConstraint = {},
-    const RF extends ConsentFields = {},
+    const RF extends ConsentReleaseFields = {},
     const TSchema extends ConsentSchemaOptions | undefined = undefined,
-    const TReleases extends ConsentReleasesOptions<RF> | undefined = undefined,
->(options: ConsentOptions<TDoc, TContext, F, RF, TSchema, TReleases>) {
+    const TReleasesEnabled extends boolean = false,
+>(options: ConsentOptions<TDoc, TContext, F, RF, TSchema, TReleasesEnabled>) {
     type TUserId = ConsentUserIdType<TSchema>
 
     const runtimeOptions = options as unknown as ConsentRuntimeOptions
@@ -454,7 +456,7 @@ export function consent<
         ),
     }
 
-    type Endpoints = typeof baseEndpoints & (TReleases extends { enabled: true } ? typeof releaseEndpoints : {})
+    type Endpoints = typeof baseEndpoints & ([TReleasesEnabled] extends [true] ? typeof releaseEndpoints : {})
 
     const beforeHooks = [
         ...(enforceHook ? [enforceHook] : []),

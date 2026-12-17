@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ConsentContextInput } from '../../packages/better-consent/src/index'
+import { publishConsentRelease } from '../../packages/better-consent/src/releases'
 import { setupConsent } from '../utils'
 
 const cleanups: (() => void)[] = []
@@ -226,5 +227,140 @@ describe('releases, resolveCache, fail-closed errors & jurisdiction context', ()
             statusCode: 503,
             body: { code: 'CONSENT_POLICY_UNCONFIGURED' },
         })
+    })
+
+    it('canonicalizes transform, date, json, and array release fields on republish and blocks effectiveAt TOCTOU updates on SQLite', async () => {
+        const app = await setupConsent({
+            documents: { terms: { version: '0.9.0' } },
+            releases: {
+                enabled: true,
+                fields: {
+                    note: {
+                        type: 'string',
+                        transform: {
+                            input: (val) => `stored:${typeof val === 'string' ? val : ''}`,
+                            output: (val) =>
+                                typeof val === 'string' && val.startsWith('stored:') ? val.slice(7) : val,
+                        },
+                    },
+                    announcedAt: { type: 'date' },
+                    tags: { type: 'string[]' },
+                    meta: { type: 'json' },
+                },
+            },
+        })
+        cleanups.push(app.close)
+
+        const now = new Date()
+        const past = new Date(now.getTime() - 60_000)
+        const announcedAt = new Date('2026-01-15T12:00:00.000Z')
+        const fieldsPayload = {
+            note: 'release notes',
+            announcedAt,
+            tags: ['legal', 'gdpr'],
+            meta: { publishedAt: '2026-01-15T12:00:00.000Z', major: true },
+        }
+
+        const first = await app.auth.api.publishConsentRelease({
+            body: {
+                document: 'terms',
+                version: '1.0.0',
+                revision: 'rev-1',
+                effectiveAt: past,
+                fields: fieldsPayload,
+            },
+        })
+        expect(first.created).toBe(true)
+        expect(first.release.note).toBe('release notes')
+
+        // Idempotent republish with custom transform/date/json/array columns must succeed without false 409
+        const second = await app.auth.api.publishConsentRelease({
+            body: {
+                document: 'terms',
+                version: '1.0.0',
+                revision: 'rev-1',
+                effectiveAt: past,
+                fields: fieldsPayload,
+            },
+        })
+        expect(second).toMatchObject({
+            created: false,
+            updated: false,
+            release: {
+                version: '1.0.0',
+                note: 'release notes',
+                tags: ['legal', 'gdpr'],
+                meta: { publishedAt: '2026-01-15T12:00:00.000Z', major: true },
+            },
+        })
+
+        // Schedule a future release, then simulate its effectiveAt becoming <= now right before adapter.update runs
+        const future = new Date(now.getTime() + 60_000)
+        await app.auth.api.publishConsentRelease({
+            body: {
+                document: 'terms',
+                version: '2.0.0',
+                revision: 'v2-draft',
+                effectiveAt: future,
+                fields: fieldsPayload,
+            },
+        })
+        const authCtx = await app.auth.$context
+        const realAdapter = authCtx.adapter as unknown as Parameters<typeof publishConsentRelease>[0]
+        const racedAdapter: Parameters<typeof publishConsentRelease>[0] = {
+            ...realAdapter,
+            update: async (params) => {
+                await realAdapter.update({
+                    model: 'consentRelease',
+                    where: [{ field: 'version', value: '2.0.0' }],
+                    update: { effectiveAt: past },
+                })
+                return realAdapter.update(params)
+            },
+        }
+        await expect(
+            publishConsentRelease(
+                racedAdapter,
+                new Set(['terms']),
+                {
+                    note: {
+                        type: 'string',
+                        transform: {
+                            input: (val) => `stored:${typeof val === 'string' ? val : ''}`,
+                            output: (val) =>
+                                typeof val === 'string' && val.startsWith('stored:') ? val.slice(7) : val,
+                        },
+                    },
+                    announcedAt: { type: 'date' },
+                    tags: { type: 'string[]' },
+                    meta: { type: 'json' },
+                },
+                {
+                    document: 'terms',
+                    version: '2.0.0',
+                    revision: 'v2-tampered',
+                    effectiveAt: future,
+                    fields: fieldsPayload,
+                },
+                now,
+            ),
+        ).rejects.toMatchObject({ statusCode: 409, body: { code: 'CONSENT_RELEASE_IMMUTABLE' } })
+
+        const afterRace = await app.auth.api.listConsentReleases({ body: { document: 'terms' } })
+        expect(afterRace.releases.find((r) => r.version === '2.0.0')?.revision).toBe('v2-draft')
+    })
+
+    it('rejects resolve inside releases.fields at startup', async () => {
+        await expect(
+            setupConsent({
+                documents: { terms: { version: '1.0' } },
+                releases: {
+                    enabled: true,
+                    fields: {
+                        computed: { type: 'string', input: false, resolve: () => 'x' } as never,
+                    },
+                },
+            }),
+        ).rejects.toThrow(/do not support resolve/u)
     })
 })

@@ -232,6 +232,8 @@ function modelReleases(h: ReleaseHistory): readonly Entry[] {
                         statusCode: 400,
                         code: 'CONSENT_UNKNOWN_DOCUMENT',
                         message: `Unknown consent document: ${step.doc}`,
+                        findOneCalls: 0,
+                        updateCalls: 0,
                     },
                 ])
                 continue
@@ -246,6 +248,8 @@ function modelReleases(h: ReleaseHistory): readonly Entry[] {
                         statusCode: 400,
                         code: 'CONSENT_INVALID_RELEASE',
                         message: 'Consent release cannot define both revision and revisions',
+                        findOneCalls: 0,
+                        updateCalls: 0,
                     },
                 ])
                 continue
@@ -259,6 +263,8 @@ function modelReleases(h: ReleaseHistory): readonly Entry[] {
                         statusCode: 400,
                         code: 'CONSENT_INVALID_RELEASE',
                         message: 'enforceAt cannot precede effectiveAt',
+                        findOneCalls: 0,
+                        updateCalls: 0,
                     },
                 ])
                 continue
@@ -287,6 +293,8 @@ function modelReleases(h: ReleaseHistory): readonly Entry[] {
                                 enforceAtMs: existing.enforceAtMs,
                                 createdAtMs: h.nowMs,
                             },
+                            findOneCalls: 1,
+                            updateCalls: 0,
                         },
                     ])
                 } else if (existing.effectiveAtMs <= h.nowMs) {
@@ -297,6 +305,8 @@ function modelReleases(h: ReleaseHistory): readonly Entry[] {
                             statusCode: 409,
                             code: 'CONSENT_RELEASE_IMMUTABLE',
                             message: `Release (${step.doc}, ${step.version}) is already effective and cannot be modified`,
+                            findOneCalls: 1,
+                            updateCalls: 0,
                         },
                     ])
                 } else {
@@ -322,6 +332,8 @@ function modelReleases(h: ReleaseHistory): readonly Entry[] {
                                 enforceAtMs: enf,
                                 createdAtMs: h.nowMs,
                             },
+                            findOneCalls: 1,
+                            updateCalls: 1,
                         },
                     ])
                 }
@@ -354,6 +366,8 @@ function modelReleases(h: ReleaseHistory): readonly Entry[] {
                             enforceAtMs: enf,
                             createdAtMs: h.nowMs,
                         },
+                        findOneCalls: raced ? 2 : 1,
+                        updateCalls: 0,
                     },
                 ])
             }
@@ -624,9 +638,22 @@ oracleProperty<ReleaseHistory, readonly Entry[]>({
                     step.injectRace &&
                     !db.snapshot('consentRelease').some((r) => r.document === step.doc && r.version === step.version)
                 const revs = step.useMap ? { en: `en-${step.version}`, ja: `ja-${step.version}` } : null
+                let findOneCalls = 0
+                let updateCalls = 0
+                const stepAdapter: DBAdapter = {
+                    ...db.adapter,
+                    findOne: async (params) => {
+                        findOneCalls++
+                        return db.adapter.findOne(params)
+                    },
+                    update: async (params) => {
+                        updateCalls++
+                        return db.adapter.update(params)
+                    },
+                }
                 const res = await settledDetailed(async () => {
                     const pub = await mods.releases.publishConsentRelease(
-                        db.adapter,
+                        stepAdapter,
                         docSet,
                         {},
                         {
@@ -653,7 +680,7 @@ oracleProperty<ReleaseHistory, readonly Entry[]>({
                     }
                 })
                 injectRaceNow = false
-                observe(`step[${i}]`, res)
+                observe(`step[${i}]`, { ...res, findOneCalls, updateCalls })
             } else if (step.kind === 'list') {
                 const res = await settledDetailed(async () => {
                     const page = await mods.releases.listConsentReleases(
@@ -735,8 +762,13 @@ type UniqueRaceKind =
     | 'plain-dup-msg'
     | 'missing-race-row'
     | 'future-update-null'
+    | 'future-update-toctou-lt'
+    | 'future-update-toctou-eq'
+    | 'future-update-null-matched'
+    | 'future-update-null-deleted'
 type FieldMatchKind =
     | 'create-and-idempotent'
+    | 'canonical-serialized-match'
     | 'diff-note'
     | 'diff-date'
     | 'diff-omitted-date'
@@ -819,6 +851,10 @@ const releaseBoundaryArb: fc.Arbitrary<ReleaseBoundaryHistory> = weighted(
                 'plain-dup-msg',
                 'missing-race-row',
                 'future-update-null',
+                'future-update-toctou-lt',
+                'future-update-toctou-eq',
+                'future-update-null-matched',
+                'future-update-null-deleted',
             ),
         }),
     ],
@@ -842,6 +878,7 @@ const releaseBoundaryArb: fc.Arbitrary<ReleaseBoundaryHistory> = weighted(
                 'diff-missing-own-key',
                 'diff-nested-val',
                 'future-update-persisted',
+                'canonical-serialized-match',
                 'seeded-null-undef',
             ),
         }),
@@ -913,14 +950,18 @@ function modelUniqueRace(kind: UniqueRaceKind): Record<string, unknown> {
           ? { threw: 'Error', message: 'w0' }
           : kind === 'raw-string'
             ? { threw: 'string', message: 'raw-str-err' }
-            : kind === 'future-update-null'
+            : kind === 'future-update-null' || kind === 'future-update-null-deleted'
               ? {
                     threw: 'APIError',
                     statusCode: 500,
                     code: 'CONSENT_RELEASE_FAILED',
                     message: 'Failed to update scheduled consent release',
                 }
-              : { threw: 'object', message: '[object Object]' }
+              : kind === 'future-update-null-matched'
+                ? { returned: { created: false, updated: true, revision: 'r2' } }
+                : kind === 'future-update-toctou-lt' || kind === 'future-update-toctou-eq'
+                  ? { ...immutableRelease409('v-fut-toctou'), preservedRevision: 'r1' }
+                  : { threw: 'object', message: '[object Object]' }
     return {
         res,
         isNullFalse: { returned: false },
@@ -956,6 +997,14 @@ function modelCustomFieldMatch(kind: FieldMatchKind): Record<string, unknown> {
             effectiveAtMs: 9000,
             enforceAtMs: 9500,
             note: 'final',
+        }
+    }
+    if (kind === 'canonical-serialized-match') {
+        return {
+            matched: { created: false, updated: false },
+            badDateOutcome: immutableRelease409('v-canonical-bad-date'),
+            badJsonOutcome: immutableRelease409('v-canonical-json'),
+            badStrNumOutcome: immutableRelease409('v-canonical-str-num'),
         }
     }
     if (kind === 'seeded-null-undef') {
@@ -1068,11 +1117,18 @@ function reachReleaseBoundary(h: ReleaseBoundaryHistory): readonly ReleaseBounda
         return [res.threw ? 'publish-validation-error' : 'publish-validation-ok']
     }
     if (h.op === 'unique-race') {
+        if (h.raceKind === 'future-update-null-matched') return ['future-update-persisted']
         const res = modelUniqueRace(h.raceKind).res as { threw?: string }
         return [res.threw ? 'unique-race-rejected' : 'unique-race-recovered']
     }
     if (h.op === 'custom-field-match') {
-        if (h.kind === 'create-and-idempotent' || h.kind === 'seeded-null-undef') return ['field-match-idempotent']
+        if (
+            h.kind === 'create-and-idempotent' ||
+            h.kind === 'seeded-null-undef' ||
+            h.kind === 'canonical-serialized-match'
+        ) {
+            return ['field-match-idempotent']
+        }
         if (h.kind === 'future-update-persisted') return ['future-update-persisted']
         return ['field-match-conflict']
     }
@@ -1125,6 +1181,34 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                 name: 'field-match-idempotent',
                 enters: ['field-match-idempotent'],
                 build: (): ReleaseBoundaryHistory => ({ op: 'custom-field-match', kind: 'create-and-idempotent' }),
+            },
+            {
+                name: 'field-match-canonical-serialized',
+                enters: ['field-match-idempotent'],
+                build: (): ReleaseBoundaryHistory => ({
+                    op: 'custom-field-match',
+                    kind: 'canonical-serialized-match',
+                }),
+            },
+            {
+                name: 'future-update-toctou-lt',
+                enters: ['unique-race-rejected'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'unique-race', raceKind: 'future-update-toctou-lt' }),
+            },
+            {
+                name: 'future-update-toctou-eq',
+                enters: ['unique-race-rejected'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'unique-race', raceKind: 'future-update-toctou-eq' }),
+            },
+            {
+                name: 'future-update-null-matched',
+                enters: ['future-update-persisted'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'unique-race', raceKind: 'future-update-null-matched' }),
+            },
+            {
+                name: 'future-update-null-deleted',
+                enters: ['unique-race-rejected'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'unique-race', raceKind: 'future-update-null-deleted' }),
             },
             {
                 name: 'field-match-conflict',
@@ -1341,7 +1425,7 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
             const db = createMemoryDb({ enforceReleaseUnique: true })
             let nextRaceErr: unknown
             let preinsertRaced = true
-            let returnNullUpdate = false
+            let updateMode: 'normal' | 'null' | 'matched' | 'deleted' | 'toctou-lt' | 'toctou-eq' = 'normal'
             const customDb: DBAdapter = {
                 ...db.adapter,
                 create: async (params) => {
@@ -1354,9 +1438,32 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                     return db.adapter.create(params)
                 },
                 update: async (params) => {
-                    if (returnNullUpdate) {
-                        returnNullUpdate = false
+                    if (updateMode === 'null') {
+                        updateMode = 'normal'
                         return null
+                    }
+                    if (updateMode === 'matched') {
+                        updateMode = 'normal'
+                        await db.adapter.update(params)
+                        return null
+                    }
+                    if (updateMode === 'deleted') {
+                        updateMode = 'normal'
+                        await db.adapter.deleteMany({
+                            model: 'consentRelease',
+                            where: [{ field: 'document', value: 'terms' }],
+                        })
+                        return null
+                    }
+                    if (updateMode === 'toctou-lt' || updateMode === 'toctou-eq') {
+                        const targetMs = updateMode === 'toctou-lt' ? 4999 : 5000
+                        updateMode = 'normal'
+                        await db.adapter.update({
+                            model: 'consentRelease',
+                            where: [{ field: 'document', value: 'terms' }],
+                            update: { effectiveAt: new Date(targetMs) },
+                        })
+                        return db.adapter.update(params)
                     }
                     return db.adapter.update(params)
                 },
@@ -1365,26 +1472,74 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                 cause: { cause: { cause: { cause: { cause: { code: 'P2002' } } } } },
             })
             let res: Awaited<ReturnType<typeof settledDetailed>>
-            if (h.raceKind === 'future-update-null') {
+            if (
+                h.raceKind === 'future-update-null' ||
+                h.raceKind === 'future-update-null-matched' ||
+                h.raceKind === 'future-update-null-deleted' ||
+                h.raceKind === 'future-update-toctou-lt' ||
+                h.raceKind === 'future-update-toctou-eq'
+            ) {
+                db.seedRow('consentRelease', {
+                    id: 'seed-0',
+                    document: 'privacy',
+                    version: 'v0',
+                    revision: 'other',
+                    revisions: null,
+                    effectiveAt: new Date(1000),
+                    enforceAt: new Date(1000),
+                    createdAt: new Date(100),
+                })
+                const version =
+                    h.raceKind === 'future-update-toctou-lt' || h.raceKind === 'future-update-toctou-eq'
+                        ? 'v-fut-toctou'
+                        : 'v-fut-null'
                 await publishConsentRelease(
                     customDb,
                     docSet,
                     {},
-                    { document: 'terms', version: 'v-fut-null', revision: 'r1', effectiveAt: new Date(8000) },
+                    { document: 'terms', version, revision: 'r1', effectiveAt: new Date(8000) },
                     now,
                 )
-                returnNullUpdate = true
-                res = await settledDetailed(() =>
-                    publishConsentRelease(
+                updateMode =
+                    h.raceKind === 'future-update-null'
+                        ? 'null'
+                        : h.raceKind === 'future-update-null-matched'
+                          ? 'matched'
+                          : h.raceKind === 'future-update-null-deleted'
+                            ? 'deleted'
+                            : h.raceKind === 'future-update-toctou-lt'
+                              ? 'toctou-lt'
+                              : 'toctou-eq'
+                res = await settledDetailed(async () => {
+                    const out = await publishConsentRelease(
                         customDb,
                         docSet,
                         {},
-                        { document: 'terms', version: 'v-fut-null', revision: 'r2', effectiveAt: new Date(8000) },
+                        { document: 'terms', version, revision: 'r2', effectiveAt: new Date(8000) },
                         now,
-                    ),
-                )
+                    )
+                    return { created: out.created, updated: out.updated, revision: out.release.revision }
+                })
+                let outRes: Record<string, unknown> = { ...res }
+                if (h.raceKind === 'future-update-toctou-lt' || h.raceKind === 'future-update-toctou-eq') {
+                    const stored = db.snapshot('consentRelease').find((r) => r.version === version) as
+                        | { revision?: unknown }
+                        | undefined
+                    outRes = { ...outRes, preservedRevision: stored?.revision ?? null }
+                }
+                res = outRes as typeof res
             } else {
-                const errMap: Record<Exclude<UniqueRaceKind, 'future-update-null'>, { err: unknown; seed: boolean }> = {
+                const errMap: Record<
+                    Exclude<
+                        UniqueRaceKind,
+                        | 'future-update-null'
+                        | 'future-update-null-matched'
+                        | 'future-update-null-deleted'
+                        | 'future-update-toctou-lt'
+                        | 'future-update-toctou-eq'
+                    >,
+                    { err: unknown; seed: boolean }
+                > = {
                     'code-non-error': {
                         err: { code: 'SQLITE_CONSTRAINT_UNIQUE', message: 'plain constraint fail' },
                         seed: true,
@@ -1484,6 +1639,142 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                         effectiveAtMs: relRead.effectiveAt.getTime(),
                         enforceAtMs: relRead.enforceAt.getTime(),
                         note: Reflect.get(relRead, 'note'),
+                    })
+                    return
+                }
+                if (h.kind === 'canonical-serialized-match') {
+                    const canonFields: ConsentFields = {
+                        publishedAt: { type: 'date', required: false },
+                        tags: { type: 'string[]', required: false },
+                        scores: { type: 'number[]', required: false },
+                        meta: { type: 'json', required: false },
+                        note: {
+                            type: 'string',
+                            required: false,
+                            transform: {
+                                input: (v) => `enc:${typeof v === 'string' ? v : ''}`,
+                                output: (v) => (typeof v === 'string' && v.startsWith('enc:') ? v.slice(4) : v),
+                            },
+                        },
+                        optNull: { type: 'string', required: false },
+                    }
+                    const canonDb = createMemoryDb({ enforceReleaseUnique: true })
+                    canonDb.seedRow('consentRelease', {
+                        id: 'can-1',
+                        document: 'terms',
+                        version: 'v-canonical',
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(1000),
+                        enforceAt: new Date(1000),
+                        createdAt: new Date(100),
+                        publishedAt: '2026-01-01T00:00:00.000Z',
+                        tags: '["a","b"]',
+                        scores: '[1,2]',
+                        meta: '{"k":1}',
+                        note: 'enc:secret',
+                        optNull: undefined,
+                    })
+                    canonDb.seedRow('consentRelease', {
+                        id: 'can-2',
+                        document: 'terms',
+                        version: 'v-canonical-json',
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(1000),
+                        enforceAt: new Date(1000),
+                        createdAt: new Date(100),
+                        meta: '{not-valid-json',
+                    })
+                    const matched = await publishConsentRelease(
+                        canonDb.adapter,
+                        docSet,
+                        canonFields,
+                        {
+                            document: 'terms',
+                            version: 'v-canonical',
+                            effectiveAt: new Date(1000),
+                            fields: {
+                                publishedAt: new Date('2026-01-01T00:00:00.000Z'),
+                                tags: ['a', 'b'],
+                                scores: [1, 2],
+                                meta: { k: 1 },
+                                note: 'secret',
+                                optNull: null,
+                            },
+                        },
+                        now,
+                    )
+                    canonDb.seedRow('consentRelease', {
+                        id: 'can-3',
+                        document: 'terms',
+                        version: 'v-canonical-bad-date',
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(1000),
+                        enforceAt: new Date(1000),
+                        createdAt: new Date(100),
+                        publishedAt: 'not-a-date',
+                    })
+                    canonDb.seedRow('consentRelease', {
+                        id: 'can-4',
+                        document: 'terms',
+                        version: 'v-canonical-str-num',
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(1000),
+                        enforceAt: new Date(1000),
+                        createdAt: new Date(100),
+                        numStr: 123,
+                    })
+                    const badDateOutcome = await settledDetailed(async () => {
+                        const out = await publishConsentRelease(
+                            canonDb.adapter,
+                            docSet,
+                            { publishedAt: { type: 'date', required: false } },
+                            {
+                                document: 'terms',
+                                version: 'v-canonical-bad-date',
+                                effectiveAt: new Date(1000),
+                            },
+                            now,
+                        )
+                        return { created: out.created, updated: out.updated }
+                    })
+                    const badJsonOutcome = await settledDetailed(async () => {
+                        const out = await publishConsentRelease(
+                            canonDb.adapter,
+                            docSet,
+                            { meta: { type: 'json', required: false } },
+                            {
+                                document: 'terms',
+                                version: 'v-canonical-json',
+                                effectiveAt: new Date(1000),
+                            },
+                            now,
+                        )
+                        return { created: out.created, updated: out.updated }
+                    })
+                    const badStrNumOutcome = await settledDetailed(async () => {
+                        const out = await publishConsentRelease(
+                            canonDb.adapter,
+                            docSet,
+                            { numStr: { type: 'string', required: false } },
+                            {
+                                document: 'terms',
+                                version: 'v-canonical-str-num',
+                                effectiveAt: new Date(1000),
+                                fields: { numStr: '123' },
+                            },
+                            now,
+                        )
+                        return { created: out.created, updated: out.updated }
+                    })
+                    observe('boundary', {
+                        matched: { created: matched.created, updated: matched.updated },
+                        badDateOutcome,
+                        badJsonOutcome,
+                        badStrNumOutcome,
                     })
                     return
                 }
@@ -1594,7 +1885,13 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                     return
                 }
                 const mutFieldsMap: Record<
-                    Exclude<FieldMatchKind, 'create-and-idempotent' | 'future-update-persisted' | 'seeded-null-undef'>,
+                    Exclude<
+                        FieldMatchKind,
+                        | 'create-and-idempotent'
+                        | 'future-update-persisted'
+                        | 'canonical-serialized-match'
+                        | 'seeded-null-undef'
+                    >,
                     Record<string, unknown>
                 > = {
                     'diff-note': { ...baseFields, note: 'n2' },

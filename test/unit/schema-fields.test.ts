@@ -208,6 +208,18 @@ describe('schema configuration & userReference', () => {
         expect(() =>
             buildConsentConfig(
                 runtimeOpts({
+                    releases: {
+                        enabled: true,
+                        fields: {
+                            computed: { type: 'string', input: false, resolve: () => 'x' } as never,
+                        },
+                    },
+                }),
+            ),
+        ).toThrow(/do not support resolve/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
                     documents: { terms: { version: '1', allowLegacy: 'yes' as unknown as boolean } },
                 }),
             ),
