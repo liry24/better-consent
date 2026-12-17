@@ -2,7 +2,7 @@ import { createAuthClient } from 'better-auth/client'
 import type { AuthQueryAtom } from 'better-auth/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { consentClient } from '../../packages/better-consent/src/client'
+import { consentClient, hasConsent } from '../../packages/better-consent/src/client'
 import type { ConsentStatus } from '../../packages/better-consent/src/types'
 import { setupConsent } from '../utils'
 
@@ -201,6 +201,65 @@ describe('consentClient Nanostores & session isolation', () => {
         await vi.waitFor(() => {
             expect(statusAtom.get().isPending).toBe(false)
         })
+        expect(statusAtom.get().data).toBeNull()
+        expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
+    })
+
+    it('isolates SSR calls from shared consentStatus atom writes and fallbacks', async () => {
+        vi.unstubAllGlobals()
+        expect(typeof window).toBe('undefined')
+
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '2026-01', path: '/legal/terms', effectiveAt: new Date('2026-01-01T00:00:00.000Z') },
+            },
+        })
+        cleanups.push(app.close)
+
+        const userA = await app.createUserSession('ssr-a')
+        const userB = await app.createUserSession('ssr-b')
+        await app.auth.api.acceptConsent({
+            headers: userA.headers,
+            body: { documents: [{ document: 'terms', version: '2026-01' }] },
+        })
+
+        let statusFetches = 0
+        const customFetchImpl: typeof fetch = async (input, init) => {
+            const request = new Request(input, init)
+            request.headers.set('origin', 'http://localhost:3000')
+            if (new URL(request.url).pathname.endsWith('/consent/status')) statusFetches++
+            return app.auth.handler(request)
+        }
+
+        const client = createAuthClient({
+            baseURL: 'http://localhost:3000',
+            plugins: [consentClient<typeof app.auth>()],
+            fetchOptions: { customFetchImpl, retry: 0 },
+            sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+        })
+        const statusAtom = client.$store.atoms.consentStatus as AuthQueryAtom<ConsentStatus<'terms'>>
+
+        // Calling refetch() on SSR must be a no-op and must not hit the server or populate shared atom state.
+        await client.consent.refetch()
+        expect(statusFetches).toBe(0)
+        expect(statusAtom.get().data).toBeNull()
+        expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
+
+        // Stateless one-shot status() still works with per-request headers and does not contaminate the shared atom.
+        const resA = await client.consent.status({
+            fetchOptions: { headers: { cookie: userA.headers.get('cookie') ?? '' } },
+        })
+        expect(resA.data?.needsConsent).toBe(false)
+        expect(hasConsent(resA.data, 'terms')).toBe(true)
+        expect(client.consent.isExemptPath('/legal/terms', resA.data)).toBe(true)
+        expect(statusAtom.get().data).toBeNull()
+        expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
+
+        const resB = await client.consent.status({
+            fetchOptions: { headers: { cookie: userB.headers.get('cookie') ?? '' } },
+        })
+        expect(resB.data?.needsConsent).toBe(true)
+        expect(hasConsent(resB.data, 'terms')).toBe(false)
         expect(statusAtom.get().data).toBeNull()
         expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
     })
