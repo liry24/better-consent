@@ -285,6 +285,9 @@ describe('schema configuration & userReference', () => {
         expect(() => buildConsentConfig(runtimeOpts({ enforce: { enabled: 'yes' as never } }))).toThrow(
             /enforce\.enabled/u,
         )
+        expect(() =>
+            buildConsentConfig(runtimeOpts({ enforce: { enabled: true, authoritativeSession: 'yes' as never } })),
+        ).toThrow(/enforce\.authoritativeSession/u)
         expect(() => buildConsentConfig(runtimeOpts({ enforce: { enabled: true, paths: ['no-slash'] } }))).toThrow(
             /enforce\.paths/u,
         )

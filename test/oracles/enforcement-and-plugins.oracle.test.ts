@@ -736,10 +736,11 @@ interface PluginAndHookHistory {
     readonly pluginsUndefined: boolean
     readonly pluginOrder: readonly ('consent' | 'bearer' | 'admin' | 'unnamed')[]
     readonly enforceMode: EnforceMode
+    readonly authoritativeSession: boolean
     readonly scenario: RequestScenario
     readonly sessionKind: HookSessionKind
     readonly assertRejects: boolean
-    readonly serialMode: boolean | 'no-options' | 'no-database'
+    readonly serialMode: boolean | 'no-options' | 'no-database' | 'stateful'
 }
 
 const pluginOrderArb = fc.shuffledSubarray(['consent', 'bearer', 'admin', 'unnamed'] as const, {
@@ -751,10 +752,17 @@ const pluginAndHookHistoryArb: fc.Arbitrary<PluginAndHookHistory> = fc.record({
     pluginsUndefined: fc.boolean(),
     pluginOrder: pluginOrderArb,
     enforceMode: fc.constantFrom<EnforceMode>('undefined', 'disabled', 'enabled'),
+    authoritativeSession: fc.boolean(),
     scenario: fc.constantFrom(...REQUEST_SCENARIOS),
     sessionKind: fc.constantFrom<HookSessionKind>('none', 'empty-id', 'valid'),
     assertRejects: fc.boolean(),
-    serialMode: fc.constantFrom<boolean | 'no-options' | 'no-database'>(false, true, 'no-options', 'no-database'),
+    serialMode: fc.constantFrom<boolean | 'no-options' | 'no-database' | 'stateful'>(
+        false,
+        true,
+        'no-options',
+        'no-database',
+        'stateful',
+    ),
 })
 
 function modelExtractRawUrlPathname(url: string): string {
@@ -806,19 +814,23 @@ function modelOrderAndHook(h: PluginAndHookHistory): readonly Entry[] {
         h.scenario.includePaths?.length ? 'pattern' : 'none',
         h.scenario.includePaths?.[0] ? { kind: 'exact', value: h.scenario.includePaths[0] } : null,
     )
-    const hookOutcome =
-        h.sessionKind !== 'valid'
-            ? { returned: null }
-            : h.assertRejects
-              ? { threw: 'APIError', statusCode: 403, code: 'CONSENT_REQUIRED', missingDocuments: ['terms'] }
-              : { returned: null }
+    const crashesAuthoritative = h.authoritativeSession && h.serialMode === 'no-options'
+    const effectiveValid =
+        h.sessionKind === 'valid' && !crashesAuthoritative && !(h.authoritativeSession && h.serialMode === 'stateful')
+    const hookOutcome = crashesAuthoritative
+        ? { threw: 'TypeError' }
+        : !effectiveValid
+          ? { returned: null }
+          : h.assertRejects
+            ? { threw: 'APIError', statusCode: 403, code: 'CONSENT_REQUIRED', missingDocuments: ['terms'] }
+            : { returned: null }
     const entries: Entry[] = [
         ['order', orderOutcome],
         ['hookCreated', { returned: true }],
         ['matched', { returned: matched }],
         ['handler', hookOutcome],
     ]
-    if (h.sessionKind === 'valid') {
+    if (effectiveValid) {
         entries.push([
             'assertInput',
             {
@@ -871,6 +883,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['consent', 'bearer'],
                     enforceMode: 'enabled',
+                    authoritativeSession: false,
                     scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: true,
@@ -884,6 +897,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer', 'consent', 'admin'],
                     enforceMode: 'enabled',
+                    authoritativeSession: false,
                     scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: false,
@@ -897,6 +911,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer'],
                     enforceMode: 'enabled',
+                    authoritativeSession: false,
                     scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'none',
                     assertRejects: true,
@@ -910,6 +925,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: true,
                     pluginOrder: [],
                     enforceMode: 'undefined',
+                    authoritativeSession: false,
                     scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'empty-id',
                     assertRejects: true,
@@ -923,6 +939,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['consent'],
                     enforceMode: 'enabled',
+                    authoritativeSession: false,
                     scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'empty-id',
                     assertRejects: true,
@@ -936,6 +953,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer', 'consent'],
                     enforceMode: 'enabled',
+                    authoritativeSession: false,
                     scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: false,
@@ -949,6 +967,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer', 'consent'],
                     enforceMode: 'enabled',
+                    authoritativeSession: false,
                     scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: false,
@@ -962,10 +981,39 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['consent'],
                     enforceMode: 'disabled',
+                    authoritativeSession: false,
                     scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: true,
                     serialMode: false,
+                }),
+            },
+            {
+                name: 'authoritative-clears-cached-session',
+                enters: ['hook-no-session'],
+                build: () => ({
+                    pluginsUndefined: false,
+                    pluginOrder: ['consent'],
+                    enforceMode: 'enabled',
+                    authoritativeSession: true,
+                    scenario: REQUEST_SCENARIOS[0]!,
+                    sessionKind: 'valid',
+                    assertRejects: true,
+                    serialMode: 'stateful',
+                }),
+            },
+            {
+                name: 'non-authoritative-uses-cached-session',
+                enters: ['hook-blocked'],
+                build: () => ({
+                    pluginsUndefined: false,
+                    pluginOrder: ['consent'],
+                    enforceMode: 'enabled',
+                    authoritativeSession: false,
+                    scenario: REQUEST_SCENARIOS[0]!,
+                    sessionKind: 'valid',
+                    assertRejects: true,
+                    serialMode: 'stateful',
                 }),
             },
             ...REQUEST_SCENARIOS.slice(4).map((scenario) => ({
@@ -975,6 +1023,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer', 'consent'],
                     enforceMode: 'enabled',
+                    authoritativeSession: false,
                     scenario,
                     sessionKind: 'valid',
                     assertRejects: false,
@@ -994,7 +1043,11 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
 
         if (h.enforceMode === 'undefined') states.push('hook-undefined-enforce')
         else if (h.enforceMode === 'disabled') states.push('hook-disabled')
-        else if (h.sessionKind === 'none') states.push('hook-no-session')
+        else if (
+            h.sessionKind === 'none' ||
+            (h.authoritativeSession && (h.serialMode === 'stateful' || h.serialMode === 'no-options'))
+        )
+            states.push('hook-no-session')
         else if (h.sessionKind === 'empty-id') states.push('hook-empty-user-id')
         else if (h.assertRejects) states.push('hook-blocked')
         else states.push('hook-allowed')
@@ -1024,6 +1077,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                 ? undefined
                 : {
                       enabled: h.enforceMode === 'enabled',
+                      ...(h.authoritativeSession ? { authoritativeSession: true } : {}),
                       ...(h.scenario.includePaths ? { paths: h.scenario.includePaths } : {}),
                       ...(h.scenario.excludePaths ? { excludePaths: h.scenario.excludePaths } : {}),
                   }
@@ -1085,6 +1139,9 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                         session: { id: 's_1', userId: '' },
                     }
                   : null
+        const effectiveValid =
+            h.sessionKind === 'valid' &&
+            !(h.authoritativeSession && (h.serialMode === 'stateful' || h.serialMode === 'no-options'))
         const handlerResult = await settled(async () => {
             await createdHook.handler({
                 path: h.scenario.ctxPath,
@@ -1097,17 +1154,19 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                         ? {}
                         : h.serialMode === 'no-database'
                           ? { options: { advanced: {} } }
-                          : { options: h.serialMode ? { advanced: { database: { generateId: 'serial' } } } : {} }),
+                          : h.serialMode === 'stateful'
+                            ? { options: { database: {} } }
+                            : { options: h.serialMode ? { advanced: { database: { generateId: 'serial' } } } : {} }),
                 },
             } as unknown as Parameters<typeof createdHook.handler>[0])
             return null
         })
-        if (h.sessionKind !== 'valid' && asserted) {
+        if (!effectiveValid && asserted) {
             observe('handler', { unexpectedAssert: true })
             return
         }
         observe('handler', handlerResult)
-        if (h.sessionKind === 'valid') {
+        if (effectiveValid) {
             observe('assertInput', capturedInput)
         }
     },

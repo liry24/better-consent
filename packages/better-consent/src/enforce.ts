@@ -1,7 +1,7 @@
 import type { DBAdapter } from '@better-auth/core/db/adapter'
 import { BetterAuthError } from '@better-auth/core/error'
 import type { BetterAuthPlugin } from 'better-auth'
-import { createAuthMiddleware, getSessionFromCtx } from 'better-auth/api'
+import { createAuthMiddleware, getAuthoritativeSessionFromCtx, getSessionFromCtx } from 'better-auth/api'
 
 import type { ConsentEnforceOptions, ConsentSession, ConsentUser } from './types'
 
@@ -197,7 +197,9 @@ export function createEnforceHook(
             return shouldEnforceCandidates(candidates, enforce)
         },
         handler: createAuthMiddleware(async (ctx) => {
-            const session = await getSessionFromCtx(ctx)
+            const session = enforce.authoritativeSession
+                ? await getAuthoritativeSessionFromCtx(ctx)
+                : await getSessionFromCtx(ctx)
             if (!session || !session.user.id) return
             await service.assertConsentForActor(ctx.context.adapter, {
                 userId: session.user.id,

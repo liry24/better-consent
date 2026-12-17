@@ -418,6 +418,12 @@ export function buildConsentConfig(options: ConsentRuntimeOptions) {
             throw new Error('consent() enforce.enabled must be a boolean')
         }
         if (
+            options.enforce.authoritativeSession !== undefined &&
+            typeof options.enforce.authoritativeSession !== 'boolean'
+        ) {
+            throw new Error('consent() enforce.authoritativeSession must be a boolean')
+        }
+        if (
             options.enforce.paths !== undefined &&
             (!Array.isArray(options.enforce.paths) || options.enforce.paths.some((p) => !isValidEnforcePattern(p)))
         ) {

@@ -2255,6 +2255,48 @@ function modelUpgradeRevision(kind: UpgradeRevisionKind): readonly Entry[] {
                     },
                 },
             ],
+            [
+                'bannedUserPolicy',
+                {
+                    returned: {
+                        bannedFalse: { returned: { changed: true } },
+                        bannedPermanent: {
+                            threw: 'APIError',
+                            statusCode: 403,
+                            code: 'CONSENT_USER_BANNED',
+                            message: 'Banned users cannot accept consent documents',
+                        },
+                        bannedNullExpiry: {
+                            threw: 'APIError',
+                            statusCode: 403,
+                            code: 'CONSENT_USER_BANNED',
+                            message: 'Banned users cannot accept consent documents',
+                        },
+                        bannedFutureExpiry: {
+                            threw: 'APIError',
+                            statusCode: 403,
+                            code: 'CONSENT_USER_BANNED',
+                            message: 'Banned users cannot accept consent documents',
+                        },
+                        bannedInvalidExpiry: {
+                            threw: 'APIError',
+                            statusCode: 403,
+                            code: 'CONSENT_USER_BANNED',
+                            message: 'Banned users cannot accept consent documents',
+                        },
+                        bannedNanExpiry: {
+                            threw: 'APIError',
+                            statusCode: 403,
+                            code: 'CONSENT_USER_BANNED',
+                            message: 'Banned users cannot accept consent documents',
+                        },
+                        bannedEqualExpiryDate: { returned: { changed: false } },
+                        bannedPastExpiryString: { returned: { changed: true } },
+                        bannedPastExpiryNumber: { returned: { changed: false } },
+                        revokeAllowedWhileBanned: { returned: { changed: true } },
+                    },
+                },
+            ],
         ]
     }
     return [
@@ -3640,6 +3682,64 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         revCtrl,
                         revNonStr,
                         rev512Ok: await probeRevokeRev('r'.repeat(512)),
+                    },
+                })
+                const banSession = (
+                    banned: boolean,
+                    banExpires?: Date | string | number | null,
+                ): Parameters<typeof svc3.acceptConsent>[2] => ({
+                    ...sess,
+                    user: {
+                        ...sess.user,
+                        banned,
+                        ...(banExpires !== undefined ? { banExpires } : {}),
+                    },
+                })
+                const acceptWithBan = (doc: string, s: Parameters<typeof svc3.acceptConsent>[2]) =>
+                    settledDetailed(async () => {
+                        const out = await svc3.acceptConsent(
+                            db3.adapter,
+                            logger,
+                            s,
+                            new Headers(),
+                            {
+                                documents: [
+                                    {
+                                        document: doc,
+                                        version: 'v1',
+                                        ...(doc === 'docWithRev' ? { revision: 'doc-rev' } : {}),
+                                    },
+                                ],
+                            },
+                            new Date(5000),
+                        )
+                        return { changed: out.changed }
+                    })
+                observe('bannedUserPolicy', {
+                    returned: {
+                        bannedFalse: await acceptWithBan('docNoRev', banSession(false)),
+                        bannedPermanent: await acceptWithBan('docNoRev', banSession(true)),
+                        bannedNullExpiry: await acceptWithBan('docNoRev', banSession(true, null)),
+                        bannedFutureExpiry: await acceptWithBan('docNoRev', banSession(true, new Date(5001))),
+                        bannedInvalidExpiry: await acceptWithBan('docNoRev', banSession(true, 'not-a-date')),
+                        bannedNanExpiry: await acceptWithBan('docNoRev', banSession(true, new Date(Number.NaN))),
+                        bannedEqualExpiryDate: await acceptWithBan('docNoRev', banSession(true, new Date(5000))),
+                        bannedPastExpiryString: await acceptWithBan(
+                            'docWithRev',
+                            banSession(true, new Date(4999).toISOString()),
+                        ),
+                        bannedPastExpiryNumber: await acceptWithBan('docWithRev', banSession(true, 4999)),
+                        revokeAllowedWhileBanned: await settledDetailed(async () => {
+                            const out = await svc3.revokeConsent(
+                                db3.adapter,
+                                logger,
+                                banSession(true),
+                                new Headers(),
+                                { documents: [{ document: 'docNoRev' }] },
+                                new Date(5002),
+                            )
+                            return { changed: out.changed }
+                        }),
                     },
                 })
                 return

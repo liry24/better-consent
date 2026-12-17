@@ -188,7 +188,9 @@ betterAuth({
 
 - `better-consent` verifies plugin order at initialization and throws a `BetterAuthError` if `bearer` is registered after `consent`.
 - Deadlock-prevention routes (`/get-session`, `/sign-out`, `/revoke-session*`, `/delete-user*`, `/delete-anonymous-user`, `/admin/stop-impersonating`, `/sign-in/*`, `/sign-up/*`, `/callback/*`, `/oauth2/*`, `/verify-email`, `/two-factor/*`, `/error`, `/ok`, `/consent/*`) are always exempt from `enforce`.
+- Set `enforce: { enabled: true, authoritativeSession: true }` to bypass Better Auth's `cookieCache` via `getAuthoritativeSessionFromCtx` when user attributes driving `context` / `when` rules can change mid-session (e.g., billing country updates) and must be enforced immediately.
 - Writes from impersonated sessions are rejected with `403 CONSENT_IMPERSONATION_FORBIDDEN` unless `allowImpersonation: true`.
+- Actively banned users (`user.banned === true` with no expiry or future `banExpires`) cannot accept documents (`403 CONSENT_USER_BANNED`), while `POST /consent/revoke` remains permitted to preserve GDPR Art. 7(3) withdrawal rights.
 
 ## Simultaneous Sign-up Consent
 
