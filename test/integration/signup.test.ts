@@ -392,4 +392,68 @@ describe('signup simultaneous consent integration', () => {
         })
         expect(savedRows.records).toHaveLength(1)
     })
+
+    it('isolates requestState across non-APIError throws in password hashing and unifies non-string revision validation', async () => {
+        let throwHasherError = true
+        const app = await setupConsent(
+            {
+                documents: {
+                    terms: { version: '1.0', required: true },
+                    marketing: { version: '1.0', required: false, revocable: true },
+                },
+                signup: { mode: 'require' },
+            },
+            {
+                emailAndPassword: {
+                    enabled: true,
+                    password: {
+                        hash: async (password) => {
+                            if (throwHasherError) throw new Error('non-APIError password hasher crash')
+                            return `plain:${password}`
+                        },
+                        verify: async ({ hash, password }) => hash === `plain:${password}`,
+                    },
+                },
+            },
+        )
+        cleanups.push(app.close)
+
+        // Non-string revision on a hashless document returns 400 CONSENT_INVALID_REVISION (aligned with /consent/accept).
+        const badRevSignup = await app.request('/sign-up/email', {
+            body: {
+                name: 'Rev Type',
+                email: 'revtype@example.com',
+                password: 'password1234',
+                consent: [
+                    { document: 'terms', version: '1.0' },
+                    { document: 'marketing', version: '1.0', revision: 123 },
+                ],
+            },
+        })
+        expect(badRevSignup.status).toBe(400)
+        expect(await badRevSignup.json()).toMatchObject({ code: 'CONSENT_INVALID_REVISION' })
+
+        // Non-APIError skips Better Auth hooks.after; subsequent createUser in the same ALS scope must not inherit state.
+        const authCtx = await app.auth.$context
+        const victim = await runWithRequestState(new WeakMap(), async () => {
+            await expect(
+                app.auth.api.signUpEmail({
+                    body: {
+                        name: 'Crash',
+                        email: 'nonapi-same-email@example.com',
+                        password: 'password1234',
+                        consent: [{ document: 'terms', version: '1.0' }],
+                    } as unknown as NonNullable<Parameters<typeof app.auth.api.signUpEmail>[0]>['body'],
+                }),
+            ).rejects.toThrow('non-APIError password hasher crash')
+
+            throwHasherError = false
+            return authCtx.internalAdapter.createUser(
+                { email: 'nonapi-same-email@example.com', name: 'Created Directly' },
+                { method: 'test' },
+            )
+        })
+        const victimConsents = await app.auth.api.listUserConsents({ body: { userId: victim.id } })
+        expect(victimConsents.records).toHaveLength(0)
+    })
 })

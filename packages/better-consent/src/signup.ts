@@ -1,5 +1,11 @@
 /* oxlint-disable no-await-in-loop -- Prepared signup consent records are appended in deterministic declaration order. */
-import { defineRequestState, getCurrentAdapter, hasRequestState, runWithTransaction } from '@better-auth/core/context'
+import {
+    defineRequestState,
+    getCurrentAdapter,
+    hasRequestState,
+    runWithTransaction,
+    tryGetCurrentAuthEndpointContext,
+} from '@better-auth/core/context'
 import type { DBAdapter } from '@better-auth/core/db/adapter'
 import type { BetterAuthPlugin } from 'better-auth'
 import { APIError, createAuthMiddleware } from 'better-auth/api'
@@ -40,6 +46,8 @@ interface PreparedSignupState {
     now: Date
     expectedEmail: string | null
     expectedPhone: string | null
+    endpointContext: object | null
+    endpointPath: string | null
 }
 
 function matchesPreparedUser(prepared: PreparedSignupState, user: ConsentUser): boolean {
@@ -202,22 +210,7 @@ export function createSignupIntegration(
                         message: `Expected version "${doc.version}" for document "${doc.id}"`,
                     })
                 }
-                const variantArg = rawItem.variant
-                if (variantArg !== undefined && variantArg !== null && typeof variantArg !== 'string') {
-                    throw new APIError('BAD_REQUEST', {
-                        code: 'CONSENT_INVALID_VARIANT',
-                        message: `Invalid consent variant for document "${doc.id}"`,
-                    })
-                }
-                const revisionArg = rawItem.revision
-                if (revisionArg !== undefined && revisionArg !== null && typeof revisionArg !== 'string') {
-                    throw new APIError('CONFLICT', {
-                        code: 'CONSENT_REVISION_MISMATCH',
-                        message: `Revision mismatch for document "${doc.id}"`,
-                    })
-                }
-
-                const { variant, revision } = resolveRevisionAndVariant(doc, variantArg, revisionArg)
+                const { variant, revision } = resolveRevisionAndVariant(doc, rawItem.variant, rawItem.revision)
                 const preparedFields = await prepareFields(
                     config.consentFields,
                     rawItem.fields,
@@ -279,6 +272,7 @@ export function createSignupIntegration(
             const expectedEmail = rawEmail ? rawEmail.toLowerCase() : null
             const expectedPhone = rawPhone || null
 
+            const currentEndpoint = tryGetCurrentAuthEndpointContext()
             await requestState.set({
                 planned,
                 evaluatedDocs,
@@ -287,6 +281,8 @@ export function createSignupIntegration(
                 now,
                 expectedEmail,
                 expectedPhone,
+                endpointContext: currentEndpoint?.context ?? null,
+                endpointPath: currentEndpoint?.path ? normalizeAuthPath(currentEndpoint.path) : null,
             })
         }),
     }
@@ -303,13 +299,23 @@ export function createSignupIntegration(
     const createAfterDatabaseHook = (authContext: {
         adapter: DBAdapter
         logger: Parameters<typeof runAfterHook>[0]
+        options?: { advanced?: { database?: { generateId?: unknown } | undefined } | undefined } | undefined
     }) => {
         return async (user: ConsentUser) => {
             if (!(await hasRequestState())) return
             const prepared = await requestState.get()
             if (!prepared) return
             await requestState.set(null)
-            if (!matchesPreparedUser(prepared, user)) return
+            const currentEndpoint = tryGetCurrentAuthEndpointContext()
+            const currentEndpointContext = currentEndpoint?.context ?? null
+            const currentEndpointPath = currentEndpoint?.path ? normalizeAuthPath(currentEndpoint.path) : null
+            if (
+                currentEndpointContext !== prepared.endpointContext ||
+                currentEndpointPath !== prepared.endpointPath ||
+                !matchesPreparedUser(prepared, user)
+            ) {
+                return
+            }
 
             const insertedRows = await runWithTransaction(authContext.adapter, async () => {
                 const tx = await getCurrentAdapter(authContext.adapter)
@@ -351,6 +357,7 @@ export function createSignupIntegration(
                 toLedgerEvents(insertedRows),
                 prepared.now,
                 legacyAt,
+                { serial: authContext.options?.advanced?.database?.generateId === 'serial' },
             )
             const { records, output } = await tryPresentConsentRecords(config.consentFields, insertedRows)
 
