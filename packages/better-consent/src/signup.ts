@@ -10,7 +10,13 @@ import { DEFAULT_MAX_FIELD_BYTES, isPlainObject, prepareFields } from './fields'
 import { runAfterHook, runBeforeHook } from './lifecycle'
 import type { buildConsentConfig } from './schema'
 import type { createConsentService } from './service'
-import { evaluateConsentStatus, resolveRevisionAndVariant, toLedgerEvents, tryPresentConsentRecords } from './service'
+import {
+    evaluateConsentStatus,
+    resolveLegacyDates,
+    resolveRevisionAndVariant,
+    toLedgerEvents,
+    tryPresentConsentRecords,
+} from './service'
 import type {
     ConsentHookBeforeItem,
     ConsentRuntimeOptions,
@@ -327,11 +333,24 @@ export function createSignupIntegration(
                 return rows
             })
 
+            let legacyAt: Date | null | ReadonlyMap<string, Date | null> = null
+            try {
+                legacyAt = await resolveLegacyDates(options.legacyAcceptedAt, prepared.evaluatedDocs, {
+                    userId: user.id,
+                    user,
+                    session: null,
+                    context: prepared.context,
+                    headers: new Headers(prepared.headers),
+                })
+            } catch (error) {
+                authContext.logger.error('[better-consent] Failed to evaluate legacyAcceptedAt during signup', error)
+            }
+
             const status = evaluateConsentStatus(
                 prepared.evaluatedDocs,
                 toLedgerEvents(insertedRows),
                 prepared.now,
-                null,
+                legacyAt,
             )
             const { records, output } = await tryPresentConsentRecords(config.consentFields, insertedRows)
 

@@ -291,4 +291,105 @@ describe('signup simultaneous consent integration', () => {
         expect((await app.auth.api.listUserConsents({ body: { userId: sameEmailLater.id } })).records).toHaveLength(0)
         expect((await app.auth.api.listUserConsents({ body: { userId: secondVictim.id } })).records).toHaveLength(0)
     })
+
+    it('evaluates legacyAcceptedAt during signup and isolates throwing legacy resolvers from signup completion', async () => {
+        const afterStatuses: {
+            siblingAccepted: boolean
+            siblingLegacy: boolean
+            optionalLegacyAccepted: boolean
+        }[] = []
+        const seenPreSignupIds: (string | null)[] = []
+
+        const legacyCutoffApp = await setupConsent({
+            documents: {
+                terms: { version: '1.0', revision: 't1' },
+                sibling: { version: '1.0', effectiveAt: new Date('2025-01-01T00:00:00.000Z') },
+                optLegacy: {
+                    version: '1.0',
+                    required: false,
+                    allowLegacy: true,
+                    effectiveAt: new Date('2025-01-01T00:00:00.000Z'),
+                },
+            },
+            context: ({ user }) => {
+                seenPreSignupIds.push(user?.id ?? null)
+                return {}
+            },
+            legacyAcceptedAt: ({ session }) => {
+                expect(session).toBeNull()
+                return new Date('2026-01-01T00:00:00.000Z')
+            },
+            signup: { mode: 'accept' },
+            hooks: {
+                accept: {
+                    after: (event) => {
+                        expect(event.session).toBeNull()
+                        const sibling = event.status.documents.find((d) => d.document === 'sibling')
+                        const opt = event.status.documents.find((d) => d.document === 'optLegacy')
+                        afterStatuses.push({
+                            siblingAccepted: sibling?.accepted ?? false,
+                            siblingLegacy: sibling?.legacyAccepted ?? false,
+                            optionalLegacyAccepted: opt?.accepted ?? false,
+                        })
+                    },
+                },
+            },
+        })
+        cleanups.push(legacyCutoffApp.close)
+
+        const okSignup = await legacyCutoffApp.request('/sign-up/email', {
+            body: {
+                name: 'Legacy Signup',
+                email: 'legacy-signup@example.com',
+                password: 'password1234',
+                consent: [{ document: 'terms', version: '1.0', revision: 't1' }],
+            },
+        })
+        expect(okSignup.status).toBe(200)
+        expect(seenPreSignupIds).toEqual([null])
+        expect(afterStatuses).toEqual([
+            {
+                siblingAccepted: true,
+                siblingLegacy: true,
+                optionalLegacyAccepted: true,
+            },
+        ])
+
+        const throwingAfters: boolean[] = []
+        const failingLegacyApp = await setupConsent({
+            documents: {
+                terms: { version: '1.0', revision: 't1' },
+                sibling: { version: '1.0', effectiveAt: new Date('2025-01-01T00:00:00.000Z') },
+            },
+            legacyAcceptedAt: () => {
+                throw new Error('legacy source unavailable')
+            },
+            signup: { mode: 'accept' },
+            hooks: {
+                accept: {
+                    after: (event) => {
+                        const sibling = event.status.documents.find((d) => d.document === 'sibling')
+                        throwingAfters.push(sibling?.legacyAccepted ?? true)
+                    },
+                },
+            },
+        })
+        cleanups.push(failingLegacyApp.close)
+
+        const resilientSignup = await failingLegacyApp.request('/sign-up/email', {
+            body: {
+                name: 'Resilient User',
+                email: 'resilient@example.com',
+                password: 'password1234',
+                consent: [{ document: 'terms', version: '1.0', revision: 't1' }],
+            },
+        })
+        expect(resilientSignup.status).toBe(200)
+        const resilientJson = (await resilientSignup.json()) as { user: { id: string } }
+        expect(throwingAfters).toEqual([false])
+        const savedRows = await failingLegacyApp.auth.api.listUserConsents({
+            body: { userId: resilientJson.user.id },
+        })
+        expect(savedRows.records).toHaveLength(1)
+    })
 })
