@@ -1,4 +1,5 @@
 /* oxlint-disable no-await-in-loop -- Append-only consent writes are ordered sequentially with monotonic timestamps. */
+import { getCurrentAdapter, runWithTransaction } from '@better-auth/core/context'
 import type { DBAdapter, Where } from '@better-auth/core/db/adapter'
 import type { InternalLogger } from '@better-auth/core/env'
 import { APIError } from 'better-auth/api'
@@ -506,30 +507,34 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         const latestEventTimeByDoc = new Map<string, Date>()
         for (const event of params.events) latestEventTimeByDoc.set(event.document, event.createdAt)
 
-        const insertedRows: StoredConsentRecord[] = []
-        for (const write of params.planned) {
-            const createdAt = nextMonotonicTimestamp(latestEventTimeByDoc.get(write.document), params.now)
-            const created = await params.adapter.create<Record<string, unknown>, StoredConsentRecord>({
-                model: 'consent',
-                data: {
-                    userId: params.session.user.id,
-                    document: write.document,
-                    version: write.version,
-                    action: params.operation,
-                    variant: write.variant,
-                    revision: write.revision,
-                    createdAt,
-                    ...write.fields,
-                },
-            })
-            insertedRows.push(created)
-        }
+        const insertedRows = await runWithTransaction(params.adapter, async () => {
+            const tx = await getCurrentAdapter(params.adapter)
+            const rows: StoredConsentRecord[] = []
+            for (const write of params.planned) {
+                const createdAt = nextMonotonicTimestamp(latestEventTimeByDoc.get(write.document), params.now)
+                const created = await tx.create<Record<string, unknown>, StoredConsentRecord>({
+                    model: 'consent',
+                    data: {
+                        userId: params.session.user.id,
+                        document: write.document,
+                        version: write.version,
+                        action: params.operation,
+                        variant: write.variant,
+                        revision: write.revision,
+                        createdAt,
+                        ...write.fields,
+                    },
+                })
+                rows.push(created)
+            }
+            return rows
+        })
 
         const allEvents = [...params.events, ...toLedgerEvents(insertedRows)]
         const nextStatus = evaluateConsentStatus(params.evaluatedDocs, allEvents, params.now, params.legacyAt, {
             serial: params.serial,
         })
-        const records = await Promise.all(insertedRows.map((row) => presentConsentRecord(config.consentFields, row)))
+        const { records, output } = await tryPresentConsentRecords(config.consentFields, insertedRows)
 
         const hooks = await runAfterHook(
             params.logger,
@@ -541,6 +546,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                 headers: params.headers,
                 context: params.context,
                 records,
+                output,
                 status: nextStatus,
             },
             params.operation,
@@ -552,7 +558,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         return {
             records,
             changed: true,
-            output: 'ok',
+            output,
             status: nextStatus,
             hooks,
         }
@@ -931,15 +937,19 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
             })
         }
 
-        const inserted: StoredConsentRecord[] = []
-        for (const data of toInsert) {
-            inserted.push(
-                await adapter.create<Record<string, unknown>, StoredConsentRecord>({
-                    model: 'consent',
-                    data,
-                }),
-            )
-        }
+        const inserted = await runWithTransaction(adapter, async () => {
+            const tx = await getCurrentAdapter(adapter)
+            const rows: StoredConsentRecord[] = []
+            for (const data of toInsert) {
+                rows.push(
+                    await tx.create<Record<string, unknown>, StoredConsentRecord>({
+                        model: 'consent',
+                        data,
+                    }),
+                )
+            }
+            return rows
+        })
 
         const { records, output } = await tryPresentConsentRecords(config.consentFields, inserted)
         const hooks = await runAfterHook(

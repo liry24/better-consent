@@ -129,8 +129,10 @@ const auth = betterAuth({
                     },
                     after: (event) => {
                         assertType<Equal<IsAny<typeof event>, false>>()
+                        assertType<Equal<typeof event.output, 'ok' | 'failed'>>()
+                        assertType<Equal<null extends typeof event.records ? true : false, true>>()
                         assertType<Equal<typeof event.status, ConsentStatus<'terms' | 'euPrivacy' | 'sellerTerms'>>>()
-                        const first = event.records[0]
+                        const first = event.records?.[0]
                         if (first) {
                             assertType<Equal<typeof first.userId, string>>()
                             assertType<Equal<typeof first.locale, string>>()

@@ -775,6 +775,7 @@ function modelLedger(h: LedgerHistory): readonly Entry[] {
                         xReq,
                         xTainted: null,
                         context: ctxObj,
+                        output: 'ok',
                         records,
                         status: nextStatus,
                     })
@@ -999,6 +1000,7 @@ function modelLedger(h: LedgerHistory): readonly Entry[] {
                         xReq,
                         xTainted: null,
                         context: ctxObj,
+                        output: 'ok',
                         records,
                         status: nextStatus,
                     })
@@ -1522,7 +1524,8 @@ oracleProperty<LedgerHistory, readonly Entry[]>({
                         session: unknown
                         headers: Headers
                         context: unknown
-                        records: readonly ConsentRecord<ConsentFields<unknown>, string, string | null>[]
+                        output: 'ok' | 'failed'
+                        records: readonly ConsentRecord<ConsentFields<unknown>, string, string | null>[] | null
                         status: ConsentStatus
                     }) => {
                         callbackEvents.push({
@@ -1533,7 +1536,8 @@ oracleProperty<LedgerHistory, readonly Entry[]>({
                             xReq: event.headers.get('x-req'),
                             xTainted: event.headers.get('x-tainted'),
                             context: event.context,
-                            records: event.records.map(summarizeRecord),
+                            output: event.output,
+                            records: event.records ? event.records.map(summarizeRecord) : null,
                             status: summarizeStatus(event.status),
                         })
                         if (afterFailsFlag) throw new Error('after failed')
@@ -1572,7 +1576,8 @@ oracleProperty<LedgerHistory, readonly Entry[]>({
                         session: unknown
                         headers: Headers
                         context: unknown
-                        records: readonly ConsentRecord<ConsentFields<unknown>, string, string | null>[]
+                        output: 'ok' | 'failed'
+                        records: readonly ConsentRecord<ConsentFields<unknown>, string, string | null>[] | null
                         status: ConsentStatus
                     }) => {
                         callbackEvents.push({
@@ -1583,7 +1588,8 @@ oracleProperty<LedgerHistory, readonly Entry[]>({
                             xReq: event.headers.get('x-req'),
                             xTainted: event.headers.get('x-tainted'),
                             context: event.context,
-                            records: event.records.map(summarizeRecord),
+                            output: event.output,
+                            records: event.records ? event.records.map(summarizeRecord) : null,
                             status: summarizeStatus(event.status),
                         })
                         if (afterFailsFlag) throw new Error('revoke after failed')
@@ -2472,6 +2478,29 @@ function modelTransferEdges(kind: TransferEdgeKind): readonly Entry[] {
                     ],
                     inputCalls: 1,
                     outputCalls: 3,
+                    txRollbackAndOutputDegraded: {
+                        acceptRollbackThrew: true,
+                        acceptCountAfterRollback: 0,
+                        transferRollbackThrew: true,
+                        transferDstCountAfterRollback: 0,
+                        acceptFailOut: {
+                            changed: true,
+                            output: 'failed',
+                            recordsIsNull: true,
+                            hooks: { status: 'completed', failed: [] },
+                        },
+                        revokeFailOut: {
+                            changed: true,
+                            output: 'failed',
+                            recordsIsNull: true,
+                            hooks: { status: 'completed', failed: [] },
+                        },
+                        txAfterHooks: [
+                            { op: 'accept', output: 'ok', recordsIsNull: false },
+                            { op: 'accept', output: 'failed', recordsIsNull: true },
+                            { op: 'revoke', output: 'failed', recordsIsNull: true },
+                        ],
+                    },
                 },
             },
         ],
@@ -4477,6 +4506,137 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         toUserId: 'dst_fail_out',
                         headers: new Headers(),
                     })
+
+                    const dbTx = createMemoryDb()
+                    let txFailSecond = false
+                    let txWriteSeq = 0
+                    let batchFailOut = false
+                    const txAfterHooks: { op: string; output: string; recordsIsNull: boolean }[] = []
+                    const optsTx = {
+                        documents: {
+                            terms: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                            marketing: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                        },
+                        fields: {
+                            tag: {
+                                type: 'string',
+                                required: false,
+                                validator: {
+                                    output: {
+                                        '~standard': {
+                                            version: 1,
+                                            vendor: 'test',
+                                            validate: (val: unknown) =>
+                                                batchFailOut
+                                                    ? { issues: [{ message: 'batch out fail' }] }
+                                                    : { value: val },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        hooks: {
+                            accept: {
+                                after: (ev: { output: string; records: unknown[] | null }) => {
+                                    txAfterHooks.push({
+                                        op: 'accept',
+                                        output: ev.output,
+                                        recordsIsNull: ev.records === null,
+                                    })
+                                },
+                            },
+                            revoke: {
+                                after: (ev: { output: string; records: unknown[] | null }) => {
+                                    txAfterHooks.push({
+                                        op: 'revoke',
+                                        output: ev.output,
+                                        recordsIsNull: ev.records === null,
+                                    })
+                                },
+                            },
+                        },
+                    } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                    const svcTx = mods.service.createConsentService(optsTx, mods.schema.buildConsentConfig(optsTx))
+                    const txInnerAdapter: DBAdapter = {
+                        ...dbTx.adapter,
+                        create: async (args) => {
+                            if (txFailSecond && ++txWriteSeq === 2) {
+                                throw new Error('mid-batch insert abort')
+                            }
+                            return dbTx.adapter.create(args)
+                        },
+                    }
+                    const wrapperTxAdapter: DBAdapter = {
+                        ...dbTx.adapter,
+                        create: async () => {
+                            throw new Error('OUTER_ADAPTER_USED')
+                        },
+                        transaction: (callback) => dbTx.adapter.transaction(() => callback(txInnerAdapter)),
+                    }
+                    txFailSecond = true
+                    const acceptRollbackRes = await settledDetailed(() =>
+                        svcTx.acceptConsent(
+                            wrapperTxAdapter,
+                            logger,
+                            mkSess('src_tx'),
+                            new Headers(),
+                            {
+                                documents: [
+                                    { document: 'terms', version: 'v1', fields: { tag: 'a' } },
+                                    { document: 'marketing', version: 'v1', fields: { tag: 'b' } },
+                                ],
+                            },
+                            new Date(2000),
+                        ),
+                    )
+                    const acceptCountAfterRollback = dbTx.snapshot('consent').length
+                    txFailSecond = false
+                    await svcTx.acceptConsent(
+                        wrapperTxAdapter,
+                        logger,
+                        mkSess('src_tx'),
+                        new Headers(),
+                        {
+                            documents: [
+                                { document: 'terms', version: 'v1', fields: { tag: 'a' } },
+                                { document: 'marketing', version: 'v1', fields: { tag: 'b' } },
+                            ],
+                        },
+                        new Date(2000),
+                    )
+                    txFailSecond = true
+                    txWriteSeq = 0
+                    const transferRollbackRes = await settledDetailed(() =>
+                        svcTx.transferUserConsents(wrapperTxAdapter, logger, {
+                            fromUserId: 'src_tx',
+                            toUserId: 'dst_tx',
+                            headers: new Headers(),
+                        }),
+                    )
+                    const transferDstCountAfterRollback = dbTx
+                        .snapshot('consent')
+                        .filter((r) => r['userId'] === 'dst_tx').length
+                    txFailSecond = false
+
+                    batchFailOut = true
+                    const acceptFailOutRes = await svcTx.acceptConsent(
+                        wrapperTxAdapter,
+                        logger,
+                        mkSess('out_tx'),
+                        new Headers(),
+                        { documents: [{ document: 'marketing', version: 'v1', fields: { tag: 'x' } }] },
+                        new Date(3000),
+                    )
+                    const revokeFailOutRes = await svcTx.revokeConsent(
+                        wrapperTxAdapter,
+                        logger,
+                        mkSess('out_tx'),
+                        new Headers(),
+                        { documents: [{ document: 'marketing' }] },
+                        new Date(3100),
+                    )
+                    batchFailOut = false
+
                     return {
                         contextErrorThrew,
                         consentCountAfterContextErr,
@@ -4493,6 +4653,25 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         afterEvents: afterSeen,
                         inputCalls: inCount,
                         outputCalls: outCount,
+                        txRollbackAndOutputDegraded: {
+                            acceptRollbackThrew: 'threw' in acceptRollbackRes,
+                            acceptCountAfterRollback,
+                            transferRollbackThrew: 'threw' in transferRollbackRes,
+                            transferDstCountAfterRollback,
+                            acceptFailOut: {
+                                changed: acceptFailOutRes.changed,
+                                output: acceptFailOutRes.output,
+                                recordsIsNull: acceptFailOutRes.records === null,
+                                hooks: acceptFailOutRes.hooks,
+                            },
+                            revokeFailOut: {
+                                changed: revokeFailOutRes.changed,
+                                output: revokeFailOutRes.output,
+                                recordsIsNull: revokeFailOutRes.records === null,
+                                hooks: revokeFailOutRes.hooks,
+                            },
+                            txAfterHooks,
+                        },
                     }
                 }),
             )

@@ -1,3 +1,4 @@
+import { hasRequestState, runWithRequestState } from '@better-auth/core/context'
 /*
 This oracle owns simultaneous sign-up consent integration in `packages/better-consent/src/signup.ts`
 driven through real Better Auth (`auth.handler` HTTP requests, direct `auth.api.signUpEmail` calls where
@@ -38,7 +39,7 @@ Limits.
 Uses fast deterministic password hashing and in-memory Better Auth storage rather than scrypt + SQLite DDL
 (which are covered in `test/integration/signup.test.ts`).
 */
-import { hasRequestState, runWithRequestState } from '@better-auth/core/context'
+import type { DBAdapter } from '@better-auth/core/db/adapter'
 import { oracleProperty } from '@tanstack/oracles'
 import { betterAuth } from 'better-auth'
 import { memoryAdapter } from 'better-auth/adapters/memory'
@@ -48,7 +49,18 @@ import { vi } from 'vitest'
 import * as z from 'zod'
 
 import type { ConsentContextInput, ConsentHookErrorEvent } from '../../packages/better-consent/src/types'
-import { errorClass, replaceAt, SEEDS, settled, traceCheck, weighted, type Entry, type Observe } from './support'
+import {
+    createMemoryDb,
+    createTestLogger,
+    errorClass,
+    replaceAt,
+    SEEDS,
+    settled,
+    traceCheck,
+    weighted,
+    type Entry,
+    type Observe,
+} from './support'
 
 async function loadSignupModules(observe: Observe) {
     try {
@@ -584,6 +596,7 @@ function modelSignup(h: SignupHistory): readonly Entry[] {
                           sessionNull: true,
                           xChannel: h.channel,
                           ctxChannel: h.channel,
+                          output: 'ok',
                           records: createdConsents.map((item) => ({
                               idPresent: true,
                               userIdMatchesCreated: true,
@@ -1107,6 +1120,7 @@ oracleProperty<SignupHistory, readonly Entry[]>({
                                         sessionNull: Object.hasOwn(ev, 'session') && ev.session === null,
                                         xChannel: ev.headers.get('x-channel'),
                                         ctxChannel: ev.context.channel,
+                                        output: ev.output,
                                         records: Array.isArray(ev.records)
                                             ? ev.records.map((rec) => ({
                                                   idPresent: typeof rec.id === 'string' && rec.id.length > 0,
@@ -1399,6 +1413,16 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
                 outsideAlsBeforeHookThrew: h.runOutsideHookInvoke ? false : null,
                 nestedCreateUserNoDupConsentCount: h.runNestedInAfter ? 1 : null,
                 sharedAlsDupThenOmitConsentCount: h.runSharedAlsDupThenOmit ? 0 : null,
+                txRollbackAndOutputDegraded: h.runOutsideHookInvoke
+                    ? {
+                          rollbackThrew: true,
+                          consentCountAfterRollback: 0,
+                          rollbackAfterHookCount: 0,
+                          degradedThrew: false,
+                          degradedConsentCount: 2,
+                          degradedAfterHook: { output: 'failed', recordsIsNull: true, acceptedCount: 2 },
+                      }
+                    : null,
             },
         ],
     ]
@@ -2007,6 +2031,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
             }
 
             let outsideAlsBeforeHookThrew: boolean | null = null
+            let txRollbackAndOutputDegraded: Record<string, unknown> | null = null
             if (h.runOutsideHookInvoke) {
                 const directRt = { documents: { terms: { version: '1.0', required: false, revocable: true } } }
                 const directCfg = mods.schemaMod.buildConsentConfig(directRt)
@@ -2023,6 +2048,103 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                     return 'ok'
                 })
                 outsideAlsBeforeHookThrew = 'threw' in outsideHookOutcome
+
+                const txDb = createMemoryDb()
+                const { logger: txLogger } = createTestLogger()
+                let txFailSecond = false
+                let txWriteCount = 0
+                let txFailOutput = false
+                const txAfterHooks: { output: string; recordsIsNull: boolean; acceptedCount: number }[] = []
+                const txRt = {
+                    documents: {
+                        terms: { version: '1.0', required: true },
+                        privacy: { version: '1.0', required: true },
+                    },
+                    fields: {
+                        channel: {
+                            type: 'string' as const,
+                            defaultValue: 'web',
+                            validator: {
+                                output: z.string().refine(() => !txFailOutput, 'signup post-commit output failure'),
+                            },
+                        },
+                    },
+                    hooks: {
+                        accept: {
+                            after: (ev: {
+                                output: string
+                                records: readonly unknown[] | null
+                                status: { documents: { accepted: boolean }[] }
+                            }) => {
+                                txAfterHooks.push({
+                                    output: ev.output,
+                                    recordsIsNull: ev.records === null,
+                                    acceptedCount: ev.status.documents.filter((d) => d.accepted).length,
+                                })
+                            },
+                        },
+                    },
+                } as unknown as Parameters<typeof mods.schemaMod.buildConsentConfig>[0]
+                const txCfg = mods.schemaMod.buildConsentConfig(txRt)
+                const txSvc = mods.serviceMod.createConsentService(txRt, txCfg)
+                const txIntegration = mods.signupMod.createSignupIntegration(txRt, txCfg, txSvc, {
+                    mode: 'require',
+                })
+                const txInnerAdapter: DBAdapter = {
+                    ...txDb.adapter,
+                    create: async (args) => {
+                        if (txFailSecond && ++txWriteCount === 2) {
+                            throw new Error('signup mid-batch insert abort')
+                        }
+                        return txDb.adapter.create(args)
+                    },
+                }
+                const outerAdapter: DBAdapter = {
+                    ...txDb.adapter,
+                    create: async () => {
+                        throw new Error('OUTER_SIGNUP_ADAPTER_USED')
+                    },
+                    transaction: (callback) => txDb.adapter.transaction(() => callback(txInnerAdapter)),
+                }
+                const txAfterHook = txIntegration.createAfterDatabaseHook!({
+                    adapter: outerAdapter,
+                    logger: txLogger,
+                })
+                const txBeforeFn = txIntegration.beforeHook!.handler as unknown as (input: unknown) => Promise<unknown>
+                const runSignupBatch = () =>
+                    runWithRequestState(new WeakMap(), async () => {
+                        await txBeforeFn({
+                            path: '/sign-up/email',
+                            headers: new Headers(),
+                            body: {
+                                consent: [
+                                    { document: 'terms', version: '1.0' },
+                                    { document: 'privacy', version: '1.0' },
+                                ],
+                            },
+                            context: { adapter: outerAdapter },
+                        })
+                        await txAfterHook({ id: 'u_tx_1' })
+                    })
+
+                txFailSecond = true
+                const rollbackOutcome = await settled(runSignupBatch)
+                const consentCountAfterRollback = txDb.snapshot('consent').length
+                const rollbackAfterHookCount = txAfterHooks.length
+
+                txFailSecond = false
+                txFailOutput = true
+                const degradedOutcome = await settled(runSignupBatch)
+                txFailOutput = false
+
+                txRollbackAndOutputDegraded = {
+                    rollbackThrew: 'threw' in rollbackOutcome,
+                    consentCountAfterRollback,
+                    rollbackAfterHookCount,
+                    degradedThrew: 'threw' in degradedOutcome,
+                    degradedConsentCount: txDb.snapshot('consent').length,
+                    degradedAfterHook: txAfterHooks[0] ?? null,
+                }
             }
 
             observe('boundary', {
@@ -2031,6 +2153,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                 outsideAlsBeforeHookThrew,
                 nestedCreateUserNoDupConsentCount,
                 sharedAlsDupThenOmitConsentCount,
+                txRollbackAndOutputDegraded,
             })
         } catch (error) {
             observe('boundary', { unexpectedError: errorClass(error) })

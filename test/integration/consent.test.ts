@@ -479,7 +479,7 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
             hooks: {
                 revoke: {
                     after: (event) => {
-                        for (const r of event.records) {
+                        for (const r of event.records ?? []) {
                             revokeHookEvents.push({ document: r.document, version: r.version })
                         }
                     },
@@ -766,5 +766,129 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
         expect(trRetry.transferred).toBe(0)
         expect(trRetry.output).toBe('ok')
         expect(trRetry.hooks.status).toBe('skipped')
+    })
+
+    it('rejects transform.input in Phase 1, rolls back mid-batch failures atomically, and degrades post-commit output errors in accept and revoke', async () => {
+        let failOutputNow = false
+        const hookEvents: { op: string; output: string; recordsNull: boolean }[] = []
+
+        const app = await setupConsent({
+            documents: {
+                docA: { version: '1.0', required: false, revocable: true },
+                docB: { version: '1.0', required: false, revocable: true },
+            },
+            fields: {
+                code: {
+                    type: 'string',
+                    transform: {
+                        input: (val) => (val === 'bad-transform' ? 123 : val),
+                        output: (val) => {
+                            if (failOutputNow) throw new Error('output transform exploded')
+                            return val
+                        },
+                    },
+                },
+            },
+            hooks: {
+                accept: {
+                    after: (event) => {
+                        hookEvents.push({
+                            op: 'accept',
+                            output: event.output,
+                            recordsNull: event.records === null,
+                        })
+                    },
+                },
+                revoke: {
+                    after: (event) => {
+                        hookEvents.push({
+                            op: 'revoke',
+                            output: event.output,
+                            recordsNull: event.records === null,
+                        })
+                    },
+                },
+            },
+        })
+        cleanups.push(app.close)
+
+        const user = await app.createUserSession('tx-user')
+
+        // 1. Phase 1 transform.input failure on second batch item writes 0 rows
+        const badTransformRes = await app.request('/consent/accept', {
+            headers: user.headers,
+            body: {
+                documents: [
+                    { document: 'docA', version: '1.0', fields: { code: 'ok' } },
+                    { document: 'docB', version: '1.0', fields: { code: 'bad-transform' } },
+                ],
+            },
+        })
+        expect(badTransformRes.status).toBe(400)
+        expect(
+            app.database.prepare('SELECT COUNT(*) as cnt FROM consent WHERE userId = ?').get(user.id) as {
+                cnt: number
+            },
+        ).toEqual({ cnt: 0 })
+
+        // 2. Real SQLite trigger simulates mid-batch failure on second INSERT -> first INSERT rolls back
+        app.database.exec(`
+            CREATE TRIGGER fail_second_doc BEFORE INSERT ON consent
+            WHEN NEW.document = 'docB'
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated second-row insert failure');
+            END;
+        `)
+        const rolledBackRes = await app.request('/consent/accept', {
+            headers: user.headers,
+            body: {
+                documents: [
+                    { document: 'docA', version: '1.0', fields: { code: 'first' } },
+                    { document: 'docB', version: '1.0', fields: { code: 'second' } },
+                ],
+            },
+        })
+        expect(rolledBackRes.status).toBe(500)
+        expect(
+            app.database.prepare('SELECT COUNT(*) as cnt FROM consent WHERE userId = ?').get(user.id) as {
+                cnt: number
+            },
+        ).toEqual({ cnt: 0 })
+        expect(hookEvents).toHaveLength(0)
+        app.database.exec('DROP TRIGGER fail_second_doc')
+
+        // 3. Post-commit output failure in accept still commits, runs accept.after hook, and returns output: 'failed'
+        failOutputNow = true
+        const acceptFailOut = await app.request('/consent/accept', {
+            headers: user.headers,
+            body: {
+                documents: [{ document: 'docA', version: '1.0', fields: { code: 'v1' } }],
+            },
+        })
+        expect(acceptFailOut.status).toBe(200)
+        expect((await acceptFailOut.json()) as Record<string, unknown>).toMatchObject({
+            changed: true,
+            records: null,
+            output: 'failed',
+            hooks: { status: 'completed', failed: [] },
+        })
+        expect(hookEvents.at(-1)).toEqual({ op: 'accept', output: 'failed', recordsNull: true })
+
+        // 4. Post-commit output failure in revoke still commits, runs revoke.after hook, and returns output: 'failed'
+        const revokeFailOut = await app.request('/consent/revoke', {
+            headers: user.headers,
+            body: {
+                documents: [{ document: 'docA', fields: { code: 'v2' } }],
+            },
+        })
+        expect(revokeFailOut.status).toBe(200)
+        expect((await revokeFailOut.json()) as Record<string, unknown>).toMatchObject({
+            changed: true,
+            records: null,
+            output: 'failed',
+            hooks: { status: 'completed', failed: [] },
+        })
+        expect(hookEvents.at(-1)).toEqual({ op: 'revoke', output: 'failed', recordsNull: true })
+        failOutputNow = false
     })
 })
