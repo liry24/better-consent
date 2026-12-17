@@ -275,12 +275,17 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
 
             let signalMounted = false
             let refreshingSession = false
-            let userId: string | null | undefined
+            let cachedUserId: string | null | undefined
+
+            const activeAuth = (): string | null | undefined => {
+                const state = session.value
+                if (state?.isPending || refreshingSession) return undefined
+                return state?.data?.user?.id || null
+            }
 
             const authStatus = (): AuthStatus => {
-                const state = session.value
-                if (state?.isPending || refreshingSession) return 'pending'
-                return state?.data?.user?.id ? 'authenticated' : 'unauthenticated'
+                const id = activeAuth()
+                return id === undefined ? 'pending' : id ? 'authenticated' : 'unauthenticated'
             }
 
             controller.bindAuth(authStatus)
@@ -293,15 +298,15 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
                     refreshingSession = false
                     const nextUserId = state.data?.user?.id ?? null
                     if (nextUserId === null) {
-                        if (userId !== null || wasRefreshing) {
-                            userId = null
+                        if (cachedUserId !== null || wasRefreshing) {
+                            cachedUserId = null
                             controller.clear()
                         }
                         return
                     }
-                    if (nextUserId !== userId || wasRefreshing) {
-                        const switched = userId !== undefined || wasRefreshing
-                        userId = nextUserId
+                    if (nextUserId !== cachedUserId || wasRefreshing) {
+                        const switched = cachedUserId !== undefined || wasRefreshing
+                        cachedUserId = nextUserId
                         if (switched) controller.reset()
                         store.notify('$consentSignal')
                     }
@@ -309,7 +314,6 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
                 return () => {
                     signalMounted = false
                     refreshingSession = false
-                    userId = undefined
                     unsubscribe()
                 }
             })
@@ -321,16 +325,31 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
                     return
                 }
                 if (signalMounted) refreshingSession = true
+                cachedUserId = undefined
                 controller.reset()
             })
 
             return {
                 consent: {
                     async refetch() {
+                        const activeId = activeAuth()
+                        if (activeId !== undefined && activeId !== cachedUserId) {
+                            const switched = cachedUserId !== undefined
+                            cachedUserId = activeId
+                            if (switched) {
+                                if (activeId !== null) controller.reset()
+                                else controller.clear()
+                            }
+                        }
                         await controller.consentStatus.value.refetch()
                     },
                     isExemptPath(pathname: string, status?: ConsentStatus<TDoc> | null) {
-                        return isConsentExemptPath(pathname, status ?? controller.consentStatus.value.data, options)
+                        const activeId = activeAuth()
+                        const fallback =
+                            typeof activeId === 'string' && activeId === cachedUserId
+                                ? controller.consentStatus.value.data
+                                : null
+                        return isConsentExemptPath(pathname, status ?? fallback, options)
                     },
                 },
             }

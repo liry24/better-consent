@@ -104,4 +104,104 @@ describe('consentClient Nanostores & session isolation', () => {
             expect(statusAtom.get().data?.needsConsent).toBe(false)
         })
     })
+
+    it('isolates consentStatus and isExemptPath across >2s unmount and non-$sessionSignal account switch', async () => {
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '2026-01', path: '/legal/terms', effectiveAt: new Date('2026-01-01T00:00:00.000Z') },
+            },
+        })
+        cleanups.push(app.close)
+
+        const userA = await app.createUserSession('unmount-a')
+        const userB = await app.createUserSession('unmount-b')
+        await app.auth.api.acceptConsent({
+            headers: userA.headers,
+            body: { documents: [{ document: 'terms', version: '2026-01' }] },
+        })
+
+        let activeCookie = userA.headers.get('cookie') ?? ''
+        let failConsentStatus = false
+        let holdStatus = false
+        let holdStartedResolve!: () => void
+        const holdStarted = new Promise<void>((res) => {
+            holdStartedResolve = res
+        })
+        let releaseStatusResolve!: () => void
+        const releaseStatus = new Promise<void>((res) => {
+            releaseStatusResolve = res
+        })
+
+        const customFetchImpl: typeof fetch = async (input, init) => {
+            const request = new Request(input, init)
+            request.headers.set('origin', 'http://localhost:3000')
+            if (activeCookie) request.headers.set('cookie', activeCookie)
+            else request.headers.delete('cookie')
+
+            const path = new URL(request.url).pathname
+            if (path.endsWith('/consent/status')) {
+                if (holdStatus) {
+                    holdStartedResolve()
+                    await releaseStatus
+                }
+                if (failConsentStatus) {
+                    return new Response(JSON.stringify({ message: 'Service Unavailable' }), {
+                        status: 503,
+                        headers: { 'content-type': 'application/json' },
+                    })
+                }
+            }
+            return app.auth.handler(request)
+        }
+
+        const client = createAuthClient({
+            baseURL: 'http://localhost:3000',
+            plugins: [consentClient<typeof app.auth>()],
+            fetchOptions: { customFetchImpl, retry: 0 },
+            sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+        })
+        const statusAtom = client.$store.atoms.consentStatus as AuthQueryAtom<ConsentStatus<'terms'>>
+        const unsubA = statusAtom.subscribe(() => {})
+
+        await vi.waitFor(() => {
+            expect(statusAtom.get().data?.needsConsent).toBe(false)
+        })
+        expect(client.consent.isExemptPath('/legal/terms')).toBe(true)
+
+        // Let nanostores run its >2s unmount cleanup for $consentSignal without cleanStores.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+            unsubA()
+            await vi.advanceTimersByTimeAsync(2500)
+        } finally {
+            vi.useRealTimers()
+        }
+
+        // Simulate cross-tab / non-$sessionSignal session switch to userB while unmounted.
+        activeCookie = userB.headers.get('cookie') ?? ''
+        const sessionAtom = client.$store.atoms.session!
+        await sessionAtom.get().refetch()
+        await vi.waitFor(() => {
+            expect(sessionAtom.get().data?.user?.id).toBe(userB.user.id)
+        })
+
+        // Before remounting consentStatus, User A's cached exempt status must NOT leak to User B.
+        expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
+
+        // Hold & fail /consent/status on remount to verify User A's data is reset immediately.
+        holdStatus = true
+        failConsentStatus = true
+        const unsubB = statusAtom.subscribe(() => {})
+        cleanups.push(unsubB)
+        await holdStarted
+        expect(statusAtom.get().data).toBeNull()
+        expect(statusAtom.get().isPending).toBe(true)
+
+        releaseStatusResolve()
+        await vi.waitFor(() => {
+            expect(statusAtom.get().isPending).toBe(false)
+        })
+        expect(statusAtom.get().data).toBeNull()
+        expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
+    })
 })
