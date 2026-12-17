@@ -12,7 +12,7 @@ export function isConsentRequest(url: string | URL, baseURL?: string): boolean {
     } catch {
         return false
     }
-    const pathname = target.pathname.replace(/\/$/u, '')
+    const pathname = target.pathname.replace(/\/+$/u, '')
     if (baseURL !== undefined && baseURL.trim() !== '') {
         let base: URL
         try {
@@ -20,7 +20,7 @@ export function isConsentRequest(url: string | URL, baseURL?: string): boolean {
         } catch {
             return false
         }
-        const prefix = base.pathname.replace(/\/$/u, '')
+        const prefix = base.pathname.replace(/\/+$/u, '')
         return (
             target.origin === base.origin &&
             pathname.startsWith(`${prefix}/`) &&
