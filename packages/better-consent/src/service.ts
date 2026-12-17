@@ -249,15 +249,39 @@ async function resolveLegacyDates(
     return perDoc
 }
 
-function validateVariant(rawVariant: string | null | undefined, docId: string): string | null {
-    const variant = rawVariant ?? null
-    if (variant !== null && (!variant.length || variant.length > 64)) {
+// oxlint-disable-next-line no-control-regex -- Explicitly rejects ASCII C0 (0x00-0x1F) and DEL (0x7F) control characters in client metadata.
+const controlCharPattern = /[\u0000-\u001f\u007f]/u
+
+function validateVariant(rawVariant: unknown, docId: string): string | null {
+    if (rawVariant === undefined || rawVariant === null) return null
+    if (
+        typeof rawVariant !== 'string' ||
+        !rawVariant.length ||
+        rawVariant.length > 64 ||
+        controlCharPattern.test(rawVariant)
+    ) {
         throw new APIError('BAD_REQUEST', {
             code: 'CONSENT_INVALID_VARIANT',
             message: `Invalid consent variant for document "${docId}"`,
         })
     }
-    return variant
+    return rawVariant
+}
+
+function validateRevision(rawRevision: unknown, docId: string): string | null {
+    if (rawRevision === undefined || rawRevision === null) return null
+    if (
+        typeof rawRevision !== 'string' ||
+        !rawRevision.length ||
+        rawRevision.length > 512 ||
+        controlCharPattern.test(rawRevision)
+    ) {
+        throw new APIError('BAD_REQUEST', {
+            code: 'CONSENT_INVALID_REVISION',
+            message: `Invalid consent revision for document "${docId}"`,
+        })
+    }
+    return rawRevision
 }
 
 export function resolveRevisionAndVariant(
@@ -266,7 +290,7 @@ export function resolveRevisionAndVariant(
     rawRevision: string | null | undefined,
 ): { variant: string | null; revision: string | null } {
     const variant = validateVariant(rawVariant, doc.id)
-    const revision = rawRevision ?? null
+    const revision = validateRevision(rawRevision, doc.id)
     if (doc.revisions !== null) {
         if (revision === null) {
             throw new APIError('CONFLICT', {
@@ -703,7 +727,8 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                 })
             }
             const variant = validateVariant(item.variant, doc.id)
-            const revision = item.revision ?? docStatus.acceptedRevision ?? doc.revision ?? null
+            const revision =
+                validateRevision(item.revision, doc.id) ?? docStatus.acceptedRevision ?? doc.revision ?? null
             const preparedFields = await prepareItemFields(
                 doc.id,
                 targetVersion,

@@ -224,6 +224,92 @@ describe('schema configuration & userReference', () => {
                 }),
             ),
         ).toThrow(/allowLegacy/u)
+
+        // Base column mapping collisions (exact duplicate, camel/snake alias, or id collision)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    schema: {
+                        consent: {
+                            fields: {
+                                document: { fieldName: 'sharedCol' },
+                                version: { fieldName: 'sharedCol' },
+                            },
+                        },
+                    },
+                }),
+            ),
+        ).toThrow(/Colliding consent column mapping/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    releases: { enabled: true },
+                    schema: {
+                        consentRelease: {
+                            fields: {
+                                effectiveAt: { fieldName: 'shared_ts' },
+                                enforceAt: { fieldName: 'sharedTs' },
+                            },
+                        },
+                    },
+                }),
+            ),
+        ).toThrow(/Colliding consentRelease column mapping/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    schema: {
+                        consent: {
+                            fields: {
+                                variant: { fieldName: 'id' },
+                            },
+                        },
+                    },
+                }),
+            ),
+        ).toThrow(/Colliding consent column mapping/u)
+
+        // Startup options validation: limits, signup, enforce, allowImpersonation, legacyAcceptedAt, callbacks
+        expect(() => buildConsentConfig(runtimeOpts({ limits: 'bad' as never }))).toThrow(/limits/u)
+        expect(() => buildConsentConfig(runtimeOpts({ limits: { maxBytes: 0 } }))).toThrow(/maxBytes/u)
+        expect(() => buildConsentConfig(runtimeOpts({ limits: { maxBatch: 1.5 } }))).toThrow(/maxBatch/u)
+        expect(() => buildConsentConfig(runtimeOpts({ signup: 'bad' as never }))).toThrow(/signup must be an object/u)
+        expect(() => buildConsentConfig(runtimeOpts({ signup: { mode: 'invalid' as never } }))).toThrow(/signup\.mode/u)
+        expect(() => buildConsentConfig(runtimeOpts({ signup: { mode: 'accept', field: 'constructor' } }))).toThrow(
+            /signup\.field/u,
+        )
+        expect(() => buildConsentConfig(runtimeOpts({ signup: { mode: 'accept', paths: ['//evil'] } }))).toThrow(
+            /signup\.paths/u,
+        )
+        expect(() => buildConsentConfig(runtimeOpts({ enforce: 'bad' as never }))).toThrow(/enforce must be an object/u)
+        expect(() => buildConsentConfig(runtimeOpts({ enforce: { enabled: 'yes' as never } }))).toThrow(
+            /enforce\.enabled/u,
+        )
+        expect(() => buildConsentConfig(runtimeOpts({ enforce: { enabled: true, paths: ['no-slash'] } }))).toThrow(
+            /enforce\.paths/u,
+        )
+        expect(() =>
+            buildConsentConfig(runtimeOpts({ enforce: { enabled: true, excludePaths: ['//evil/*'] } })),
+        ).toThrow(/enforce\.excludePaths/u)
+        expect(() =>
+            buildConsentConfig(
+                runtimeOpts({
+                    enforce: { enabled: true, paths: ['/*', '/api/*', '/api*', /^\/ok/u], excludePaths: ['/public'] },
+                }),
+            ),
+        ).not.toThrow()
+        expect(() => buildConsentConfig(runtimeOpts({ allowImpersonation: 'no' as never }))).toThrow(
+            /allowImpersonation/u,
+        )
+        expect(() => buildConsentConfig(runtimeOpts({ legacyAcceptedAt: new Date(Number.NaN) }))).toThrow(
+            /legacyAcceptedAt/u,
+        )
+        expect(() => buildConsentConfig(runtimeOpts({ legacyAcceptedAt: '2026-01-01' as never }))).toThrow(
+            /legacyAcceptedAt/u,
+        )
+        expect(() => buildConsentConfig(runtimeOpts({ context: 'bad' as never }))).toThrow(/context must be/u)
+        expect(() => buildConsentConfig(runtimeOpts({ resolve: 'bad' as never }))).toThrow(/resolve must be/u)
+        expect(() => buildConsentConfig(runtimeOpts({ onHookError: 'bad' as never }))).toThrow(/onHookError/u)
     })
 })
 

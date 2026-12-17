@@ -890,5 +890,24 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
         })
         expect(hookEvents.at(-1)).toEqual({ op: 'revoke', output: 'failed', recordsNull: true })
         failOutputNow = false
+
+        // 5. Rejects control characters and invalid revision strings on hashless accept and revoke
+        const badAcceptRev = await app.request('/consent/accept', {
+            headers: user.headers,
+            body: {
+                documents: [{ document: 'docB', version: '1.0', revision: 'bad\x00rev', fields: { code: 'v3' } }],
+            },
+        })
+        expect(badAcceptRev.status).toBe(400)
+        expect((await badAcceptRev.json()) as { code?: string }).toMatchObject({ code: 'CONSENT_INVALID_REVISION' })
+
+        const badRevokeRev = await app.request('/consent/revoke', {
+            headers: user.headers,
+            body: {
+                documents: [{ document: 'docA', revision: 'bad\x7frev', fields: { code: 'v3' } }],
+            },
+        })
+        expect(badRevokeRev.status).toBe(400)
+        expect((await badRevokeRev.json()) as { code?: string }).toMatchObject({ code: 'CONSENT_INVALID_REVISION' })
     })
 })
