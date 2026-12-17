@@ -661,7 +661,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
                 context,
             )
 
-            if (!docStatus.accepted) continue
+            if (docStatus.acceptedVersion === null) continue
 
             planned.push({
                 document: doc.id,
