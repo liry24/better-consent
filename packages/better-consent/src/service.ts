@@ -375,6 +375,23 @@ export interface PlannedConsentWrite {
     fields: Record<string, unknown>
 }
 
+function assertNotBanned(user: ConsentUser | null | undefined, now: Date): void {
+    if (user?.banned !== true) return
+    const rawExpires = user.banExpires
+    const expires =
+        rawExpires instanceof Date
+            ? rawExpires
+            : typeof rawExpires === 'string' || typeof rawExpires === 'number'
+              ? new Date(rawExpires)
+              : null
+    if (expires === null || !Number.isFinite(expires.getTime()) || expires.getTime() > now.getTime()) {
+        throw new APIError('FORBIDDEN', {
+            code: 'CONSENT_USER_BANNED',
+            message: 'Banned users cannot accept consent documents',
+        })
+    }
+}
+
 export function createConsentService(options: ConsentRuntimeOptions, config: ReturnType<typeof buildConsentConfig>) {
     const maxBytes = options.limits?.maxBytes ?? DEFAULT_MAX_FIELD_BYTES
     const maxBatch = options.limits?.maxBatch ?? 50
@@ -598,6 +615,7 @@ export function createConsentService(options: ConsentRuntimeOptions, config: Ret
         serial = false,
     ): Promise<ConsentAcceptResult<string, ConsentFields<unknown>, string | null>> {
         assertBatchNotImpersonated(session)
+        assertNotBanned(session?.user, now)
         assertBatchDocuments(body.documents)
 
         const {

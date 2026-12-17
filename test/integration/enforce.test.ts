@@ -10,6 +10,59 @@ afterEach(() => {
     for (const close of cleanups.splice(0).toReversed()) close()
 })
 
+function mergeSetCookies(headers: Headers, setCookies: readonly string[]): Headers {
+    const merged = new Headers(headers)
+    const pairs = new Map<string, string>()
+    for (const existing of (merged.get('cookie') ?? '').split(';')) {
+        const trimmed = existing.trim()
+        const eq = trimmed.indexOf('=')
+        if (eq > 0) pairs.set(trimmed.slice(0, eq), trimmed.slice(eq + 1))
+    }
+    for (const raw of setCookies) {
+        const first = raw.split(';', 1)[0]?.trim() ?? ''
+        const eq = first.indexOf('=')
+        if (eq > 0) pairs.set(first.slice(0, eq), first.slice(eq + 1))
+    }
+    merged.set('cookie', [...pairs.entries()].map(([k, v]) => `${k}=${v}`).join('; '))
+    return merged
+}
+
+async function makeCookieCachedApp(authoritativeSession: boolean) {
+    const app = await setupConsent(
+        {
+            context: ({ user }) => ({
+                region: user?.name?.startsWith('EU:') ? 'EU' : 'US',
+            }),
+            documents: {
+                euPolicy: {
+                    version: '1',
+                    when: (ctx) => ctx.region === 'EU',
+                },
+            },
+            enforce: {
+                enabled: true,
+                authoritativeSession,
+            },
+        },
+        {
+            session: {
+                cookieCache: {
+                    enabled: true,
+                    maxAge: 300,
+                },
+            },
+        },
+    )
+    cleanups.push(app.close)
+    const actor = await app.createUserSession('US:alice')
+    // Populate signed session_data cookieCache while DB user is still "US:alice"
+    const sessionRes = await app.request('/get-session', { headers: actor.headers })
+    const cachedHeaders = mergeSetCookies(actor.headers, sessionRes.headers.getSetCookie())
+    // Mutate user region directly in SQLite while keeping cached session_data at "US:alice"
+    app.database.prepare('UPDATE user SET name = ? WHERE id = ?').run('EU:alice', actor.id)
+    return { app, headers: cachedHeaders }
+}
+
 describe('enforce middleware, hardcoded safelist & plugin ordering', () => {
     it('blocks non-safelisted routes until enforced consent is accepted while keeping auth exit paths open', async () => {
         const futureEnforce = new Date(Date.now() + 60_000)
@@ -160,5 +213,25 @@ describe('enforce middleware, hardcoded safelist & plugin ordering', () => {
                 },
             }),
         ).rejects.toThrow(/valid relative path/u)
+    })
+
+    it('supports enforce.authoritativeSession to bypass cookieCache when user attributes change in DB', async () => {
+        const cached = await makeCookieCachedApp(false)
+        const staleAllowed = await cached.app.request('/update-user', {
+            headers: cached.headers,
+            body: { name: 'EU:alice' },
+        })
+        expect(staleAllowed.status).toBe(200)
+
+        const strict = await makeCookieCachedApp(true)
+        const strictBlocked = await strict.app.request('/update-user', {
+            headers: strict.headers,
+            body: { name: 'EU:alice' },
+        })
+        expect(strictBlocked.status).toBe(403)
+        expect(await strictBlocked.json()).toMatchObject({
+            code: 'CONSENT_REQUIRED',
+            missingDocuments: ['euPolicy'],
+        })
     })
 })

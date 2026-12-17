@@ -910,4 +910,64 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
         expect(badRevokeRev.status).toBe(400)
         expect((await badRevokeRev.json()) as { code?: string }).toMatchObject({ code: 'CONSENT_INVALID_REVISION' })
     })
+
+    it('rejects accept for actively banned users while allowing revoke and expired bans', async () => {
+        const app = await setupConsent(
+            {
+                documents: {
+                    terms: { version: '1.0', required: true, revocable: true },
+                    marketing: { version: '1.0', required: false, revocable: true },
+                },
+            },
+            {
+                extraPlugins: [admin()],
+                advanced: {
+                    database: { generateId: 'serial' },
+                },
+            },
+        )
+        cleanups.push(app.close)
+
+        const permUser = await app.createUserSession('perm-ban')
+        app.database.prepare('UPDATE user SET banned = 1 WHERE id = ?').run(permUser.id)
+        const permAccept = await app.request('/consent/accept', {
+            headers: permUser.headers,
+            body: { documents: [{ document: 'terms', version: '1.0' }] },
+        })
+        expect(permAccept.status).toBe(403)
+        expect(await permAccept.json()).toMatchObject({ code: 'CONSENT_USER_BANNED' })
+
+        const futureBanUser = await app.createUserSession('future-ban')
+        const acceptedBeforeBan = await app.request('/consent/accept', {
+            headers: futureBanUser.headers,
+            body: { documents: [{ document: 'marketing', version: '1.0' }] },
+        })
+        expect(acceptedBeforeBan.status).toBe(200)
+
+        const futureIso = new Date(Date.now() + 60_000).toISOString()
+        app.database.prepare('UPDATE user SET banned = 1, banExpires = ? WHERE id = ?').run(futureIso, futureBanUser.id)
+        const blockedAccept = await app.request('/consent/accept', {
+            headers: futureBanUser.headers,
+            body: { documents: [{ document: 'terms', version: '1.0' }] },
+        })
+        expect(blockedAccept.status).toBe(403)
+        expect(await blockedAccept.json()).toMatchObject({ code: 'CONSENT_USER_BANNED' })
+
+        // GDPR Art. 7(3): withdrawal (revoke) remains permitted while banned
+        const allowedRevoke = await app.request('/consent/revoke', {
+            headers: futureBanUser.headers,
+            body: { documents: [{ document: 'marketing' }] },
+        })
+        expect(allowedRevoke.status).toBe(200)
+        expect((await allowedRevoke.json()) as { changed?: boolean }).toMatchObject({ changed: true })
+
+        // Once banExpires has elapsed, accept succeeds again
+        const pastIso = new Date(Date.now() - 60_000).toISOString()
+        app.database.prepare('UPDATE user SET banned = 1, banExpires = ? WHERE id = ?').run(pastIso, futureBanUser.id)
+        const expiredBanAccept = await app.request('/consent/accept', {
+            headers: futureBanUser.headers,
+            body: { documents: [{ document: 'terms', version: '1.0' }] },
+        })
+        expect(expiredBanAccept.status).toBe(200)
+    })
 })

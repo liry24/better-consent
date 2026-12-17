@@ -35,6 +35,8 @@ export type ConsentUser = {
     email?: string | undefined
     name?: string | undefined
     createdAt?: Date | undefined
+    banned?: boolean | null | undefined
+    banExpires?: Date | string | number | null | undefined
     [key: string]: unknown
 }
 
@@ -409,6 +411,8 @@ export interface ConsentEnforceOptions {
     enabled?: boolean | undefined
     paths?: readonly (string | RegExp)[] | undefined
     excludePaths?: readonly (string | RegExp)[] | undefined
+    /** Bypass Better Auth cookieCache in enforce middleware so user jurisdiction updates take effect immediately. */
+    authoritativeSession?: boolean | undefined
 }
 
 export interface ConsentSignupOptions {
