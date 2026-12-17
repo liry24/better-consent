@@ -2162,10 +2162,13 @@ function modelUpgradeRevision(kind: UpgradeRevisionKind): readonly Entry[] {
                     message: 'Version mismatch when revoking document "marketing"',
                 },
             ],
-            ['revokeOldVer', { returned: { changed: false, appended: 0 } }],
+            [
+                'revokeOldVer',
+                { returned: { changed: true, appended: 1, version: 'v1', createdAtMs: 5001, revokeHooks: 1 } },
+            ],
             ['revokeNewVer', { returned: { changed: false, appended: 0 } }],
-            ['acceptOlderNow', { returned: { changed: true, createdAtMs: 5001, variantLen: 64, revision: 'rev-new' } }],
-            ['revokeEqualNow', { returned: { changed: true, createdAtMs: 5002, revision: 'rev-new' } }],
+            ['acceptOlderNow', { returned: { changed: true, createdAtMs: 5002, variantLen: 64, revision: 'rev-new' } }],
+            ['revokeEqualNow', { returned: { changed: true, createdAtMs: 5003, revision: 'rev-new' } }],
         ]
     }
     if (kind === 'revoke-fallbacks-and-variant') {
@@ -3207,6 +3210,7 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                         createdAt: new Date(5000),
                     },
                 })
+                let staleRevokeHooks = 0
                 const opts2 = {
                     documents: {
                         marketing: {
@@ -3215,6 +3219,13 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                             required: false,
                             revocable: true,
                             effectiveAt: new Date(1000),
+                        },
+                    },
+                    hooks: {
+                        revoke: {
+                            after: () => {
+                                staleRevokeHooks++
+                            },
                         },
                     },
                 } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
@@ -3265,7 +3276,13 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                             { documents: [{ document: 'marketing', version: 'v1' }] },
                             new Date(5000),
                         )
-                        return { changed: r.changed, appended: r.records!.length }
+                        return {
+                            changed: r.changed,
+                            appended: r.records!.length,
+                            version: r.records![0]!.version,
+                            createdAtMs: r.records![0]!.createdAt.getTime(),
+                            revokeHooks: staleRevokeHooks,
+                        }
                     }),
                 )
                 observe(

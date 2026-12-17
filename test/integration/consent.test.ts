@@ -468,4 +468,88 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
         expect(fnStatus.documents.find((d) => d.document === 'terms')?.accepted).toBe(true)
         expect(fnStatus.documents.find((d) => d.document === 'legacyOptIn')?.accepted).toBe(false)
     })
+
+    it('revokes an outdated accepted version after a newer release is published and triggers revoke hooks', async () => {
+        const revokeHookEvents: { document: string; version: string }[] = []
+        const app = await setupConsent({
+            documents: {
+                marketing: { version: '1.0.0', required: false, revocable: true },
+            },
+            releases: { enabled: true },
+            hooks: {
+                revoke: {
+                    after: (event) => {
+                        for (const r of event.records) {
+                            revokeHookEvents.push({ document: r.document, version: r.version })
+                        }
+                    },
+                },
+            },
+        })
+        cleanups.push(app.close)
+
+        const user = await app.createUserSession('optout-old-ver')
+        const acceptRes = await app.request('/consent/accept', {
+            headers: user.headers,
+            body: { documents: [{ document: 'marketing', version: '1.0.0' }] },
+        })
+        expect(acceptRes.status).toBe(200)
+
+        await app.auth.api.publishConsentRelease({
+            body: {
+                document: 'marketing',
+                version: '2.0.0',
+                effectiveAt: new Date(Date.now() - 1000),
+            },
+        })
+
+        // Status now shows accepted: false with acceptedVersion: '1.0.0'
+        const statusBefore = await app.request('/consent/status', { headers: user.headers })
+        expect(statusBefore.status).toBe(200)
+        expect((await statusBefore.json()) as { documents: unknown[] }).toMatchObject({
+            documents: [{ document: 'marketing', version: '2.0.0', accepted: false, acceptedVersion: '1.0.0' }],
+        })
+
+        // User must still be able to revoke their v1.0.0 consent to stop communications
+        const revokeRes = await app.request('/consent/revoke', {
+            headers: user.headers,
+            body: { documents: [{ document: 'marketing' }] },
+        })
+        expect(revokeRes.status).toBe(200)
+        const revokeJson = (await revokeRes.json()) as {
+            changed: boolean
+            records: { document: string; version: string; action: string }[]
+            status: {
+                documents: {
+                    document: string
+                    accepted: boolean
+                    acceptedVersion: string | null
+                    lastAction: string | null
+                }[]
+            }
+            hooks: { status: string }
+        }
+        expect(revokeJson.changed).toBe(true)
+        expect(revokeJson.records).toHaveLength(1)
+        expect(revokeJson.records[0]).toMatchObject({ document: 'marketing', version: '1.0.0', action: 'revoke' })
+        expect(revokeJson.status.documents[0]).toMatchObject({
+            accepted: false,
+            acceptedVersion: null,
+            lastAction: 'revoke',
+        })
+        expect(revokeJson.hooks.status).toBe('completed')
+        expect(revokeHookEvents).toEqual([{ document: 'marketing', version: '1.0.0' }])
+
+        // Subsequent revoke is idempotent
+        const repeatRes = await app.request('/consent/revoke', {
+            headers: user.headers,
+            body: { documents: [{ document: 'marketing' }] },
+        })
+        expect(repeatRes.status).toBe(200)
+        expect((await repeatRes.json()) as { changed: boolean; records: unknown[] }).toMatchObject({
+            changed: false,
+            records: [],
+        })
+        expect(revokeHookEvents).toHaveLength(1)
+    })
 })
