@@ -323,8 +323,7 @@ export function consent<
                 let user: ConsentUser | null = body.user ?? session?.user ?? null
                 if (
                     !user &&
-                    ((!hasExplicitContext && options.context !== undefined) ||
-                        typeof options.legacyAcceptedAt === 'function')
+                    ((!hasExplicitContext && options.context !== undefined) || options.legacyAcceptedAt !== undefined)
                 ) {
                     user = await ctx.context.adapter.findOne<ConsentUser>({
                         model: 'user',
@@ -358,8 +357,7 @@ export function consent<
                 let user: ConsentUser | null = body.user ?? null
                 if (
                     !user &&
-                    ((!hasExplicitContext && options.context !== undefined) ||
-                        typeof options.legacyAcceptedAt === 'function')
+                    ((!hasExplicitContext && options.context !== undefined) || options.legacyAcceptedAt !== undefined)
                 ) {
                     user = await ctx.context.adapter.findOne<ConsentUser>({
                         model: 'user',

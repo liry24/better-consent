@@ -87,6 +87,7 @@ interface DocSpec {
     readonly version: (typeof VERSIONS)[number]
     readonly required: boolean
     readonly revocable: boolean
+    readonly allowLegacy: boolean
     readonly applicable: boolean
     readonly effectiveAtMs: number | null
     readonly enforceAtMs: number | null
@@ -109,6 +110,7 @@ interface StateHistory {
     readonly events: readonly EventSpec[]
     readonly nowMs: number
     readonly legacyMs: number | null | 'invalid'
+    readonly legacyMode: 'single' | 'map'
 }
 
 const docSpecArb = (id: (typeof DOC_IDS)[number]): fc.Arbitrary<DocSpec> =>
@@ -117,6 +119,7 @@ const docSpecArb = (id: (typeof DOC_IDS)[number]): fc.Arbitrary<DocSpec> =>
         version: fc.constantFrom(...VERSIONS),
         required: fc.boolean(),
         revocable: fc.boolean(),
+        allowLegacy: weighted([3, fc.constant(false)], [1, fc.constant(true)]),
         applicable: fc.boolean(),
         effectiveAtMs: weighted([2, fc.constant<number | null>(null)], [5, fc.integer({ min: 1000, max: 5000 })]),
         enforceAtMs: weighted([3, fc.constant<number | null>(null)], [5, fc.integer({ min: 1000, max: 7000 })]),
@@ -143,6 +146,7 @@ const stateHistoryArb: fc.Arbitrary<StateHistory> = fc.record({
         [4, fc.integer({ min: 500, max: 7000 })],
         [1, fc.constant<number | null | 'invalid'>('invalid')],
     ),
+    legacyMode: fc.constantFrom<'single' | 'map'>('single', 'map'),
 })
 
 function normalizeDoc(spec: DocSpec): EvaluatedDocumentState {
@@ -157,6 +161,7 @@ function normalizeDoc(spec: DocSpec): EvaluatedDocumentState {
         version: spec.version,
         required: spec.required,
         revocable: spec.revocable,
+        allowLegacy: spec.allowLegacy,
         applicable: spec.applicable,
         revision: spec.revision,
         revisions: null,
@@ -168,9 +173,12 @@ function normalizeDoc(spec: DocSpec): EvaluatedDocumentState {
     }
 }
 
+function modelLegacyForDoc(history: StateHistory, docId: string): number | null {
+    if (history.legacyMode === 'map' && docId === 'marketing') return null
+    return typeof history.legacyMs === 'number' && Number.isFinite(history.legacyMs) ? history.legacyMs : null
+}
+
 function modelEvaluateStatus(history: StateHistory): readonly Entry[] {
-    const validLegacyMs =
-        typeof history.legacyMs === 'number' && Number.isFinite(history.legacyMs) ? history.legacyMs : null
     const latestMap = new Map<string, { event: EventSpec; index: number }>()
     for (let index = 0; index < history.events.length; index++) {
         const event = history.events[index]!
@@ -193,6 +201,7 @@ function modelEvaluateStatus(history: StateHistory): readonly Entry[] {
         const active = effMs === null || history.nowMs >= effMs
         const enforced = active && (enfMs === null || history.nowMs >= enfMs)
         const latest = latestMap.get(doc.id)?.event
+        const validLegacyMs = modelLegacyForDoc(history, doc.id)
 
         let accepted = false
         let legacyAccepted = false
@@ -214,7 +223,13 @@ function modelEvaluateStatus(history: StateHistory): readonly Entry[] {
             } else {
                 revokedAt = new Date(latest.createdAtMs)
             }
-        } else if (effMs !== null && validLegacyMs !== null && validLegacyMs >= effMs) {
+        } else if (
+            doc.applicable &&
+            (doc.required || raw.allowLegacy) &&
+            effMs !== null &&
+            validLegacyMs !== null &&
+            validLegacyMs >= effMs
+        ) {
             legacyAccepted = true
             accepted = true
             acceptedVersion = doc.version
@@ -269,6 +284,8 @@ const STATE_NAMES = [
     'grace-period',
     'enforced',
     'legacy-satisfied',
+    'optional-legacy-opted-in',
+    'per-doc-legacy-map',
     'explicit-revoke-blocks-legacy',
     'stale-version',
     'same-ts-tie-break',
@@ -282,7 +299,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
     owns: ['packages/better-consent/src/service.ts'],
     law: {
         statement:
-            'For every document timeline, event history, evaluation timestamp, and legacyAcceptedAt cutoff, evaluateConsentStatus computes active/enforced grace states, ignores legacyAcceptedAt whenever an explicit event exists, invalidates stale versions, and excludes non-applicable or optional documents from pendingDocuments and enforcedDocuments.',
+            'For every document timeline, event history, evaluation timestamp, and legacyAcceptedAt cutoff, evaluateConsentStatus computes active/enforced grace states, restricts legacy fallback to applicable required (or explicit allowLegacy) documents, ignores legacyAcceptedAt whenever an explicit event exists, invalidates stale versions, and excludes non-applicable or optional documents from pendingDocuments and enforcedDocuments.',
         authority: 'Spec §3.3 state derivation and grace period, AGENTS.md append-only consent rules.',
         limits: 'DB loading and batch writes are covered by ledger-idempotency.oracle.test.ts.',
     },
@@ -305,6 +322,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     events: [],
                     nowMs: 3000,
                     legacyMs: null,
+                    legacyMode: 'single',
                 }),
             },
             {
@@ -320,6 +338,49 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     events: base.events.filter((e) => e.document !== 'terms'),
                     nowMs: 5000,
                     legacyMs: 2000,
+                    legacyMode: 'single',
+                }),
+            },
+            {
+                name: 'optional-allow-legacy-and-map',
+                enters: [
+                    'optional-legacy-opted-in',
+                    'per-doc-legacy-map',
+                    'optional-excluded',
+                    'non-applicable-excluded',
+                ],
+                build: (base) => ({
+                    ...base,
+                    docs: [
+                        {
+                            ...base.docs[0],
+                            required: true,
+                            allowLegacy: true,
+                            applicable: false,
+                            effectiveAtMs: 1000,
+                            enforceAtMs: 1000,
+                        },
+                        {
+                            ...base.docs[1],
+                            required: false,
+                            allowLegacy: true,
+                            applicable: true,
+                            effectiveAtMs: 1000,
+                            enforceAtMs: 1000,
+                        },
+                        {
+                            ...base.docs[2],
+                            required: false,
+                            allowLegacy: false,
+                            applicable: true,
+                            effectiveAtMs: 1000,
+                            enforceAtMs: 1000,
+                        },
+                    ],
+                    events: [],
+                    nowMs: 5000,
+                    legacyMs: 2000,
+                    legacyMode: 'map',
                 }),
             },
             {
@@ -351,6 +412,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     ],
                     nowMs: 5000,
                     legacyMs: 4000,
+                    legacyMode: 'single',
                 }),
             },
             {
@@ -405,6 +467,7 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     ],
                     nowMs: 3000,
                     legacyMs: null,
+                    legacyMode: 'single',
                 }),
             },
             {
@@ -414,18 +477,27 @@ oracleProperty<StateHistory, readonly Entry[]>({
                     ...base,
                     docs: [
                         { ...base.docs[0], required: true, applicable: false, effectiveAtMs: 1000, enforceAtMs: 1000 },
-                        { ...base.docs[1], required: false, applicable: true, effectiveAtMs: 1000, enforceAtMs: 1000 },
+                        {
+                            ...base.docs[1],
+                            required: false,
+                            allowLegacy: false,
+                            applicable: true,
+                            effectiveAtMs: 1000,
+                            enforceAtMs: 1000,
+                        },
                         { ...base.docs[2], required: true, applicable: true, effectiveAtMs: 1000, enforceAtMs: 1000 },
                     ],
                     events: [],
                     nowMs: 3000,
                     legacyMs: 'invalid',
+                    legacyMode: 'single',
                 }),
             },
         ],
     },
     reached: (history) => {
         const states = new Set<string>()
+        if (history.legacyMode === 'map') states.add('per-doc-legacy-map')
         const docsById = new Set<string>()
         for (const ev of history.events) docsById.add(ev.document)
         for (const raw of history.docs) {
@@ -438,20 +510,26 @@ oracleProperty<StateHistory, readonly Entry[]>({
 
             if (!doc.applicable) states.add('non-applicable-excluded')
             if (!doc.required) states.add('optional-excluded')
+            const docLegacyMs = modelLegacyForDoc(history, doc.id)
             if (
                 !docsById.has(doc.id) &&
+                doc.applicable &&
+                (doc.required || raw.allowLegacy) &&
                 effMs !== null &&
-                typeof history.legacyMs === 'number' &&
-                history.legacyMs >= effMs
+                docLegacyMs !== null &&
+                docLegacyMs >= effMs
             ) {
                 states.add('legacy-satisfied')
+                if (!doc.required && raw.allowLegacy) states.add('optional-legacy-opted-in')
             }
             const docEvents = history.events.filter((e) => e.document === doc.id)
             if (
                 docEvents.some((e) => e.action === 'revoke') &&
+                doc.applicable &&
+                (doc.required || raw.allowLegacy) &&
                 effMs !== null &&
-                typeof history.legacyMs === 'number' &&
-                history.legacyMs >= effMs
+                docLegacyMs !== null &&
+                docLegacyMs >= effMs
             ) {
                 states.add('explicit-revoke-blocks-legacy')
             }
@@ -488,7 +566,14 @@ oracleProperty<StateHistory, readonly Entry[]>({
                 : history.legacyMs === 'invalid'
                   ? new Date(Number.NaN)
                   : new Date(history.legacyMs)
-        const result = service.evaluateConsentStatus(docs, events, new Date(history.nowMs), legacyDate)
+        const legacyInput =
+            history.legacyMode === 'map'
+                ? new Map<string, Date | null>([
+                      ['terms', legacyDate],
+                      ['privacy', legacyDate],
+                  ])
+                : legacyDate
+        const result = service.evaluateConsentStatus(docs, events, new Date(history.nowMs), legacyInput)
         observe('status', serializeValue(result))
     },
     check: traceCheck('service/state-resolution'),
