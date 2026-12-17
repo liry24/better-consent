@@ -1074,6 +1074,8 @@ const transportHistoryArb: fc.Arbitrary<TransportHistory> = fc.record({
         '/api/auth-evil/consent/status',
         'https://evil.example/api/auth/consent/status',
         'https://app.example/auth/consent/accept',
+        'https://app.example/custom/auth/consent/accept',
+        'https://app.example/custom/auth/consent/status///',
         '/api/auth/sign-in/email',
         'http://[bad',
     ),
@@ -1083,6 +1085,7 @@ const transportHistoryArb: fc.Arbitrary<TransportHistory> = fc.record({
         '   ',
         'http://app.local',
         'https://app.example/auth/',
+        'https://app.example/custom/auth//',
         'http://[bad-base',
     ),
     locationKind: fc.constantFrom<LocationKind>('none', 'app', 'opaque-null'),
@@ -1097,7 +1100,7 @@ function modelExpectedRequestMatch(url: string, baseURL: string | undefined, loc
     } catch {
         return false
     }
-    const path = target.pathname.replace(/\/$/u, '')
+    const path = target.pathname.replace(/\/+$/u, '')
     const consentSet = new Set(['/consent/status', '/consent/accept', '/consent/revoke'])
     if (baseURL !== undefined && baseURL.trim() !== '') {
         let base: URL
@@ -1106,7 +1109,7 @@ function modelExpectedRequestMatch(url: string, baseURL: string | undefined, loc
         } catch {
             return false
         }
-        const prefix = base.pathname.replace(/\/$/u, '')
+        const prefix = base.pathname.replace(/\/+$/u, '')
         return (
             target.origin === base.origin && path.startsWith(`${prefix}/`) && consentSet.has(path.slice(prefix.length))
         )
@@ -1133,6 +1136,7 @@ const TRANSPORT_STATES = [
     'browser-location-matched',
     'opaque-null-origin-fallback',
     'root-prefix-matched',
+    'multi-trailing-slashes-matched',
     'sibling-prefix-rejected',
     'root-consent-path-matched',
     'unknown-consent-route-rejected',
@@ -1206,6 +1210,16 @@ oracleProperty<TransportHistory, readonly Entry[]>({
                 }),
             },
             {
+                name: 'multi-trailing-slashes',
+                enters: ['multi-trailing-slashes-matched'],
+                build: () => ({
+                    reqUrl: 'https://app.example/custom/auth/consent/status///',
+                    baseUrl: 'https://app.example/custom/auth//',
+                    locationKind: 'none',
+                    responseOk: true,
+                }),
+            },
+            {
                 name: 'sibling-prefix',
                 enters: ['sibling-prefix-rejected'],
                 build: () => ({
@@ -1262,6 +1276,13 @@ oracleProperty<TransportHistory, readonly Entry[]>({
         }
         if (h.baseUrl === 'http://app.local' && h.reqUrl === '/consent/status') {
             states.push('root-prefix-matched')
+        }
+        if (
+            h.baseUrl === 'https://app.example/custom/auth//' &&
+            (h.reqUrl === 'https://app.example/custom/auth/consent/accept' ||
+                h.reqUrl === 'https://app.example/custom/auth/consent/status///')
+        ) {
+            states.push('multi-trailing-slashes-matched')
         }
         if (h.baseUrl === '/api/auth' && h.reqUrl === '/api/auth-evil/consent/status') {
             states.push('sibling-prefix-rejected')

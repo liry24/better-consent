@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
-import { isConsentRequest } from '../../packages/better-consent/src/client-transport'
+import { consentFetchPlugin, isConsentRequest } from '../../packages/better-consent/src/client-transport'
 import {
     collectConsentDatePaths,
+    consentDateHeader,
     consentDateHeaderLimit,
     decodeConsentDates,
     encodeConsentDates,
@@ -114,7 +115,33 @@ describe('wire date transport & SSR origin checks', () => {
         expect(isConsentRequest('/api/auth/consent/status', '/api/auth')).toBe(true)
         expect(isConsentRequest('https://evil.example/api/auth/consent/status', '/api/auth')).toBe(false)
         expect(isConsentRequest('https://app.example/auth/consent/accept', 'https://app.example/auth/')).toBe(true)
+        expect(
+            isConsentRequest('https://app.example/custom/auth/consent/accept', 'https://app.example/custom/auth//'),
+        ).toBe(true)
+        expect(
+            isConsentRequest('https://app.example/custom/auth/consent/status///', 'https://app.example/custom/auth//'),
+        ).toBe(true)
+        expect(isConsentRequest('https://app.example/consent/status', 'https://app.example//')).toBe(true)
         expect(isConsentRequest('https://app.example/auth/sign-in/email', 'https://app.example/auth')).toBe(false)
         expect(isConsentRequest('http://[invalid', '/api/auth')).toBe(false)
+
+        const req: { url: string; baseURL?: string; jsonParser?: (text: string) => unknown } = {
+            url: 'https://app.example/custom/auth/consent/status',
+            baseURL: 'https://app.example/custom/auth//',
+        }
+        const now = new Date('2026-06-01T00:00:00.000Z')
+        const body = { createdAt: now, customMeta: { signedAt: '2020-01-01T00:00:00.000Z' } }
+        const header = encodeConsentDates(body)
+        consentFetchPlugin.hooks.onResponse({
+            request: req,
+            response: new Response(null, { status: 200, headers: { [consentDateHeader]: header } }),
+        } as unknown as Parameters<typeof consentFetchPlugin.hooks.onResponse>[0])
+        expect(req.jsonParser).toBeTypeOf('function')
+        const parsed = req.jsonParser?.(JSON.stringify(body)) as {
+            createdAt: unknown
+            customMeta: { signedAt: unknown }
+        }
+        expect(parsed.createdAt).toBeInstanceOf(Date)
+        expect(typeof parsed.customMeta.signedAt).toBe('string')
     })
 })
