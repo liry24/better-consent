@@ -1296,72 +1296,146 @@ oracleProperty<SignupHistory, readonly Entry[]>({
     ],
 })
 
-type BoundaryScenario = 'off-and-defaults' | 'releases-headers-time-boundaries' | 'request-state-als-isolation'
+type SignupConfigKind = 'omitted' | 'off' | 'empty-object' | 'require-default'
 
-interface SignupBoundaryHistory {
-    readonly scenario: BoundaryScenario
+type SignupBoundaryHistory =
+    | {
+          readonly op: 'config-surface'
+          readonly signupConfigKind: SignupConfigKind
+          readonly hasActiveRequired: boolean
+          readonly submitConsent: boolean
+          readonly checkUnrelatedRoute: boolean
+      }
+    | {
+          readonly op: 'release-boundary'
+          readonly atExactBoundary: boolean
+          readonly dynHeaderVer: '1.0' | '2.5'
+          readonly includeDynHeader: boolean
+          readonly attemptOmitFirst: boolean
+          readonly runNullBodyAccept: boolean
+      }
+    | {
+          readonly op: 'als-isolation'
+          readonly runOutsideCreate: boolean
+          readonly runNestedInAfter: boolean
+          readonly runSharedAlsDupThenOmit: boolean
+          readonly runOutsideHookInvoke: boolean
+      }
+
+const BOUNDARY_STATES = [
+    'signup-disabled-surface',
+    'require-missing-consent',
+    'require-zero-active',
+    'release-exact-effective-at',
+    'null-body-accept',
+    'als-isolation-verified',
+] as const
+
+type BoundaryState = (typeof BOUNDARY_STATES)[number]
+
+function reachSignupBoundary(h: SignupBoundaryHistory): readonly BoundaryState[] {
+    if (h.op === 'config-surface') {
+        if (h.signupConfigKind !== 'require-default') return ['signup-disabled-surface']
+        if (!h.hasActiveRequired && !h.submitConsent) return ['require-zero-active']
+        return h.submitConsent ? [] : ['require-missing-consent']
+    }
+    if (h.op === 'release-boundary') {
+        const out: BoundaryState[] = []
+        if (h.atExactBoundary) out.push('release-exact-effective-at')
+        if (h.runNullBodyAccept) out.push('null-body-accept')
+        return out
+    }
+    return ['als-isolation-verified']
 }
-
-const BOUNDARY_STATES: readonly BoundaryScenario[] = [
-    'off-and-defaults',
-    'releases-headers-time-boundaries',
-    'request-state-als-isolation',
-]
 
 function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
-    switch (h.scenario) {
-        case 'off-and-defaults':
-            return [
-                [
-                    'boundary',
-                    {
-                        undefSignupOff: { hasBefore: true, beforeNull: true, hasAfter: true, afterUndef: true },
-                        explicitOff: { hasBefore: true, beforeNull: true, hasAfter: true, afterUndef: true },
-                        emptyObjOff: { hasBefore: true, beforeNull: true, hasAfter: true, afterUndef: true },
-                        undefPathMatched: false,
-                        otherPathOkStatus: 200,
-                        defaultReqOmitStatus: 400,
-                        defaultReqValidStatus: 200,
-                        defaultReqConsentCount: 1,
-                        zeroActiveRequiredAllowsOmitStatus: 200,
-                        zeroActiveRequiredConsentCount: 0,
-                    },
-                ],
-            ]
-        case 'releases-headers-time-boundaries':
-            return [
-                [
-                    'boundary',
-                    {
-                        omitMissingDocs: ['managedDoc', 'pastDoc'],
-                        omitMissingCount: 2,
-                        acceptedAtExactBoundaryStatus: 200,
-                        acceptedAtExactBoundaryDocs: ['managedDoc@2.0', 'pastDoc@1.0', 'dynHeaderDoc@2.5'],
-                        nullBodyAcceptStatus: 200,
-                        nullBodyContextSawUndef: true,
-                        nullBodyConsentCount: 0,
-                    },
-                ],
-            ]
-        case 'request-state-als-isolation':
-            return [
-                [
-                    'boundary',
-                    {
-                        outsideAlsCreateUserConsentCount: 0,
-                        outsideAlsCreateUserThrew: false,
-                        outsideAlsBeforeHookThrew: false,
-                        nestedCreateUserNoDupConsentCount: 1,
-                        sharedAlsDupThenOmitConsentCount: 0,
-                    },
-                ],
-            ]
-        default: {
-            const impossible: never = h.scenario
-            throw new Error(`Unhandled boundary scenario: ${String(impossible)}`)
-        }
+    if (h.op === 'config-surface') {
+        const hooksActive = h.signupConfigKind === 'require-default'
+        const signupShouldFail =
+            hooksActive && ((h.hasActiveRequired && !h.submitConsent) || (!h.hasActiveRequired && h.submitConsent))
+        const consentCount = hooksActive && h.hasActiveRequired && h.submitConsent ? 1 : 0
+        return [
+            [
+                'boundary',
+                {
+                    hasBefore: true,
+                    beforeNull: !hooksActive,
+                    hasAfter: true,
+                    afterUndef: !hooksActive,
+                    undefPathMatched: hooksActive ? false : null,
+                    unrelatedOkStatus: h.checkUnrelatedRoute ? 200 : null,
+                    signupStatus: signupShouldFail ? 400 : 200,
+                    consentCount,
+                },
+            ],
+        ]
     }
+    if (h.op === 'release-boundary') {
+        const managedVer = h.atExactBoundary ? '2.0' : '1.0'
+        const expectedDocs = [`managedDoc@${managedVer}`, 'pastDoc@1.0']
+        if (h.includeDynHeader) expectedDocs.push(`dynHeaderDoc@${h.dynHeaderVer}`)
+        return [
+            [
+                'boundary',
+                {
+                    omitMissingDocs: h.attemptOmitFirst ? ['managedDoc', 'pastDoc'] : null,
+                    omitMissingCount: h.attemptOmitFirst ? 2 : null,
+                    acceptedAtBoundaryStatus: 200,
+                    acceptedAtBoundaryDocs: expectedDocs,
+                    nullBodyAcceptStatus: h.runNullBodyAccept ? 200 : null,
+                    nullBodyContextSawUndef: h.runNullBodyAccept ? true : null,
+                    nullBodyConsentCount: h.runNullBodyAccept ? 0 : null,
+                },
+            ],
+        ]
+    }
+    return [
+        [
+            'boundary',
+            {
+                outsideAlsCreateUserConsentCount: h.runOutsideCreate ? 0 : null,
+                outsideAlsCreateUserThrew: h.runOutsideCreate ? false : null,
+                outsideAlsBeforeHookThrew: h.runOutsideHookInvoke ? false : null,
+                nestedCreateUserNoDupConsentCount: h.runNestedInAfter ? 1 : null,
+                sharedAlsDupThenOmitConsentCount: h.runSharedAlsDupThenOmit ? 0 : null,
+            },
+        ],
+    ]
 }
+
+const signupBoundaryArb: fc.Arbitrary<SignupBoundaryHistory> = weighted(
+    [
+        3,
+        fc.record({
+            op: fc.constant('config-surface' as const),
+            signupConfigKind: fc.constantFrom<SignupConfigKind>('omitted', 'off', 'empty-object', 'require-default'),
+            hasActiveRequired: fc.boolean(),
+            submitConsent: fc.boolean(),
+            checkUnrelatedRoute: fc.boolean(),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('release-boundary' as const),
+            atExactBoundary: fc.boolean(),
+            dynHeaderVer: fc.constantFrom<'1.0' | '2.5'>('1.0', '2.5'),
+            includeDynHeader: fc.boolean(),
+            attemptOmitFirst: fc.boolean(),
+            runNullBodyAccept: fc.boolean(),
+        }),
+    ],
+    [
+        2,
+        fc.record({
+            op: fc.constant('als-isolation' as const),
+            runOutsideCreate: fc.boolean(),
+            runNestedInAfter: fc.boolean(),
+            runSharedAlsDupThenOmit: fc.boolean(),
+            runOutsideHookInvoke: fc.boolean(),
+        }),
+    ],
+)
 
 oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
     id: 'signup/boundaries-and-request-state',
@@ -1373,103 +1447,143 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
         limits: 'Drives createSignupIntegration directly and via real Better Auth in-memory instances.',
     },
     histories: {
-        arbitrary: fc.record({
-            scenario: fc.constantFrom<BoundaryScenario>(...BOUNDARY_STATES),
-        }),
-        runs: 12,
+        arbitrary: signupBoundaryArb,
+        runs: 24,
         fixedSeeds: SEEDS,
         states: BOUNDARY_STATES,
-        constructed: BOUNDARY_STATES.map((scenario) => ({
-            name: scenario,
-            enters: [scenario],
-            build: () => ({ scenario }),
-        })),
+        constructed: [
+            {
+                name: 'omitted-surface',
+                enters: ['signup-disabled-surface'],
+                build: () => ({
+                    op: 'config-surface',
+                    signupConfigKind: 'omitted',
+                    hasActiveRequired: true,
+                    submitConsent: false,
+                    checkUnrelatedRoute: false,
+                }),
+            },
+            {
+                name: 'off-surface',
+                enters: ['signup-disabled-surface'],
+                build: () => ({
+                    op: 'config-surface',
+                    signupConfigKind: 'off',
+                    hasActiveRequired: true,
+                    submitConsent: false,
+                    checkUnrelatedRoute: true,
+                }),
+            },
+            {
+                name: 'empty-object-surface',
+                enters: ['signup-disabled-surface'],
+                build: () => ({
+                    op: 'config-surface',
+                    signupConfigKind: 'empty-object',
+                    hasActiveRequired: true,
+                    submitConsent: false,
+                    checkUnrelatedRoute: false,
+                }),
+            },
+            {
+                name: 'require-missing-default',
+                enters: ['require-missing-consent'],
+                build: () => ({
+                    op: 'config-surface',
+                    signupConfigKind: 'require-default',
+                    hasActiveRequired: true,
+                    submitConsent: false,
+                    checkUnrelatedRoute: true,
+                }),
+            },
+            {
+                name: 'require-zero-active-omitted',
+                enters: ['require-zero-active'],
+                build: () => ({
+                    op: 'config-surface',
+                    signupConfigKind: 'require-default',
+                    hasActiveRequired: false,
+                    submitConsent: false,
+                    checkUnrelatedRoute: false,
+                }),
+            },
+            {
+                name: 'exact-release-and-null-body',
+                enters: ['release-exact-effective-at', 'null-body-accept'],
+                build: () => ({
+                    op: 'release-boundary',
+                    atExactBoundary: true,
+                    dynHeaderVer: '2.5',
+                    includeDynHeader: true,
+                    attemptOmitFirst: true,
+                    runNullBodyAccept: true,
+                }),
+            },
+            {
+                name: 'request-state-als-isolation',
+                enters: ['als-isolation-verified'],
+                build: () => ({
+                    op: 'als-isolation',
+                    runOutsideCreate: true,
+                    runNestedInAfter: true,
+                    runSharedAlsDupThenOmit: true,
+                    runOutsideHookInvoke: true,
+                }),
+            },
+        ],
     },
-    reached: (h) => [h.scenario],
+    reached: reachSignupBoundary,
     model: modelSignupBoundary,
     driver: async (h, observe) => {
         const mods = await loadSignupModules(observe)
         if (!mods) return
 
         try {
-            if (h.scenario === 'off-and-defaults') {
-                const rt = {
-                    documents: { terms: { version: '1.0' } },
-                }
+            if (h.op === 'config-surface') {
+                const docDef: Record<string, { version: string; required?: boolean; when?: () => boolean }> =
+                    h.hasActiveRequired
+                        ? { terms: { version: '1.0' } }
+                        : { regionOnly: { version: '1.0', required: true, when: () => false } }
+                const rt = { documents: docDef }
                 const cfg = mods.schemaMod.buildConsentConfig(rt)
                 const svc = mods.serviceMod.createConsentService(rt, cfg)
-                const resUndef = mods.signupMod.createSignupIntegration(rt, cfg, svc, undefined)
-                const resOff = mods.signupMod.createSignupIntegration(rt, cfg, svc, { mode: 'off' })
-                const resEmpty = mods.signupMod.createSignupIntegration(rt, cfg, svc, {})
-                const resReqDefault = mods.signupMod.createSignupIntegration(rt, cfg, svc, { mode: 'require' })
-
-                const undefPathMatched = resReqDefault.beforeHook
-                    ? resReqDefault.beforeHook.matcher({ path: undefined } as unknown as Parameters<
-                          NonNullable<typeof resReqDefault.beforeHook>['matcher']
+                const integrationInput =
+                    h.signupConfigKind === 'omitted'
+                        ? undefined
+                        : h.signupConfigKind === 'off'
+                          ? { mode: 'off' as const }
+                          : h.signupConfigKind === 'empty-object'
+                            ? {}
+                            : { mode: 'require' as const }
+                const integration = mods.signupMod.createSignupIntegration(rt, cfg, svc, integrationInput)
+                const undefPathMatched = integration.beforeHook
+                    ? integration.beforeHook.matcher({ path: undefined } as unknown as Parameters<
+                          NonNullable<typeof integration.beforeHook>['matcher']
                       >[0])
                     : null
 
-                const tablesA: Record<string, unknown[]> = {
-                    user: [],
-                    session: [],
-                    account: [],
-                    verification: [],
-                    consent: [],
-                }
-                const authDefault = betterAuth({
-                    database: memoryAdapter(tablesA),
-                    baseURL: 'http://localhost:3000',
-                    secret: 'oracle-signup-default-secret-more-than-32',
-                    logger: { disabled: true },
-                    emailAndPassword: {
-                        enabled: true,
-                        password: {
-                            hash: async (p) => `plain:${p}`,
-                            verify: async ({ hash, password }) => hash === `plain:${password}`,
-                        },
-                    },
-                    plugins: [
-                        mods.pluginMod.consent({
-                            documents: { terms: { version: '1.0' } },
-                            signup: { mode: 'require' },
-                            hooks: {},
-                        }),
-                    ],
-                })
-                const okRes = await authDefault.handler(new Request('http://localhost:3000/api/auth/ok'))
-                const omitRes = await authDefault.handler(
-                    new Request('http://localhost:3000/api/auth/sign-up/email', {
-                        method: 'POST',
-                        headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
-                        body: JSON.stringify({ name: 'Bob', email: 'bob@example.com', password: 'password1234' }),
-                    }),
-                )
-                const validRes = await authDefault.handler(
-                    new Request('http://localhost:3000/api/auth/sign-up/email', {
-                        method: 'POST',
-                        headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
-                        body: JSON.stringify({
-                            name: 'Bob',
-                            email: 'bob@example.com',
-                            password: 'password1234',
-                            consent: [{ document: 'terms', version: '1.0' }],
-                        }),
-                    }),
-                )
+                const pluginSignupOption =
+                    h.signupConfigKind === 'omitted'
+                        ? undefined
+                        : h.signupConfigKind === 'off'
+                          ? ({ mode: 'off' } as const)
+                          : h.signupConfigKind === 'empty-object'
+                            ? {}
+                            : ({ mode: 'require' } as const)
 
-                // activeRequired.length === 0 under require mode
-                const tablesZeroReq: Record<string, unknown[]> = {
+                const tables: Record<string, unknown[]> = {
                     user: [],
                     session: [],
                     account: [],
                     verification: [],
                     consent: [],
                 }
-                const authZeroReq = betterAuth({
-                    database: memoryAdapter(tablesZeroReq),
+                const auth = betterAuth({
+                    database: memoryAdapter(tables),
                     baseURL: 'http://localhost:3000',
-                    secret: 'oracle-signup-zero-req-secret-more-than-32',
+                    secret: 'oracle-signup-surface-secret-more-than-32',
                     logger: { disabled: true },
+                    advanced: { disableOriginCheck: false, disableCSRFCheck: false },
                     emailAndPassword: {
                         enabled: true,
                         password: {
@@ -1479,56 +1593,54 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                     },
                     plugins: [
                         mods.pluginMod.consent({
-                            documents: {
-                                regionOnly: { version: '1.0', required: true, when: () => false },
-                            },
-                            signup: { mode: 'require' },
+                            documents: docDef,
+                            ...(pluginSignupOption !== undefined ? { signup: pluginSignupOption } : {}),
+                            ...(h.hasActiveRequired ? { hooks: {} } : {}),
                         }),
                     ],
                 })
-                const zeroReqRes = await authZeroReq.handler(
+                const okRes = h.checkUnrelatedRoute
+                    ? await auth.handler(new Request('http://localhost:3000/api/auth/ok'))
+                    : null
+                const signupBody: Record<string, unknown> = {
+                    name: 'Bob',
+                    email: 'bob@example.com',
+                    password: 'password1234',
+                }
+                if (h.submitConsent) {
+                    signupBody['consent'] = h.hasActiveRequired
+                        ? [{ document: 'terms', version: '1.0' }]
+                        : [{ document: 'regionOnly', version: '1.0' }]
+                }
+                const signupRes = await auth.handler(
                     new Request('http://localhost:3000/api/auth/sign-up/email', {
                         method: 'POST',
                         headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
-                        body: JSON.stringify({ name: 'Zed', email: 'zed@example.com', password: 'password1234' }),
+                        body: JSON.stringify(signupBody),
                     }),
                 )
 
                 observe('boundary', {
-                    undefSignupOff: {
-                        hasBefore: Object.hasOwn(resUndef ?? {}, 'beforeHook'),
-                        beforeNull: resUndef?.beforeHook === null,
-                        hasAfter: Object.hasOwn(resUndef ?? {}, 'createAfterDatabaseHook'),
-                        afterUndef: resUndef?.createAfterDatabaseHook === undefined,
-                    },
-                    explicitOff: {
-                        hasBefore: Object.hasOwn(resOff ?? {}, 'beforeHook'),
-                        beforeNull: resOff?.beforeHook === null,
-                        hasAfter: Object.hasOwn(resOff ?? {}, 'createAfterDatabaseHook'),
-                        afterUndef: resOff?.createAfterDatabaseHook === undefined,
-                    },
-                    emptyObjOff: {
-                        hasBefore: Object.hasOwn(resEmpty ?? {}, 'beforeHook'),
-                        beforeNull: resEmpty?.beforeHook === null,
-                        hasAfter: Object.hasOwn(resEmpty ?? {}, 'createAfterDatabaseHook'),
-                        afterUndef: resEmpty?.createAfterDatabaseHook === undefined,
-                    },
+                    hasBefore: Object.hasOwn(integration, 'beforeHook'),
+                    beforeNull: integration.beforeHook === null,
+                    hasAfter: Object.hasOwn(integration, 'createAfterDatabaseHook'),
+                    afterUndef: integration.createAfterDatabaseHook === undefined,
                     undefPathMatched,
-                    otherPathOkStatus: okRes.status,
-                    defaultReqOmitStatus: omitRes.status,
-                    defaultReqValidStatus: validRes.status,
-                    defaultReqConsentCount: tablesA.consent!.length,
-                    zeroActiveRequiredAllowsOmitStatus: zeroReqRes.status,
-                    zeroActiveRequiredConsentCount: tablesZeroReq.consent!.length,
+                    unrelatedOkStatus: okRes?.status ?? null,
+                    signupStatus: signupRes.status,
+                    consentCount: tables.consent!.length,
                 })
                 return
             }
 
-            if (h.scenario === 'releases-headers-time-boundaries') {
+            if (h.op === 'release-boundary') {
                 const exactNow = new Date('2026-06-01T00:00:00.000Z')
+                const preReleaseNow = new Date('2026-05-15T00:00:00.000Z')
                 const pastDate = new Date('2026-05-01T00:00:00.000Z')
+                const simNow = h.atExactBoundary ? exactNow : preReleaseNow
+                const managedVer = h.atExactBoundary ? '2.0' : '1.0'
                 vi.useFakeTimers({ toFake: ['Date'] })
-                vi.setSystemTime(exactNow)
+                vi.setSystemTime(simNow)
                 try {
                     const tables: Record<string, unknown[]> = {
                         user: [],
@@ -1554,6 +1666,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                         baseURL: 'http://localhost:3000',
                         secret: 'oracle-signup-releases-secret-more-32',
                         logger: { disabled: true },
+                        advanced: { disableOriginCheck: false, disableCSRFCheck: false },
                         emailAndPassword: {
                             enabled: true,
                             password: {
@@ -1581,101 +1694,133 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                         ],
                     })
 
-                    const omitRes = await auth.handler(
-                        new Request('http://localhost:3000/api/auth/sign-up/email', {
-                            method: 'POST',
-                            headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
-                            body: JSON.stringify({ name: 'Sam', email: 'sam@example.com', password: 'password1234' }),
-                        }),
-                    )
-                    const omitJson = (await omitRes.json().catch(() => ({}))) as { missingDocuments?: unknown }
-                    const omitMissingDocs = Array.isArray(omitJson.missingDocuments)
-                        ? omitJson.missingDocuments.filter((d): d is string => typeof d === 'string')
-                        : []
+                    let omitMissingDocs: string[] | null = null
+                    let omitMissingCount: number | null = null
+                    if (h.attemptOmitFirst) {
+                        const omitRes = await auth.handler(
+                            new Request('http://localhost:3000/api/auth/sign-up/email', {
+                                method: 'POST',
+                                headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
+                                body: JSON.stringify({
+                                    name: 'Sam',
+                                    email: 'sam@example.com',
+                                    password: 'password1234',
+                                }),
+                            }),
+                        )
+                        const omitJson = (await omitRes.json().catch(() => ({}))) as { missingDocuments?: unknown }
+                        omitMissingDocs = Array.isArray(omitJson.missingDocuments)
+                            ? omitJson.missingDocuments.filter((d): d is string => typeof d === 'string')
+                            : []
+                        omitMissingCount = omitMissingDocs.length
+                    }
+
+                    const submitDocs: { document: string; version: string }[] = [
+                        { document: 'managedDoc', version: managedVer },
+                        { document: 'pastDoc', version: '1.0' },
+                    ]
+                    if (h.includeDynHeader) {
+                        submitDocs.push({ document: 'dynHeaderDoc', version: h.dynHeaderVer })
+                    }
+
+                    const okHeaders: Record<string, string> = {
+                        origin: 'http://localhost:3000',
+                        'content-type': 'application/json',
+                    }
+                    if (h.dynHeaderVer === '2.5') {
+                        okHeaders['x-dyn-ver'] = '2.5'
+                    }
 
                     const okRes = await auth.handler(
                         new Request('http://localhost:3000/api/auth/sign-up/email', {
                             method: 'POST',
-                            headers: {
-                                origin: 'http://localhost:3000',
-                                'content-type': 'application/json',
-                                'x-dyn-ver': '2.5',
-                            },
+                            headers: okHeaders,
                             body: JSON.stringify({
                                 name: 'Sam',
                                 email: 'sam@example.com',
                                 password: 'password1234',
-                                consent: [
-                                    { document: 'managedDoc', version: '2.0' },
-                                    { document: 'pastDoc', version: '1.0' },
-                                    { document: 'dynHeaderDoc', version: '2.5' },
-                                ],
+                                consent: submitDocs,
                             }),
                         }),
                     )
 
-                    // Accept mode with non-object body (`null`) passed to sanitizeSignupBody via beforeHook directly
-                    let nullBodyContextSawUndef = false
-                    const acceptTables: Record<string, unknown[]> = {
-                        user: [],
-                        session: [],
-                        account: [],
-                        verification: [],
-                        consent: [],
-                    }
-                    const authAccept = betterAuth({
-                        database: memoryAdapter(acceptTables),
-                        baseURL: 'http://localhost:3000',
-                        secret: 'oracle-signup-null-body-secret-more-32',
-                        logger: { disabled: true },
-                        plugins: [
-                            mods.pluginMod.consent({
+                    let nullBodyAcceptStatus: number | null = null
+                    let nullBodyContextSawUndef: boolean | null = null
+                    let nullBodyConsentCount: number | null = null
+                    if (h.runNullBodyAccept) {
+                        let sawUndef = false
+                        const acceptTables: Record<string, unknown[]> = {
+                            user: [],
+                            session: [],
+                            account: [],
+                            verification: [],
+                            consent: [],
+                        }
+                        const authAccept = betterAuth({
+                            database: memoryAdapter(acceptTables),
+                            baseURL: 'http://localhost:3000',
+                            secret: 'oracle-signup-null-body-secret-more-32',
+                            logger: { disabled: true },
+                            advanced: { disableOriginCheck: false, disableCSRFCheck: false },
+                            plugins: [
+                                mods.pluginMod.consent({
+                                    context: ({ body }) => {
+                                        if (body === undefined) sawUndef = true
+                                        return {}
+                                    },
+                                    documents: { terms: { version: '1.0' } },
+                                    signup: { mode: 'accept' },
+                                }),
+                            ],
+                        })
+                        const acceptCtx = await authAccept.$context
+                        const acceptHook = mods.signupMod.createSignupIntegration(
+                            {
                                 context: ({ body }) => {
-                                    if (body === undefined) nullBodyContextSawUndef = true
+                                    if (body === undefined) sawUndef = true
                                     return {}
                                 },
                                 documents: { terms: { version: '1.0' } },
                                 signup: { mode: 'accept' },
-                            }),
-                        ],
-                    })
-                    const acceptCtx = await authAccept.$context
-                    const acceptHook = mods.signupMod.createSignupIntegration(
-                        {
-                            context: ({ body }) => {
-                                if (body === undefined) nullBodyContextSawUndef = true
-                                return {}
                             },
-                            documents: { terms: { version: '1.0' } },
-                            signup: { mode: 'accept' },
-                        },
-                        mods.schemaMod.buildConsentConfig({ documents: { terms: { version: '1.0' } } }),
-                        mods.serviceMod.createConsentService(
-                            { documents: { terms: { version: '1.0' } } },
                             mods.schemaMod.buildConsentConfig({ documents: { terms: { version: '1.0' } } }),
-                        ),
-                        { mode: 'accept' },
-                    )
-                    const nullBodyCall = await settled(async () => {
-                        if (acceptHook?.beforeHook) {
-                            const fn = acceptHook.beforeHook.handler as unknown as (input: unknown) => Promise<unknown>
-                            await runWithRequestState(new WeakMap(), () =>
-                                fn({ path: '/sign-up/email', headers: new Headers(), body: null, context: acceptCtx }),
-                            )
-                        }
-                        return 'ok'
-                    })
+                            mods.serviceMod.createConsentService(
+                                { documents: { terms: { version: '1.0' } } },
+                                mods.schemaMod.buildConsentConfig({ documents: { terms: { version: '1.0' } } }),
+                            ),
+                            { mode: 'accept' },
+                        )
+                        const nullBodyCall = await settled(async () => {
+                            if (acceptHook?.beforeHook) {
+                                const fn = acceptHook.beforeHook.handler as unknown as (
+                                    input: unknown,
+                                ) => Promise<unknown>
+                                await runWithRequestState(new WeakMap(), () =>
+                                    fn({
+                                        path: '/sign-up/email',
+                                        headers: new Headers(),
+                                        body: null,
+                                        context: acceptCtx,
+                                    }),
+                                )
+                            }
+                            return 'ok'
+                        })
+                        nullBodyAcceptStatus = 'returned' in nullBodyCall ? 200 : 500
+                        nullBodyContextSawUndef = sawUndef
+                        nullBodyConsentCount = acceptTables.consent!.length
+                    }
 
                     observe('boundary', {
                         omitMissingDocs,
-                        omitMissingCount: omitMissingDocs.length,
-                        acceptedAtExactBoundaryStatus: okRes.status,
-                        acceptedAtExactBoundaryDocs: (tables.consent as { document: string; version: string }[]).map(
+                        omitMissingCount,
+                        acceptedAtBoundaryStatus: okRes.status,
+                        acceptedAtBoundaryDocs: (tables.consent as { document: string; version: string }[]).map(
                             (r) => `${r.document}@${r.version}`,
                         ),
-                        nullBodyAcceptStatus: 'returned' in nullBodyCall ? 200 : 500,
+                        nullBodyAcceptStatus,
                         nullBodyContextSawUndef,
-                        nullBodyConsentCount: acceptTables.consent!.length,
+                        nullBodyConsentCount,
                     })
                 } finally {
                     vi.useRealTimers()
@@ -1683,8 +1828,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                 return
             }
 
-            // scenario === 'request-state-als-isolation'
-            // A & B: createUser outside ALS (hasRequestState() === false) AND duplicate createUser inside accept.after
+            // op === 'als-isolation'
             const tables: Record<string, unknown[]> = {
                 user: [],
                 session: [],
@@ -1699,6 +1843,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                 baseURL: 'http://localhost:3000',
                 secret: 'oracle-signup-als-secret-more-than-32',
                 logger: { disabled: true },
+                advanced: { disableOriginCheck: false, disableCSRFCheck: false },
                 emailAndPassword: {
                     enabled: true,
                     requireEmailVerification: true,
@@ -1729,103 +1874,115 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                 await authCtx.internalAdapter.createUser({ email, name }, { method: 'test' })
             }
 
-            // A: createUser completely outside Better Auth ALS (`hasRequestState() === false`)
-            const outsideCreateOutcome = await settled(() =>
-                authCtx.internalAdapter.createUser(
-                    { email: 'outside@example.com', name: 'Outside User' },
-                    { method: 'test' },
-                ),
-            )
-            const outsideAlsCreateUserConsentCount = tables.consent!.length
-
-            // B: signup creates user #1 AND accept.after creates nested user #2 inside same ALS request
-            await auth.api.signUpEmail({
-                body: {
-                    name: 'Primary User',
-                    email: 'primary@example.com',
-                    password: 'password1234',
-                    consent: [{ document: 'terms', version: '1.0' }],
-                } as unknown as NonNullable<Parameters<typeof auth.api.signUpEmail>[0]>['body'],
-            })
-            const nestedCreateUserNoDupConsentCount = tables.consent!.length
-
-            // C: Shared ALS across duplicate-synthetic signup + fresh accept-omitted signup
-            const sharedTables: Record<string, unknown[]> = {
-                user: [
-                    {
-                        id: 'dup_u1',
-                        email: 'dup@example.com',
-                        name: 'Dup',
-                        emailVerified: false,
-                        createdAt: new Date('2026-01-01T00:00:00.000Z'),
-                        updatedAt: new Date('2026-01-01T00:00:00.000Z'),
-                    },
-                ],
-                session: [],
-                account: [],
-                verification: [],
-                consent: [],
+            let outsideAlsCreateUserConsentCount: number | null = null
+            let outsideAlsCreateUserThrew: boolean | null = null
+            if (h.runOutsideCreate) {
+                const outsideCreateOutcome = await settled(() =>
+                    authCtx.internalAdapter.createUser(
+                        { email: 'outside@example.com', name: 'Outside User' },
+                        { method: 'test' },
+                    ),
+                )
+                outsideAlsCreateUserConsentCount = tables.consent!.length
+                outsideAlsCreateUserThrew = 'threw' in outsideCreateOutcome
             }
-            const sharedAuth = betterAuth({
-                database: memoryAdapter(sharedTables),
-                baseURL: 'http://localhost:3000',
-                secret: 'oracle-signup-shared-als-more-than-32',
-                logger: { disabled: true },
-                emailAndPassword: {
-                    enabled: true,
-                    requireEmailVerification: true,
-                    password: {
-                        hash: async (p) => `plain:${p}`,
-                        verify: async ({ hash, password }) => hash === `plain:${password}`,
-                    },
-                },
-                plugins: [
-                    mods.pluginMod.consent({
-                        documents: { terms: { version: '1.0', required: false, revocable: true } },
-                        signup: { mode: 'accept' },
-                    }),
-                ],
-            })
-            await runWithRequestState(new WeakMap(), async () => {
-                await sharedAuth.api.signUpEmail({
+
+            let nestedCreateUserNoDupConsentCount: number | null = null
+            if (h.runNestedInAfter) {
+                const beforeLen = tables.consent!.length
+                await auth.api.signUpEmail({
                     body: {
-                        name: 'Dup',
-                        email: 'dup@example.com',
+                        name: 'Primary User',
+                        email: 'primary@example.com',
                         password: 'password1234',
                         consent: [{ document: 'terms', version: '1.0' }],
-                    } as unknown as NonNullable<Parameters<typeof sharedAuth.api.signUpEmail>[0]>['body'],
+                    } as unknown as NonNullable<Parameters<typeof auth.api.signUpEmail>[0]>['body'],
                 })
-                await sharedAuth.api.signUpEmail({
-                    body: {
-                        name: 'Fresh Omit',
-                        email: 'fresh-omit@example.com',
-                        password: 'password1234',
-                    },
-                })
-            })
-            const sharedAlsDupThenOmitConsentCount = sharedTables.consent!.length
+                nestedCreateUserNoDupConsentCount = tables.consent!.length - beforeLen
+            }
 
-            // D: invoke beforeHook.handler directly outside ALS (`hasRequestState() === false`)
-            const sharedCtx = await sharedAuth.$context
-            const directRt = { documents: { terms: { version: '1.0', required: false, revocable: true } } }
-            const directCfg = mods.schemaMod.buildConsentConfig(directRt)
-            const directSvc = mods.serviceMod.createConsentService(directRt, directCfg)
-            const directSignup = mods.signupMod.createSignupIntegration(directRt, directCfg, directSvc, {
-                mode: 'accept',
-            })
-            const outsideHookOutcome = await settled(async () => {
-                if (hasRequestState && (await hasRequestState())) throw new Error('unexpected request state')
-                if (directSignup?.beforeHook) {
-                    const fn = directSignup.beforeHook.handler as unknown as (input: unknown) => Promise<unknown>
-                    await fn({ path: '/sign-up/email', headers: new Headers(), body: {}, context: sharedCtx })
+            let sharedAlsDupThenOmitConsentCount: number | null = null
+            if (h.runSharedAlsDupThenOmit) {
+                const sharedTables: Record<string, unknown[]> = {
+                    user: [
+                        {
+                            id: 'dup_u1',
+                            email: 'dup@example.com',
+                            name: 'Dup',
+                            emailVerified: false,
+                            createdAt: new Date('2026-01-01T00:00:00.000Z'),
+                            updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+                        },
+                    ],
+                    session: [],
+                    account: [],
+                    verification: [],
+                    consent: [],
                 }
-                return 'ok'
-            })
+                const sharedAuth = betterAuth({
+                    database: memoryAdapter(sharedTables),
+                    baseURL: 'http://localhost:3000',
+                    secret: 'oracle-signup-shared-als-more-than-32',
+                    logger: { disabled: true },
+                    advanced: { disableOriginCheck: false, disableCSRFCheck: false },
+                    emailAndPassword: {
+                        enabled: true,
+                        requireEmailVerification: true,
+                        password: {
+                            hash: async (p) => `plain:${p}`,
+                            verify: async ({ hash, password }) => hash === `plain:${password}`,
+                        },
+                    },
+                    plugins: [
+                        mods.pluginMod.consent({
+                            documents: { terms: { version: '1.0', required: false, revocable: true } },
+                            signup: { mode: 'accept' },
+                        }),
+                    ],
+                })
+                await runWithRequestState(new WeakMap(), async () => {
+                    await sharedAuth.api.signUpEmail({
+                        body: {
+                            name: 'Dup',
+                            email: 'dup@example.com',
+                            password: 'password1234',
+                            consent: [{ document: 'terms', version: '1.0' }],
+                        } as unknown as NonNullable<Parameters<typeof sharedAuth.api.signUpEmail>[0]>['body'],
+                    })
+                    await sharedAuth.api.signUpEmail({
+                        body: {
+                            name: 'Fresh Omit',
+                            email: 'fresh-omit@example.com',
+                            password: 'password1234',
+                        },
+                    })
+                })
+                sharedAlsDupThenOmitConsentCount = sharedTables.consent!.length
+            }
+
+            let outsideAlsBeforeHookThrew: boolean | null = null
+            if (h.runOutsideHookInvoke) {
+                const directRt = { documents: { terms: { version: '1.0', required: false, revocable: true } } }
+                const directCfg = mods.schemaMod.buildConsentConfig(directRt)
+                const directSvc = mods.serviceMod.createConsentService(directRt, directCfg)
+                const directSignup = mods.signupMod.createSignupIntegration(directRt, directCfg, directSvc, {
+                    mode: 'accept',
+                })
+                const outsideHookOutcome = await settled(async () => {
+                    if (hasRequestState && (await hasRequestState())) throw new Error('unexpected request state')
+                    if (directSignup?.beforeHook) {
+                        const fn = directSignup.beforeHook.handler as unknown as (input: unknown) => Promise<unknown>
+                        await fn({ path: '/sign-up/email', headers: new Headers(), body: {}, context: authCtx })
+                    }
+                    return 'ok'
+                })
+                outsideAlsBeforeHookThrew = 'threw' in outsideHookOutcome
+            }
 
             observe('boundary', {
                 outsideAlsCreateUserConsentCount,
-                outsideAlsCreateUserThrew: 'threw' in outsideCreateOutcome,
-                outsideAlsBeforeHookThrew: 'threw' in outsideHookOutcome,
+                outsideAlsCreateUserThrew,
+                outsideAlsBeforeHookThrew,
                 nestedCreateUserNoDupConsentCount,
                 sharedAlsDupThenOmitConsentCount,
             })
@@ -1848,11 +2005,11 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
         {
             name: 'exact effectiveAt timestamp rejected as future',
             law: 'signup/boundaries-and-request-state',
-            history: { constructed: 'releases-headers-time-boundaries' },
+            history: { constructed: 'exact-release-and-null-body' },
             corrupt: (trace) =>
                 replaceAt(trace, 'boundary', (v) => ({
                     ...(v as Record<string, unknown>),
-                    acceptedAtExactBoundaryStatus: 409,
+                    acceptedAtBoundaryStatus: 409,
                 })),
         },
     ],

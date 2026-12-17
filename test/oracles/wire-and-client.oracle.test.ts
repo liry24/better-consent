@@ -31,7 +31,6 @@ Limits.
 Uses stubbed `window`/`document` event targets and simulated fetches inside Node vitest for fast concurrency control.
 */
 import { oracleProperty } from '@tanstack/oracles'
-import type { ClientStore } from 'better-auth'
 import { createAuthClient } from 'better-auth/client'
 import type { AuthQueryAtom, AuthQueryState } from 'better-auth/client'
 import * as fc from 'fast-check'
@@ -63,54 +62,249 @@ function errMsg(fn: () => unknown): { returned: unknown } | { threw: string; msg
     }
 }
 
-function inspectNonDegradable(fn: () => unknown): { ok: unknown; msg: unknown } | { threw: string; msg: string } {
-    const res = errMsg(fn)
-    if ('threw' in res) return res
-    const obj =
-        typeof res.returned === 'object' && res.returned !== null
-            ? (res.returned as { ok?: unknown; message?: unknown })
-            : null
-    return { ok: obj?.ok ?? null, msg: obj?.message ?? null }
-}
+type WildcardCompatShape =
+    | 'wide-260'
+    | 'hetero-prim'
+    | 'hetero-arr'
+    | 'numeric-tuple'
+    | 'inherited-proto-key'
+    | 'bad-leaf'
+    | 'invalid-date'
+    | 'nested-arr'
+    | 'nested-non-arr'
+    | 'undef-prop'
+    | 'missing-prop'
 
-type WireScenario =
-    | 'roundtrip-nested-dates'
-    | 'non-ascii-key'
-    | 'wildcard-and-compatibility'
-    | 'oversized-query-fails'
-    | 'oversized-mutation-degrades-level1'
-    | 'oversized-mutation-degrades-level2'
-    | 'oversized-mutation-non-degradable'
-    | 'corrupt-missing-header'
-    | 'unsafe-proto-path'
-    | 'boundaries-and-rejections'
-    | 'node-limit-boundary'
-    | 'non-consent-path'
+type LimitDimension = 'depth' | 'paths' | 'header' | 'nodes'
 
-interface WireHistory {
-    readonly scenario: WireScenario
-    readonly acceptedFirst: boolean
-    readonly acceptedSecondNull: boolean
-}
+type DecodeFaultKind =
+    | 'null'
+    | 'empty'
+    | 'non-ascii'
+    | 'bad-json'
+    | 'null-json'
+    | 'array-json'
+    | 'wrong-version'
+    | 'non-array-paths'
+    | 'extra-key'
+    | 'empty-path'
+    | 'unsafe-constructor'
 
-const wireHistoryArb: fc.Arbitrary<WireHistory> = fc.record({
-    scenario: weighted(
-        [4, fc.constant<WireScenario>('roundtrip-nested-dates')],
-        [2, fc.constant<WireScenario>('non-ascii-key')],
-        [2, fc.constant<WireScenario>('wildcard-and-compatibility')],
-        [2, fc.constant<WireScenario>('oversized-query-fails')],
-        [2, fc.constant<WireScenario>('oversized-mutation-degrades-level1')],
-        [2, fc.constant<WireScenario>('oversized-mutation-degrades-level2')],
-        [2, fc.constant<WireScenario>('oversized-mutation-non-degradable')],
-        [1, fc.constant<WireScenario>('corrupt-missing-header')],
-        [1, fc.constant<WireScenario>('unsafe-proto-path')],
-        [2, fc.constant<WireScenario>('boundaries-and-rejections')],
-        [1, fc.constant<WireScenario>('node-limit-boundary')],
-        [1, fc.constant<WireScenario>('non-consent-path')],
-    ),
-    acceptedFirst: fc.boolean(),
-    acceptedSecondNull: fc.boolean(),
-})
+type CollectFaultKind =
+    | 'top-date'
+    | 'nan-date'
+    | 'custom-to-json'
+    | 'fake-tag'
+    | 'created-date-proto'
+    | 'infinity-num'
+    | 'fn-value'
+    | 'cyclic-obj'
+    | 'map-obj'
+    | 'symbol-prop'
+    | 'undef-in-array'
+    | 'sparse-expando'
+    | 'proto-own-prop'
+    | 'star-date'
+    | 'star-string'
+
+type ParseFaultKind =
+    | 'unsafe-constructor'
+    | 'null-root'
+    | 'star-non-arr'
+    | 'arr-non-index'
+    | 'arr-index-ok'
+    | 'non-obj-step'
+    | 'missing-key'
+    | 'root-null-leaf'
+    | 'dup-resolved'
+    | 'non-string-date'
+    | 'non-canonical-iso'
+    | 'no-dates-matched'
+
+type WireHistory =
+    | {
+          readonly op: 'roundtrip'
+          readonly nonAsciiKey: boolean
+          readonly acceptedFirst: boolean
+          readonly acceptedSecondNull: boolean
+      }
+    | {
+          readonly op: 'wildcard-compat'
+          readonly shape: WildcardCompatShape
+      }
+    | {
+          readonly op: 'encode-response'
+          readonly isMutation: boolean
+          readonly recordsWide: boolean
+          readonly statusWide: boolean
+          readonly extraWide: boolean
+          readonly hasRecords: boolean
+          readonly hasOutput: boolean
+          readonly hasStatus: boolean
+          readonly getterThrows: boolean
+      }
+    | {
+          readonly op: 'limit-boundary'
+          readonly dimension: LimitDimension
+          readonly exceed: boolean
+      }
+    | {
+          readonly op: 'decode-fault'
+          readonly fault: DecodeFaultKind
+      }
+    | {
+          readonly op: 'collect-fault'
+          readonly fault: CollectFaultKind
+      }
+    | {
+          readonly op: 'parse-fault'
+          readonly fault: ParseFaultKind
+      }
+    | {
+          readonly op: 'route-check'
+          readonly route: string | undefined
+      }
+
+const WILDCARD_SHAPES: readonly WildcardCompatShape[] = [
+    'wide-260',
+    'hetero-prim',
+    'hetero-arr',
+    'numeric-tuple',
+    'inherited-proto-key',
+    'bad-leaf',
+    'invalid-date',
+    'nested-arr',
+    'nested-non-arr',
+    'undef-prop',
+    'missing-prop',
+]
+
+const DECODE_FAULTS: readonly DecodeFaultKind[] = [
+    'null',
+    'empty',
+    'non-ascii',
+    'bad-json',
+    'null-json',
+    'array-json',
+    'wrong-version',
+    'non-array-paths',
+    'extra-key',
+    'empty-path',
+    'unsafe-constructor',
+]
+
+const COLLECT_FAULTS: readonly CollectFaultKind[] = [
+    'top-date',
+    'nan-date',
+    'custom-to-json',
+    'fake-tag',
+    'created-date-proto',
+    'infinity-num',
+    'fn-value',
+    'cyclic-obj',
+    'map-obj',
+    'symbol-prop',
+    'undef-in-array',
+    'sparse-expando',
+    'proto-own-prop',
+    'star-date',
+    'star-string',
+]
+
+const PARSE_FAULTS: readonly ParseFaultKind[] = [
+    'unsafe-constructor',
+    'null-root',
+    'star-non-arr',
+    'arr-non-index',
+    'arr-index-ok',
+    'non-obj-step',
+    'missing-key',
+    'root-null-leaf',
+    'dup-resolved',
+    'non-string-date',
+    'non-canonical-iso',
+    'no-dates-matched',
+]
+
+const wireHistoryArb: fc.Arbitrary<WireHistory> = weighted(
+    [
+        4,
+        fc.record({
+            op: fc.constant('roundtrip' as const),
+            nonAsciiKey: fc.boolean(),
+            acceptedFirst: fc.boolean(),
+            acceptedSecondNull: fc.boolean(),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('wildcard-compat' as const),
+            shape: fc.constantFrom(...WILDCARD_SHAPES),
+        }),
+    ],
+    [
+        4,
+        fc.record({
+            op: fc.constant('encode-response' as const),
+            isMutation: fc.boolean(),
+            recordsWide: fc.boolean(),
+            statusWide: fc.boolean(),
+            extraWide: fc.boolean(),
+            hasRecords: fc.boolean(),
+            hasOutput: fc.boolean(),
+            hasStatus: fc.boolean(),
+            getterThrows: weighted([1, fc.constant(true)], [7, fc.constant(false)]),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('limit-boundary' as const),
+            dimension: weighted(
+                [3, fc.constant('depth' as const)],
+                [3, fc.constant('paths' as const)],
+                [3, fc.constant('header' as const)],
+                [1, fc.constant('nodes' as const)],
+            ),
+            exceed: fc.boolean(),
+        }),
+    ],
+    [
+        2,
+        fc.record({
+            op: fc.constant('decode-fault' as const),
+            fault: fc.constantFrom(...DECODE_FAULTS),
+        }),
+    ],
+    [
+        2,
+        fc.record({
+            op: fc.constant('collect-fault' as const),
+            fault: fc.constantFrom(...COLLECT_FAULTS),
+        }),
+    ],
+    [
+        2,
+        fc.record({
+            op: fc.constant('parse-fault' as const),
+            fault: fc.constantFrom(...PARSE_FAULTS),
+        }),
+    ],
+    [
+        1,
+        fc.record({
+            op: fc.constant('route-check' as const),
+            route: fc.constantFrom<string | undefined>(
+                '/consent/status',
+                '/consent/accept',
+                '/consent/revoke',
+                '/sign-in/email',
+                undefined,
+            ),
+        }),
+    ],
+)
 
 function buildWideDateObj(count: number, prefix = 'custom_date_field_'): Record<string, Date> {
     return Object.fromEntries(
@@ -124,11 +318,78 @@ function buildNested(wrappers: number, leaf: unknown): Record<string, unknown> {
     return cur
 }
 
+function modelWildcardShape(shape: WildcardCompatShape): Record<string, unknown> {
+    if (shape === 'wide-260') return { ok: true, pathsLen: 1 }
+    if (shape === 'inherited-proto-key') return { paths: { returned: [['*', 'toString']] }, parsed: { returned: true } }
+    if (shape === 'numeric-tuple') return { paths: { returned: [['*', '0']] } }
+    if (shape === 'invalid-date') return { paths: { threw: 'RangeError' } }
+    if (shape === 'nested-arr') return { paths: { returned: [['*', 'child', '*']] } }
+    if (shape === 'nested-non-arr') return { paths: { returned: [['0', 'child', '*']] } }
+    if (shape === 'undef-prop' || shape === 'missing-prop') return { paths: { returned: [['*', 'd']] } }
+    return { paths: { returned: [['0', 'd']] } }
+}
+
+function modelEncodeResponse(h: Extract<WireHistory, { op: 'encode-response' }>): Record<string, unknown> {
+    if (h.getterThrows) return { threw: 'URIError' }
+    const statusExceeds = h.hasStatus && h.statusWide
+    const exceeds8k = h.recordsWide || statusExceeds || h.extraWide
+    if (!exceeds8k) {
+        return { ok: true, degraded: false, metadataValid: true }
+    }
+    if (!h.isMutation) {
+        return { ok: false, hasReduceMsg: true }
+    }
+    if (!h.hasRecords || !h.hasOutput) {
+        return { ok: false, msg: 'Consent date metadata exceeds 8 KiB' }
+    }
+    if (!statusExceeds && !h.extraWide) {
+        return { ok: true, degraded: true, recordsNull: true, output: 'failed', statusNull: false, metadataValid: true }
+    }
+    if (h.hasStatus && !h.extraWide) {
+        return { ok: true, degraded: true, recordsNull: true, output: 'failed', statusNull: true, metadataValid: true }
+    }
+    return { ok: false, msg: 'Consent date metadata exceeds 8 KiB' }
+}
+
+function modelDecodeFault(fault: DecodeFaultKind): Record<string, unknown> {
+    if (fault === 'null' || fault === 'empty') {
+        return { threw: 'TypeError', mentionsHeader: true }
+    }
+    if (fault === 'null-json' || fault === 'array-json') {
+        return { threw: 'TypeError', msg: 'Invalid consent date metadata' }
+    }
+    return { threw: 'TypeError' }
+}
+
+function modelCollectFault(fault: CollectFaultKind): unknown {
+    if (fault === 'star-string') return { returned: [] }
+    if (fault === 'fake-tag' || fault === 'created-date-proto') {
+        return { threw: 'TypeError' }
+    }
+    if (fault === 'fn-value' || fault === 'cyclic-obj') {
+        return { threw: 'RangeError', msg: 'Unsupported consent output value' }
+    }
+    if (fault === 'undef-in-array' || fault === 'sparse-expando') {
+        return { threw: 'RangeError', msg: 'Unsupported consent array output' }
+    }
+    return { threw: 'RangeError' }
+}
+
+function modelParseFault(fault: ParseFaultKind): unknown {
+    if (fault === 'arr-index-ok') return { returned: true }
+    if (fault === 'star-non-arr' || fault === 'arr-non-index' || fault === 'non-obj-step' || fault === 'missing-key') {
+        return { threw: 'TypeError', msg: 'Invalid consent date path' }
+    }
+    if (fault === 'root-null-leaf') {
+        return { threw: 'TypeError', msg: 'Invalid consent date value' }
+    }
+    return { threw: 'TypeError' }
+}
+
 function modelWire(h: WireHistory): readonly Entry[] {
-    switch (h.scenario) {
-        case 'roundtrip-nested-dates':
-        case 'non-ascii-key': {
-            const labelKey = h.scenario === 'non-ascii-key' ? '証拠時刻' : 'evidenceTime'
+    switch (h.op) {
+        case 'roundtrip': {
+            const labelKey = h.nonAsciiKey ? '証拠時刻' : 'evidenceTime'
             const d0 = h.acceptedFirst ? '2026-03-01T00:00:00.000Z' : null
             const d1 = h.acceptedSecondNull ? null : '2026-04-01T00:00:00.000Z'
             const expectedPaths: string[][] = h.acceptedFirst
@@ -168,196 +429,97 @@ function modelWire(h: WireHistory): readonly Entry[] {
                 ],
             ]
         }
-        case 'wildcard-and-compatibility':
+        case 'wildcard-compat':
+            return [['compat', modelWildcardShape(h.shape)]]
+        case 'encode-response':
+            return [['result', modelEncodeResponse(h)]]
+        case 'limit-boundary':
+            if (h.dimension === 'nodes') {
+                return [['limit', { collect: h.exceed ? { threw: 'RangeError' } : { returned: [] } }]]
+            }
             return [
                 [
-                    'compat',
+                    'limit',
                     {
-                        wideArrayOk: true,
-                        widePathsLen: 1,
-                        heteroPrim: { returned: [['0', 'd']] },
-                        heteroArr: { returned: [['0', 'd']] },
-                        numericObjVsTuple: { returned: [['*', '0']] },
-                        inheritedProtoKeyWildcard: { returned: [['*', 'toString']] },
-                        inheritedProtoParseOk: { returned: true },
-                        heteroBadLeaf: { returned: [['0', 'd']] },
-                        heteroInvalidDate: { threw: 'RangeError' },
-                        nestedWildcard: { returned: [['*', 'child', '*']] },
-                        nestedWildcardNonArr: { returned: [['0', 'child', '*']] },
-                        undefPropWildcard: { returned: [['*', 'd']] },
-                        missingPropWildcard: { returned: [['*', 'd']] },
+                        collectOrEncodeOk: !h.exceed,
+                        collectOrEncodeErr: h.exceed ? { threw: 'RangeError' } : null,
+                        decodeOk: !h.exceed,
+                        decodeErr: h.exceed ? { threw: 'TypeError' } : null,
+                        ...(h.dimension === 'header'
+                            ? { exactLenOk: !h.exceed }
+                            : {
+                                  parseOk: !h.exceed,
+                                  parseErr: h.exceed ? { threw: 'TypeError' } : null,
+                              }),
                     },
                 ],
             ]
-        case 'oversized-query-fails':
-            return [
-                [
-                    'result',
-                    {
-                        ok: false,
-                        hasReduceMsg: true,
-                        isConsentStatusPath: true,
-                    },
-                ],
-            ]
-        case 'oversized-mutation-degrades-level1':
-            return [
-                [
-                    'result',
-                    {
-                        ok: true,
-                        recordsNull: true,
-                        output: 'failed',
-                        statusKept: true,
-                        metadataValid: true,
-                    },
-                ],
-            ]
-        case 'oversized-mutation-degrades-level2':
-            return [
-                [
-                    'result',
-                    {
-                        ok: true,
-                        recordsNull: true,
-                        output: 'failed',
-                        statusNull: true,
-                        metadataValid: true,
-                    },
-                ],
-            ]
-        case 'oversized-mutation-non-degradable':
-            return [
-                [
-                    'result',
-                    {
-                        missingRecords: { ok: false, msg: 'Consent date metadata exceeds 8 KiB' },
-                        missingOutput: { ok: false, msg: 'Consent date metadata exceeds 8 KiB' },
-                        stillTooBigStatus: { ok: false, msg: 'Consent date metadata exceeds 8 KiB' },
-                        noStatusField: { ok: false, msg: 'Consent date metadata exceeds 8 KiB' },
-                        getterRethrew: { threw: 'URIError' },
-                    },
-                ],
-            ]
-        case 'corrupt-missing-header':
-            return [
-                [
-                    'result',
-                    {
-                        nullMsgHasHeader: true,
-                        emptyMsgHasHeader: true,
-                        nonAscii: { threw: 'TypeError' },
-                        badJson: { threw: 'TypeError' },
-                        nullJson: { threw: 'TypeError', msg: 'Invalid consent date metadata' },
-                        arrayJson: { threw: 'TypeError', msg: 'Invalid consent date metadata' },
-                        wrongVersion: { threw: 'TypeError' },
-                        nonArrayPaths: { threw: 'TypeError' },
-                        extraKey: { threw: 'TypeError' },
-                        emptyPath: { threw: 'TypeError' },
-                    },
-                ],
-            ]
-        case 'unsafe-proto-path':
-            return [
-                [
-                    'result',
-                    {
-                        decodeProto: { threw: 'TypeError' },
-                        parseProto: { threw: 'TypeError' },
-                        collectProto: { threw: 'RangeError' },
-                        collectStarDate: { threw: 'RangeError' },
-                        collectStarString: { returned: [] },
-                    },
-                ],
-            ]
-        case 'boundaries-and-rejections':
-            return [
-                [
-                    'limits',
-                    {
-                        depth32Ok: true,
-                        depth33Threw: { threw: 'RangeError' },
-                        decodeDepth32Ok: true,
-                        decodeDepth33Threw: { threw: 'TypeError' },
-                        parseDepth32Ok: true,
-                        parseDepth33Threw: { threw: 'TypeError' },
-                        paths512Ok: true,
-                        paths513Threw: { threw: 'RangeError' },
-                        decode512Ok: true,
-                        decode513Threw: { threw: 'TypeError' },
-                        parse512Ok: true,
-                        parse513Threw: { threw: 'TypeError' },
-                        header8192Ok: true,
-                        header8193EncodeThrew: { threw: 'RangeError' },
-                        decode8192Ok: true,
-                        decode8193Threw: { threw: 'TypeError' },
-                    },
-                ],
-                [
-                    'rejects',
-                    {
-                        topDate: { threw: 'RangeError' },
-                        nanDate: { threw: 'RangeError' },
-                        customToJsonDate: { threw: 'RangeError' },
-                        fakeTagDate: { threw: 'TypeError' },
-                        createdDateProto: { threw: 'TypeError' },
-                        infinityNum: { threw: 'RangeError' },
-                        fnValue: { threw: 'RangeError', msg: 'Unsupported consent output value' },
-                        cyclicObj: { threw: 'RangeError', msg: 'Unsupported consent output value' },
-                        mapObj: { threw: 'RangeError' },
-                        symbolProp: { threw: 'RangeError' },
-                        undefInArray: { threw: 'RangeError' },
-                        sparseExpando: { threw: 'RangeError', msg: 'Unsupported consent array output' },
-                        parseNullRoot: { threw: 'TypeError' },
-                        parseStarNonArr: { threw: 'TypeError', msg: 'Invalid consent date path' },
-                        parseArrNonIndex: { threw: 'TypeError', msg: 'Invalid consent date path' },
-                        parseArrIndexOk: { returned: true },
-                        parseNonObjStep: { threw: 'TypeError', msg: 'Invalid consent date path' },
-                        parseMissingKey: { threw: 'TypeError', msg: 'Invalid consent date path' },
-                        parseRootNullLeaf: { threw: 'TypeError', msg: 'Invalid consent date value' },
-                        parseDupResolved: { threw: 'TypeError' },
-                        parseNonStringDate: { threw: 'TypeError' },
-                        parseNonCanonicalIso: { threw: 'TypeError' },
-                        parseNoDatesMatched: { threw: 'TypeError' },
-                    },
-                ],
-            ]
-        case 'node-limit-boundary':
-            return [['nodeLimit', { exact100k: { returned: [] }, over100k: { threw: 'RangeError' } }]]
-        case 'non-consent-path':
-            return [
-                [
-                    'result',
-                    {
-                        statusConsent: true,
-                        acceptConsent: true,
-                        revokeConsent: true,
-                        signInConsent: false,
-                        undefConsent: false,
-                    },
-                ],
-            ]
+        case 'decode-fault':
+            return [['fault', modelDecodeFault(h.fault)]]
+        case 'collect-fault':
+            return [['fault', modelCollectFault(h.fault)]]
+        case 'parse-fault':
+            return [['fault', modelParseFault(h.fault)]]
+        case 'route-check': {
+            const matched =
+                h.route === '/consent/status' || h.route === '/consent/accept' || h.route === '/consent/revoke'
+            return [['route', { matched }]]
+        }
         default: {
-            const impossible: never = h.scenario
-            throw new Error(`Unhandled scenario: ${String(impossible)}`)
+            const impossible: never = h
+            throw new Error(`Unhandled wire op: ${String(impossible)}`)
         }
     }
 }
 
-const WIRE_STATES: readonly WireScenario[] = [
-    'roundtrip-nested-dates',
-    'non-ascii-key',
-    'wildcard-and-compatibility',
-    'oversized-query-fails',
-    'oversized-mutation-degrades-level1',
-    'oversized-mutation-degrades-level2',
-    'oversized-mutation-non-degradable',
-    'corrupt-missing-header',
-    'unsafe-proto-path',
-    'boundaries-and-rejections',
-    'node-limit-boundary',
-    'non-consent-path',
-]
+const WIRE_STATES = [
+    'roundtrip-ascii',
+    'roundtrip-non-ascii',
+    'wildcard-compatible',
+    'wildcard-fallback',
+    'query-oversized',
+    'mutation-degraded-level1',
+    'mutation-degraded-level2',
+    'mutation-non-degradable',
+    'limit-at-boundary',
+    'limit-exceeded',
+    'nodes-boundary',
+    'fault-rejected',
+    'route-matched',
+] as const
+
+type WireState = (typeof WIRE_STATES)[number]
+
+function reachWire(h: WireHistory): readonly WireState[] {
+    if (h.op === 'roundtrip') return [h.nonAsciiKey ? 'roundtrip-non-ascii' : 'roundtrip-ascii']
+    if (h.op === 'wildcard-compat') {
+        const compatible =
+            h.shape === 'wide-260' ||
+            h.shape === 'numeric-tuple' ||
+            h.shape === 'inherited-proto-key' ||
+            h.shape === 'nested-arr' ||
+            h.shape === 'undef-prop' ||
+            h.shape === 'missing-prop'
+        return [compatible ? 'wildcard-compatible' : 'wildcard-fallback']
+    }
+    if (h.op === 'encode-response') {
+        const model = modelEncodeResponse(h)
+        if ('threw' in model) return ['fault-rejected']
+        if (model.ok === true && model.degraded === true) {
+            return [model.statusNull === true ? 'mutation-degraded-level2' : 'mutation-degraded-level1']
+        }
+        if (model.ok === false) {
+            return [h.isMutation ? 'mutation-non-degradable' : 'query-oversized']
+        }
+        return ['roundtrip-ascii']
+    }
+    if (h.op === 'limit-boundary') {
+        if (h.dimension === 'nodes') return ['nodes-boundary']
+        return [h.exceed ? 'limit-exceeded' : 'limit-at-boundary']
+    }
+    if (h.op === 'route-check') return [h.route?.startsWith('/consent/') ? 'route-matched' : 'fault-rejected']
+    return ['fault-rejected']
+}
 
 oracleProperty<WireHistory, readonly Entry[]>({
     id: 'wire/transport-and-limits',
@@ -365,30 +527,142 @@ oracleProperty<WireHistory, readonly Entry[]>({
     work: { ratio: 1 },
     law: {
         statement:
-            'Date wire metadata roundtrips nested and nullable array Dates to exact Date objects with writable/enumerable/configurable descriptors without converting ISO strings in JSON columns, enforces exact 8 KiB / 512-path / 32-depth / 100k-node limits, rejects prototype/cyclic/non-canonical/corrupt inputs, fails oversized queries cleanly, and degrades oversized mutations across records -> status fallbacks.',
+            'Date wire metadata roundtrips nested and nullable array Dates to exact Date objects with writable/enumerable/configurable descriptors without converting ISO strings in JSON columns, escapes non-ASCII metadata keys, enforces exact 8 KiB / 512-path / 32-depth / 100k-node limits, rejects prototype/cyclic/non-canonical/corrupt inputs, fails oversized queries cleanly, and degrades oversized mutations across records -> status fallbacks.',
         authority: 'Spec §1.2 x-better-consent-dates 8 KiB limit and safe fallback.',
         limits: 'HTTP header transport integration is also verified by test/integration/transport.test.ts.',
     },
     histories: {
         arbitrary: wireHistoryArb,
-        runs: 150,
+        runs: 220,
         fixedSeeds: SEEDS,
         states: WIRE_STATES,
-        constructed: WIRE_STATES.map((scenario) => ({
-            name: scenario,
-            enters: [scenario],
-            build: (base) => ({ ...base, scenario }),
-        })),
+        constructed: [
+            {
+                name: 'roundtrip-ascii',
+                enters: ['roundtrip-ascii'],
+                build: (): WireHistory => ({
+                    op: 'roundtrip',
+                    nonAsciiKey: false,
+                    acceptedFirst: true,
+                    acceptedSecondNull: false,
+                }),
+            },
+            {
+                name: 'roundtrip-non-ascii',
+                enters: ['roundtrip-non-ascii'],
+                build: (): WireHistory => ({
+                    op: 'roundtrip',
+                    nonAsciiKey: true,
+                    acceptedFirst: false,
+                    acceptedSecondNull: true,
+                }),
+            },
+            {
+                name: 'wildcard-wide',
+                enters: ['wildcard-compatible'],
+                build: (): WireHistory => ({ op: 'wildcard-compat', shape: 'wide-260' }),
+            },
+            {
+                name: 'wildcard-hetero',
+                enters: ['wildcard-fallback'],
+                build: (): WireHistory => ({ op: 'wildcard-compat', shape: 'bad-leaf' }),
+            },
+            {
+                name: 'oversized-query-fails',
+                enters: ['query-oversized'],
+                build: (): WireHistory => ({
+                    op: 'encode-response',
+                    isMutation: false,
+                    recordsWide: true,
+                    statusWide: false,
+                    extraWide: false,
+                    hasRecords: false,
+                    hasOutput: false,
+                    hasStatus: false,
+                    getterThrows: false,
+                }),
+            },
+            {
+                name: 'oversized-mutation-level1',
+                enters: ['mutation-degraded-level1'],
+                build: (): WireHistory => ({
+                    op: 'encode-response',
+                    isMutation: true,
+                    recordsWide: true,
+                    statusWide: false,
+                    extraWide: false,
+                    hasRecords: true,
+                    hasOutput: true,
+                    hasStatus: true,
+                    getterThrows: false,
+                }),
+            },
+            {
+                name: 'oversized-mutation-level2',
+                enters: ['mutation-degraded-level2'],
+                build: (): WireHistory => ({
+                    op: 'encode-response',
+                    isMutation: true,
+                    recordsWide: true,
+                    statusWide: true,
+                    extraWide: false,
+                    hasRecords: true,
+                    hasOutput: true,
+                    hasStatus: true,
+                    getterThrows: false,
+                }),
+            },
+            {
+                name: 'oversized-mutation-non-degradable',
+                enters: ['mutation-non-degradable'],
+                build: (): WireHistory => ({
+                    op: 'encode-response',
+                    isMutation: true,
+                    recordsWide: true,
+                    statusWide: true,
+                    extraWide: true,
+                    hasRecords: true,
+                    hasOutput: true,
+                    hasStatus: true,
+                    getterThrows: false,
+                }),
+            },
+            {
+                name: 'depth-at-boundary',
+                enters: ['limit-at-boundary'],
+                build: (): WireHistory => ({ op: 'limit-boundary', dimension: 'depth', exceed: false }),
+            },
+            {
+                name: 'depth-exceeded',
+                enters: ['limit-exceeded'],
+                build: (): WireHistory => ({ op: 'limit-boundary', dimension: 'depth', exceed: true }),
+            },
+            {
+                name: 'nodes-at-boundary',
+                enters: ['nodes-boundary'],
+                build: (): WireHistory => ({ op: 'limit-boundary', dimension: 'nodes', exceed: false }),
+            },
+            {
+                name: 'decode-fault-empty',
+                enters: ['fault-rejected'],
+                build: (): WireHistory => ({ op: 'decode-fault', fault: 'empty' }),
+            },
+            {
+                name: 'route-status',
+                enters: ['route-matched'],
+                build: (): WireHistory => ({ op: 'route-check', route: '/consent/status' }),
+            },
+        ],
     },
-    reached: (h) => [h.scenario],
+    reached: reachWire,
     model: modelWire,
     driver: async (h, observe) => {
         const mods = await loadWireAndClient(observe)
         if (!mods) return
         const { wire } = mods
 
-        if (h.scenario === 'roundtrip-nested-dates' || h.scenario === 'non-ascii-key') {
-            const labelKey = h.scenario === 'non-ascii-key' ? '証拠時刻' : 'evidenceTime'
+        if (h.op === 'roundtrip') {
+            const labelKey = h.nonAsciiKey ? '証拠時刻' : 'evidenceTime'
             const iso = '2026-03-01T00:00:00.000Z'
             const payload = {
                 documents: [
@@ -469,74 +743,81 @@ oracleProperty<WireHistory, readonly Entry[]>({
             return
         }
 
-        if (h.scenario === 'wildcard-and-compatibility') {
-            const d = new Date('2026-03-01T00:00:00.000Z')
-            const wideList = Array.from({ length: 260 }, () => ({ d }))
-            const wideRes = outcome(() => wire.encodeConsentResponse({ documents: wideList }))
-            const wideObj =
-                !('threw' in wideRes) && typeof wideRes.returned === 'object' && wideRes.returned !== null
-                    ? (wideRes.returned as { ok?: unknown; metadata?: unknown })
-                    : null
-            const wideDecoded =
-                wideObj?.ok === true && typeof wideObj.metadata === 'string'
-                    ? wire.decodeConsentDates(wideObj.metadata)
-                    : []
-            observe('compat', {
-                wideArrayOk: wideObj?.ok === true,
-                widePathsLen: wideDecoded.length,
-                heteroPrim: outcome(() => wire.collectConsentDatePaths([{ d }, 'prim'])),
-                heteroArr: outcome(() => wire.collectConsentDatePaths([{ d }, ['arr']])),
-                numericObjVsTuple: outcome(() => wire.collectConsentDatePaths([{ '0': d }, [d, 'plain']])),
-                inheritedProtoKeyWildcard: outcome(() => wire.collectConsentDatePaths([{ toString: d }, {}])),
-                inheritedProtoParseOk: outcome(() =>
-                    Boolean(
-                        wire.parseConsentTransport(JSON.stringify([{ toString: '2026-03-01T00:00:00.000Z' }, {}]), [
-                            ['*', 'toString'],
-                        ]),
-                    ),
-                ),
-                heteroBadLeaf: outcome(() => wire.collectConsentDatePaths([{ d }, { d: 'not-date' }])),
-                heteroInvalidDate: outcome(() => wire.collectConsentDatePaths([{ d }, { d: new Date(Number.NaN) }])),
-                nestedWildcard: outcome(() => wire.collectConsentDatePaths([{ child: [d] }, { child: [null] }])),
-                nestedWildcardNonArr: outcome(() =>
-                    wire.collectConsentDatePaths([{ child: [d] }, { child: 'not-arr' }]),
-                ),
-                undefPropWildcard: outcome(() => wire.collectConsentDatePaths([{ d }, { d: undefined }])),
-                missingPropWildcard: outcome(() => wire.collectConsentDatePaths([{ d }, { other: 1 }])),
-            })
-            return
-        }
+        const d = new Date('2026-03-01T00:00:00.000Z')
+        const iso = '2026-03-01T00:00:00.000Z'
 
-        if (h.scenario === 'oversized-query-fails') {
-            const res = outcome(() => wire.encodeConsentResponse({ documents: [buildWideDateObj(260)] }))
-            if ('threw' in res) {
-                observe('result', res)
+        if (h.op === 'wildcard-compat') {
+            if (h.shape === 'wide-260') {
+                const wideRes = outcome(() =>
+                    wire.encodeConsentResponse({ documents: Array.from({ length: 260 }, () => ({ d })) }),
+                )
+                const wideObj =
+                    !('threw' in wideRes) && typeof wideRes.returned === 'object' && wideRes.returned !== null
+                        ? (wideRes.returned as { ok?: unknown; metadata?: unknown })
+                        : null
+                const wideDecoded =
+                    wideObj?.ok === true && typeof wideObj.metadata === 'string'
+                        ? wire.decodeConsentDates(wideObj.metadata)
+                        : []
+                observe('compat', { ok: wideObj?.ok === true, pathsLen: wideDecoded.length })
                 return
             }
-            const encoded =
-                typeof res.returned === 'object' && res.returned !== null
-                    ? (res.returned as { ok?: unknown; message?: unknown })
-                    : null
-            observe('result', {
-                ok: encoded?.ok ?? null,
-                hasReduceMsg:
-                    typeof encoded?.message === 'string' && encoded.message.includes('reduce custom date fields'),
-                isConsentStatusPath: wire.isConsentPath('/consent/status'),
-            })
+            if (h.shape === 'inherited-proto-key') {
+                observe('compat', {
+                    paths: outcome(() => wire.collectConsentDatePaths([{ toString: d }, {}])),
+                    parsed: outcome(() =>
+                        Boolean(
+                            wire.parseConsentTransport(JSON.stringify([{ toString: iso }, {}]), [['*', 'toString']]),
+                        ),
+                    ),
+                })
+                return
+            }
+            const inputMap: Record<Exclude<WildcardCompatShape, 'wide-260' | 'inherited-proto-key'>, unknown> = {
+                'hetero-prim': [{ d }, 'prim'],
+                'hetero-arr': [{ d }, ['arr']],
+                'numeric-tuple': [{ '0': d }, [d, 'plain']],
+                'bad-leaf': [{ d }, { d: 'not-date' }],
+                'invalid-date': [{ d }, { d: new Date(Number.NaN) }],
+                'nested-arr': [{ child: [d] }, { child: [null] }],
+                'nested-non-arr': [{ child: [d] }, { child: 'not-arr' }],
+                'undef-prop': [{ d }, { d: undefined }],
+                'missing-prop': [{ d }, { other: 1 }],
+            }
+            const payload = inputMap[h.shape]
+            observe('compat', { paths: outcome(() => wire.collectConsentDatePaths(payload)) })
             return
         }
 
-        if (h.scenario === 'oversized-mutation-degrades-level1') {
+        if (h.op === 'encode-response') {
+            if (h.getterThrows) {
+                observe(
+                    'result',
+                    outcome(() =>
+                        wire.encodeConsentResponse({
+                            get bad() {
+                                throw new URIError('getter failure')
+                            },
+                        }),
+                    ),
+                )
+                return
+            }
+            const payload: Record<string, unknown> = { changed: true }
+            if (h.hasRecords) payload.records = [buildWideDateObj(h.recordsWide ? 260 : 1)]
+            else payload.altRecords = [buildWideDateObj(h.recordsWide ? 260 : 1)]
+            if (h.hasOutput) payload.output = 'ok'
+            if (h.hasStatus) {
+                payload.status = h.statusWide
+                    ? buildWideDateObj(260, 'status_wide_field_')
+                    : { updatedAt: new Date(iso) }
+            }
+            if (h.extraWide) payload.extraWide = buildWideDateObj(360, 'extra_field_name_')
+
             const res = outcome(() =>
-                wire.encodeConsentResponse(
-                    {
-                        records: [buildWideDateObj(260)],
-                        changed: true,
-                        output: 'ok',
-                        status: { updatedAt: new Date('2026-03-01T00:00:00.000Z') },
-                    },
-                    { isMutation: true },
-                ),
+                h.isMutation
+                    ? wire.encodeConsentResponse(payload, { isMutation: true })
+                    : wire.encodeConsentResponse(payload),
             )
             if ('threw' in res) {
                 observe('result', res)
@@ -545,293 +826,221 @@ oracleProperty<WireHistory, readonly Entry[]>({
             const encoded =
                 typeof res.returned === 'object' && res.returned !== null
                     ? (res.returned as {
-                          ok?: boolean
+                          ok?: unknown
+                          message?: unknown
                           output?: { records?: unknown; output?: unknown; status?: unknown }
-                          metadata?: string
+                          metadata?: unknown
                       })
                     : null
-            let metadataValid = false
-            if (encoded?.ok && typeof encoded.metadata === 'string') {
-                const dec = outcome(() => wire.decodeConsentDates(encoded.metadata!))
-                metadataValid = !('threw' in dec)
-            }
-            observe('result', {
-                ok: encoded?.ok ?? null,
-                recordsNull: encoded?.ok ? encoded.output?.records === null : false,
-                output: encoded?.ok ? (encoded.output?.output ?? null) : null,
-                statusKept: encoded?.ok ? encoded.output?.status !== null : false,
-                metadataValid,
-            })
-            return
-        }
-
-        if (h.scenario === 'oversized-mutation-degrades-level2') {
-            const res = outcome(() =>
-                wire.encodeConsentResponse(
-                    {
-                        records: [buildWideDateObj(260)],
-                        changed: true,
-                        output: 'ok',
-                        status: buildWideDateObj(260),
-                    },
-                    { isMutation: true },
-                ),
-            )
-            if ('threw' in res) {
-                observe('result', res)
+            if (!encoded || encoded.ok !== true) {
+                if (typeof encoded?.message === 'string' && encoded.message.includes('reduce custom date fields')) {
+                    observe('result', { ok: encoded.ok ?? null, hasReduceMsg: true })
+                } else {
+                    observe('result', { ok: encoded?.ok ?? null, msg: encoded?.message ?? null })
+                }
                 return
             }
-            const encoded =
-                typeof res.returned === 'object' && res.returned !== null
-                    ? (res.returned as {
-                          ok?: boolean
-                          output?: { records?: unknown; output?: unknown; status?: unknown }
-                          metadata?: string
-                      })
-                    : null
-            let metadataValid = false
-            if (encoded?.ok && typeof encoded.metadata === 'string') {
-                const dec = outcome(() => wire.decodeConsentDates(encoded.metadata!))
-                metadataValid = !('threw' in dec)
-            }
-            observe('result', {
-                ok: encoded?.ok ?? null,
-                recordsNull: encoded?.ok ? encoded.output?.records === null : false,
-                output: encoded?.ok ? (encoded.output?.output ?? null) : null,
-                statusNull: encoded?.ok ? encoded.output?.status === null : false,
-                metadataValid,
-            })
-            return
-        }
-
-        if (h.scenario === 'oversized-mutation-non-degradable') {
-            observe('result', {
-                missingRecords: inspectNonDegradable(() =>
-                    wire.encodeConsentResponse({ output: 'ok', big: buildWideDateObj(260) }, { isMutation: true }),
-                ),
-                missingOutput: inspectNonDegradable(() =>
-                    wire.encodeConsentResponse(
-                        { records: [buildWideDateObj(260)], status: null },
-                        { isMutation: true },
-                    ),
-                ),
-                stillTooBigStatus: inspectNonDegradable(() =>
-                    wire.encodeConsentResponse(
-                        {
-                            records: [buildWideDateObj(260)],
-                            output: 'ok',
-                            status: buildWideDateObj(260),
-                            extraWide: buildWideDateObj(360, 'extra_field_name_'),
-                        },
-                        { isMutation: true },
-                    ),
-                ),
-                noStatusField: inspectNonDegradable(() =>
-                    wire.encodeConsentResponse(
-                        {
-                            records: [buildWideDateObj(260)],
-                            output: 'ok',
-                            extraWide: buildWideDateObj(360, 'extra_field_name_'),
-                        },
-                        { isMutation: true },
-                    ),
-                ),
-                getterRethrew: outcome(() =>
-                    wire.encodeConsentResponse({
-                        get bad() {
-                            throw new URIError('getter failure')
-                        },
-                    }),
-                ),
-            })
-            return
-        }
-
-        if (h.scenario === 'corrupt-missing-header') {
-            let nullMsgHasHeader = false
-            try {
-                wire.decodeConsentDates(null)
-            } catch (e) {
-                nullMsgHasHeader = e instanceof TypeError && e.message.includes(wire.consentDateHeader)
-            }
-            let emptyMsgHasHeader = false
-            try {
-                wire.decodeConsentDates('')
-            } catch (e) {
-                emptyMsgHasHeader = e instanceof TypeError && e.message.includes(wire.consentDateHeader)
-            }
-            observe('result', {
-                nullMsgHasHeader,
-                emptyMsgHasHeader,
-                nonAscii: outcome(() => wire.decodeConsentDates('{"v":1,"paths":[["é"]]}')),
-                badJson: outcome(() => wire.decodeConsentDates('{')),
-                nullJson: errMsg(() => wire.decodeConsentDates('null')),
-                arrayJson: errMsg(() => wire.decodeConsentDates('[]')),
-                wrongVersion: outcome(() => wire.decodeConsentDates('{"v":2,"paths":[]}')),
-                nonArrayPaths: outcome(() => wire.decodeConsentDates('{"v":1,"paths":{}}')),
-                extraKey: outcome(() => wire.decodeConsentDates('{"v":1,"paths":[],"extra":1}')),
-                emptyPath: outcome(() => wire.decodeConsentDates('{"v":1,"paths":[[]]}')),
-            })
-            return
-        }
-
-        if (h.scenario === 'unsafe-proto-path') {
-            const obj: Record<string, unknown> = {}
-            Object.defineProperty(obj, '__proto__', { value: new Date('2026-01-01T00:00:00.000Z'), enumerable: true })
-            observe('result', {
-                decodeProto: outcome(() => wire.decodeConsentDates('{"v":1,"paths":[["constructor"]]}')),
-                parseProto: outcome(() =>
-                    wire.parseConsentTransport('{"a":"2026-01-01T00:00:00.000Z"}', [['constructor']]),
-                ),
-                collectProto: outcome(() => wire.collectConsentDatePaths(obj)),
-                collectStarDate: outcome(() =>
-                    wire.collectConsentDatePaths({ '*': new Date('2026-01-01T00:00:00.000Z') }),
-                ),
-                collectStarString: outcome(() => wire.collectConsentDatePaths({ '*': 'safe-string' })),
-            })
-            return
-        }
-
-        if (h.scenario === 'boundaries-and-rejections') {
-            const d = new Date('2026-01-01T00:00:00.000Z')
-            const iso = '2026-01-01T00:00:00.000Z'
-            const deep32 = buildNested(31, d)
-            const deep33 = buildNested(32, d)
-            const depth32Path = [...Array.from({ length: 31 }, () => 'child'), 'leaf']
-            const depth33Path = [...Array.from({ length: 32 }, () => 'child'), 'leaf']
-
-            const keys512Obj = Object.fromEntries(Array.from({ length: 512 }, (_, i) => [String(i), d]))
-            const keys513Obj = Object.fromEntries(Array.from({ length: 513 }, (_, i) => [String(i), d]))
-            const paths512Arr = Array.from({ length: 512 }, (_, i) => [String(i)])
-            const paths513Arr = Array.from({ length: 513 }, (_, i) => [String(i)])
-            const text512Obj = JSON.stringify(
-                Object.fromEntries(Array.from({ length: 512 }, (_, i) => [String(i), iso])),
+            const dec = outcome(() =>
+                wire.decodeConsentDates(typeof encoded.metadata === 'string' ? encoded.metadata : null),
             )
-            const text513Obj = JSON.stringify(
-                Object.fromEntries(Array.from({ length: 513 }, (_, i) => [String(i), iso])),
-            )
+            const degraded = encoded.output?.output === 'failed'
+            if (!degraded) {
+                observe('result', { ok: encoded.ok, degraded: false, metadataValid: !('threw' in dec) })
+                return
+            }
+            observe('result', {
+                ok: encoded.ok,
+                degraded: true,
+                recordsNull: encoded.output?.records === null,
+                output: encoded.output?.output ?? null,
+                statusNull: encoded.output?.status === null,
+                metadataValid: !('threw' in dec),
+            })
+            return
+        }
 
-            const keyLen8192 = wire.consentDateHeaderLimit - '{"v":1,"paths":[["'.length - '"]]}'.length
-            const exactKey8192 = 'a'.repeat(keyLen8192)
-            const exactHeader8192 = JSON.stringify({ v: 1, paths: [[exactKey8192]] })
-            const exactHeader8193 = JSON.stringify({ v: 1, paths: [[`${exactKey8192}b`]] })
+        if (h.op === 'limit-boundary') {
+            if (h.dimension === 'nodes') {
+                const count = h.exceed ? wire.consentDateNodeLimit - 1 : wire.consentDateNodeLimit - 2
+                const obj = { a: Array.from({ length: count }, () => 'x') }
+                observe('limit', { collect: outcome(() => wire.collectConsentDatePaths(obj)) })
+                return
+            }
+            if (h.dimension === 'depth') {
+                const wrappers = h.exceed ? 32 : 31
+                const path = [...Array.from({ length: wrappers }, () => 'child'), 'leaf']
+                const col = outcome(() => wire.collectConsentDatePaths(buildNested(wrappers, d)))
+                const dec = outcome(() => wire.decodeConsentDates(JSON.stringify({ v: 1, paths: [path] })))
+                const par = outcome(() =>
+                    wire.parseConsentTransport(JSON.stringify(buildNested(wrappers, iso)), [path]),
+                )
+                observe('limit', {
+                    collectOrEncodeOk: !('threw' in col),
+                    collectOrEncodeErr: 'threw' in col ? col : null,
+                    decodeOk: !('threw' in dec),
+                    decodeErr: 'threw' in dec ? dec : null,
+                    parseOk: !('threw' in par),
+                    parseErr: 'threw' in par ? par : null,
+                })
+                return
+            }
+            if (h.dimension === 'paths') {
+                const count = h.exceed ? 513 : 512
+                const obj = Object.fromEntries(Array.from({ length: count }, (_, i) => [String(i), d]))
+                const arr = Array.from({ length: count }, (_, i) => [String(i)])
+                const text = JSON.stringify(
+                    Object.fromEntries(Array.from({ length: count }, (_, i) => [String(i), iso])),
+                )
+                const col = outcome(() => wire.collectConsentDatePaths(obj))
+                const dec = outcome(() => wire.decodeConsentDates(JSON.stringify({ v: 1, paths: arr })))
+                const par = outcome(() => wire.parseConsentTransport(text, arr))
+                observe('limit', {
+                    collectOrEncodeOk: !('threw' in col),
+                    collectOrEncodeErr: 'threw' in col ? col : null,
+                    decodeOk: !('threw' in dec),
+                    decodeErr: 'threw' in dec ? dec : null,
+                    parseOk: !('threw' in par),
+                    parseErr: 'threw' in par ? par : null,
+                })
+                return
+            }
+            const baseKeyLen = wire.consentDateHeaderLimit - '{"v":1,"paths":[["'.length - '"]]}'.length
+            const key = h.exceed ? `${'a'.repeat(baseKeyLen)}b` : 'a'.repeat(baseKeyLen)
+            const header = JSON.stringify({ v: 1, paths: [[key]] })
+            const enc = outcome(() => wire.encodeConsentDates({ [key]: d }))
+            const dec = outcome(() => wire.decodeConsentDates(header))
+            observe('limit', {
+                collectOrEncodeOk: !('threw' in enc),
+                collectOrEncodeErr: 'threw' in enc ? enc : null,
+                decodeOk: !('threw' in dec),
+                decodeErr: 'threw' in dec ? dec : null,
+                exactLenOk: !h.exceed && header.length === 8192,
+            })
+            return
+        }
 
+        if (h.op === 'decode-fault') {
+            const rawMap: Record<DecodeFaultKind, string | null> = {
+                null: null,
+                empty: '',
+                'non-ascii': '{"v":1,"paths":[["é"]]}',
+                'bad-json': '{',
+                'null-json': 'null',
+                'array-json': '[]',
+                'wrong-version': '{"v":2,"paths":[]}',
+                'non-array-paths': '{"v":1,"paths":{}}',
+                'extra-key': '{"v":1,"paths":[],"extra":1}',
+                'empty-path': '{"v":1,"paths":[[]]}',
+                'unsafe-constructor': '{"v":1,"paths":[["constructor"]]}',
+            }
+            const raw = rawMap[h.fault]
+            try {
+                wire.decodeConsentDates(raw)
+                observe('fault', { unexpectedPass: true })
+            } catch (e) {
+                const msg = e instanceof Error ? e.message : String(e)
+                if (h.fault === 'null' || h.fault === 'empty') {
+                    observe('fault', { threw: errorClass(e), mentionsHeader: msg.includes(wire.consentDateHeader) })
+                } else if (h.fault === 'null-json' || h.fault === 'array-json') {
+                    observe('fault', { threw: errorClass(e), msg })
+                } else {
+                    observe('fault', { threw: errorClass(e) })
+                }
+            }
+            return
+        }
+
+        if (h.op === 'collect-fault') {
             const customToJson = new Date(iso)
             customToJson.toJSON = () => 'custom'
             const fakeTag = Object.defineProperty({}, Symbol.toStringTag, { value: 'Date' })
             const createdDateProto = Object.create(Date.prototype) as object
             const cyclic: Record<string, unknown> = {}
             cyclic.self = cyclic
-            const symKey = Symbol('extra')
-            const symObj: Record<string | symbol, unknown> = { a: 1, [symKey]: 2 }
+            const symObj: Record<string | symbol, unknown> = { a: 1, [Symbol('extra')]: 2 }
             const sparseExpando: unknown[] = []
             sparseExpando[1] = 'ok'
             ;(sparseExpando as unknown as Record<string, unknown>).foo = 1
+            const protoOwn: Record<string, unknown> = {}
+            Object.defineProperty(protoOwn, '__proto__', { value: d, enumerable: true })
 
-            const enc8192 = outcome(() => wire.encodeConsentDates({ [exactKey8192]: d }))
-            const enc8193 = outcome(() => wire.encodeConsentDates({ [`${exactKey8192}b`]: d }))
-            const dec8192 = outcome(() => wire.decodeConsentDates(exactHeader8192))
-            const dec8193 = outcome(() => wire.decodeConsentDates(exactHeader8193))
+            const valueMap: Record<CollectFaultKind, unknown> = {
+                'top-date': d,
+                'nan-date': { d: new Date(Number.NaN) },
+                'custom-to-json': { d: customToJson },
+                'fake-tag': { d: fakeTag },
+                'created-date-proto': { d: createdDateProto },
+                'infinity-num': { n: Number.POSITIVE_INFINITY },
+                'fn-value': { fn: () => 1 },
+                'cyclic-obj': cyclic,
+                'map-obj': { m: new Map() },
+                'symbol-prop': symObj,
+                'undef-in-array': [undefined],
+                'sparse-expando': sparseExpando,
+                'proto-own-prop': protoOwn,
+                'star-date': { '*': d },
+                'star-string': { '*': 'safe-string' },
+            }
+            const faultyVal = valueMap[h.fault]
+            if (
+                h.fault === 'fn-value' ||
+                h.fault === 'cyclic-obj' ||
+                h.fault === 'undef-in-array' ||
+                h.fault === 'sparse-expando'
+            ) {
+                observe(
+                    'fault',
+                    errMsg(() => wire.collectConsentDatePaths(faultyVal)),
+                )
+            } else {
+                observe(
+                    'fault',
+                    outcome(() => wire.collectConsentDatePaths(faultyVal)),
+                )
+            }
+            return
+        }
 
-            observe('limits', {
-                depth32Ok: !('threw' in outcome(() => wire.collectConsentDatePaths(deep32))),
-                depth33Threw: outcome(() => wire.collectConsentDatePaths(deep33)),
-                decodeDepth32Ok: !(
-                    'threw' in outcome(() => wire.decodeConsentDates(JSON.stringify({ v: 1, paths: [depth32Path] })))
-                ),
-                decodeDepth33Threw: outcome(() =>
-                    wire.decodeConsentDates(JSON.stringify({ v: 1, paths: [depth33Path] })),
-                ),
-                parseDepth32Ok: !(
-                    'threw' in
-                    outcome(() => wire.parseConsentTransport(JSON.stringify(buildNested(31, iso)), [depth32Path]))
-                ),
-                parseDepth33Threw: outcome(() =>
-                    wire.parseConsentTransport(JSON.stringify(buildNested(32, iso)), [depth33Path]),
-                ),
-                paths512Ok: !('threw' in outcome(() => wire.collectConsentDatePaths(keys512Obj))),
-                paths513Threw: outcome(() => wire.collectConsentDatePaths(keys513Obj)),
-                decode512Ok: !(
-                    'threw' in outcome(() => wire.decodeConsentDates(JSON.stringify({ v: 1, paths: paths512Arr })))
-                ),
-                decode513Threw: outcome(() => wire.decodeConsentDates(JSON.stringify({ v: 1, paths: paths513Arr }))),
-                parse512Ok: !('threw' in outcome(() => wire.parseConsentTransport(text512Obj, paths512Arr))),
-                parse513Threw: outcome(() => wire.parseConsentTransport(text513Obj, paths513Arr)),
-                header8192Ok: !('threw' in enc8192) && exactHeader8192.length === 8192,
-                header8193EncodeThrew: enc8193,
-                decode8192Ok: !('threw' in dec8192),
-                decode8193Threw: dec8193,
-            })
-
-            observe('rejects', {
-                topDate: outcome(() => wire.collectConsentDatePaths(d)),
-                nanDate: outcome(() => wire.collectConsentDatePaths({ d: new Date(Number.NaN) })),
-                customToJsonDate: outcome(() => wire.collectConsentDatePaths({ d: customToJson })),
-                fakeTagDate: outcome(() => wire.collectConsentDatePaths({ d: fakeTag })),
-                createdDateProto: outcome(() => wire.collectConsentDatePaths({ d: createdDateProto })),
-                infinityNum: outcome(() => wire.collectConsentDatePaths({ n: Number.POSITIVE_INFINITY })),
-                fnValue: errMsg(() => wire.collectConsentDatePaths({ fn: () => 1 })),
-                cyclicObj: errMsg(() => wire.collectConsentDatePaths(cyclic)),
-                mapObj: outcome(() => wire.collectConsentDatePaths({ m: new Map() })),
-                symbolProp: outcome(() => wire.collectConsentDatePaths(symObj)),
-                undefInArray: outcome(() => wire.collectConsentDatePaths([undefined])),
-                sparseExpando: errMsg(() => wire.collectConsentDatePaths(sparseExpando)),
-                parseNullRoot: outcome(() => wire.parseConsentTransport('null', [['a']])),
-                parseStarNonArr: errMsg(() =>
-                    wire.parseConsentTransport(JSON.stringify({ a: { x: iso } }), [['a', '*', 'x']]),
-                ),
-                parseArrNonIndex: errMsg(() =>
-                    wire.parseConsentTransport(JSON.stringify({ a: [iso] }), [['a', 'length']]),
-                ),
-                parseArrIndexOk: outcome(
-                    () =>
-                        (wire.parseConsentTransport(JSON.stringify({ a: [iso] }), [['a', '0']]) as { a: unknown[] })
-                            .a[0] instanceof Date,
-                ),
-                parseNonObjStep: errMsg(() => wire.parseConsentTransport(JSON.stringify({ a: 'prim' }), [['a', '0']])),
-                parseMissingKey: errMsg(() => wire.parseConsentTransport('{}', [['missing']])),
-                parseRootNullLeaf: errMsg(() => wire.parseConsentTransport(JSON.stringify({ d: null }), [['d']])),
-                parseDupResolved: outcome(() =>
-                    wire.parseConsentTransport(JSON.stringify([{ d: iso }]), [
+        if (h.op === 'parse-fault') {
+            const runParse = (text: string, paths: readonly (readonly string[])[], withMsg = false) =>
+                withMsg
+                    ? errMsg(() => wire.parseConsentTransport(text, paths))
+                    : outcome(() => wire.parseConsentTransport(text, paths))
+            const actions: Record<ParseFaultKind, () => unknown> = {
+                'unsafe-constructor': () => runParse('{"a":"2026-01-01T00:00:00.000Z"}', [['constructor']]),
+                'null-root': () => runParse('null', [['a']]),
+                'star-non-arr': () => runParse(JSON.stringify({ a: { x: iso } }), [['a', '*', 'x']], true),
+                'arr-non-index': () => runParse(JSON.stringify({ a: [iso] }), [['a', 'length']], true),
+                'arr-index-ok': () =>
+                    outcome(
+                        () =>
+                            (wire.parseConsentTransport(JSON.stringify({ a: [iso] }), [['a', '0']]) as { a: unknown[] })
+                                .a[0] instanceof Date,
+                    ),
+                'non-obj-step': () => runParse(JSON.stringify({ a: 'prim' }), [['a', '0']], true),
+                'missing-key': () => runParse('{}', [['missing']], true),
+                'root-null-leaf': () => runParse(JSON.stringify({ d: null }), [['d']], true),
+                'dup-resolved': () =>
+                    runParse(JSON.stringify([{ d: iso }]), [
                         ['0', 'd'],
                         ['*', 'd'],
                     ]),
-                ),
-                parseNonStringDate: outcome(() => wire.parseConsentTransport(JSON.stringify({ d: 123 }), [['d']])),
-                parseNonCanonicalIso: outcome(() =>
-                    wire.parseConsentTransport(JSON.stringify({ d: '2026-01-01T00:00:00Z' }), [['d']]),
-                ),
-                parseNoDatesMatched: outcome(() =>
-                    wire.parseConsentTransport(JSON.stringify([{ d: null }]), [['*', 'd']]),
-                ),
-            })
+                'non-string-date': () => runParse(JSON.stringify({ d: 123 }), [['d']]),
+                'non-canonical-iso': () => runParse(JSON.stringify({ d: '2026-01-01T00:00:00Z' }), [['d']]),
+                'no-dates-matched': () => runParse(JSON.stringify([{ d: null }]), [['*', 'd']]),
+            }
+            observe('fault', actions[h.fault]())
             return
         }
 
-        if (h.scenario === 'node-limit-boundary') {
-            const exact = { a: Array.from({ length: wire.consentDateNodeLimit - 2 }, () => 'x') }
-            const over = { a: Array.from({ length: wire.consentDateNodeLimit - 1 }, () => 'x') }
-            observe('nodeLimit', {
-                exact100k: outcome(() => wire.collectConsentDatePaths(exact)),
-                over100k: outcome(() => wire.collectConsentDatePaths(over)),
-            })
-            return
-        }
-
-        observe('result', {
-            statusConsent: wire.isConsentPath('/consent/status'),
-            acceptConsent: wire.isConsentPath('/consent/accept'),
-            revokeConsent: wire.isConsentPath('/consent/revoke'),
-            signInConsent: wire.isConsentPath('/sign-in/email'),
-            undefConsent: wire.isConsentPath(undefined),
-        })
+        observe('route', { matched: wire.isConsentPath(h.route) })
     },
     check: traceCheck('wire/transport-and-limits'),
     calibrations: [
         {
             name: 'JSON ISO string falsely parsed into Date',
             law: 'wire/transport-and-limits',
-            history: { constructed: 'roundtrip-nested-dates' },
+            history: { constructed: 'roundtrip-ascii' },
             corrupt: (trace) =>
                 replaceAt(trace, 'parseRes', (v) => {
                     const obj = v as { returned: Record<string, unknown> }
@@ -842,8 +1051,7 @@ oracleProperty<WireHistory, readonly Entry[]>({
             name: 'oversized query allowed to succeed',
             law: 'wire/transport-and-limits',
             history: { constructed: 'oversized-query-fails' },
-            corrupt: (trace) =>
-                replaceAt(trace, 'result', () => ({ ok: true, hasReduceMsg: false, isConsentStatusPath: true })),
+            corrupt: (trace) => replaceAt(trace, 'result', () => ({ ok: true, degraded: false, metadataValid: true })),
         },
     ],
 })
@@ -1031,7 +1239,11 @@ oracleProperty<TransportHistory, readonly Entry[]>({
     },
     reached: (h) => {
         const states: string[] = []
-        if (h.locationKind === 'none' && h.reqUrl.startsWith('https://evil.example') && h.baseUrl === '/api/auth') {
+        if (
+            h.locationKind === 'none' &&
+            h.reqUrl === 'https://evil.example/api/auth/consent/status' &&
+            h.baseUrl === '/api/auth'
+        ) {
             states.push('ssr-external-url-rejected')
         }
         if (
@@ -1141,26 +1353,130 @@ oracleProperty<TransportHistory, readonly Entry[]>({
     ],
 })
 
-interface ControllerTransitionHistory {
-    readonly dirtyFieldOnUnauth: 'clean' | 'isPending' | 'data' | 'error' | 'isRefetching'
-    readonly useRootExempt: boolean
-    readonly useRegexExempt: boolean
-}
+type DirtyField = 'clean' | 'isPending' | 'data' | 'error' | 'isRefetching'
+type DefensiveSessionShape = 'null-session' | 'null-user' | 'undefined-state' | 'subscribe-null'
+type FetchOutcomeMode = 'resolve' | 'http-error' | 'reject'
+type RaceMode =
+    | 'overlap-success'
+    | 'overlap-reject'
+    | 'epoch-stale-success'
+    | 'epoch-stale-error'
+    | 'epoch-stale-throw'
+    | 'settle-reset-clear'
+type LifecyclePhase = 'unmounted-signal' | 'mount-switch-signout-refresh' | 'unmount-cleanup'
 
-const controllerTransitionArb: fc.Arbitrary<ControllerTransitionHistory> = fc.record({
-    dirtyFieldOnUnauth: fc.constantFrom<'clean' | 'isPending' | 'data' | 'error' | 'isRefetching'>(
-        'clean',
-        'isPending',
-        'data',
-        'error',
-        'isRefetching',
-    ),
-    useRootExempt: fc.boolean(),
-    useRegexExempt: fc.boolean(),
-})
+type ControllerTransitionHistory =
+    | {
+          readonly op: 'meta-and-helpers'
+          readonly useRootExempt: boolean
+          readonly useRegexExempt: boolean
+          readonly docAccepted: boolean
+          readonly routeKind:
+              | 'doc-single'
+              | 'other-single'
+              | 'en-root'
+              | 'en-doc'
+              | 'root-star'
+              | 'regex-hit'
+              | 'regex-miss'
+              | 'unknown'
+      }
+    | {
+          readonly op: 'unauth-and-defensive'
+          readonly dirtyFieldOnUnauth: DirtyField
+          readonly sessionShape: DefensiveSessionShape
+      }
+    | {
+          readonly op: 'pending-and-manual'
+          readonly checkMountAutoSkip: boolean
+      }
+    | {
+          readonly op: 'fetch-and-race'
+          readonly fetchMode: FetchOutcomeMode
+          readonly raceMode: RaceMode
+      }
+    | {
+          readonly op: 'store-lifecycle'
+          readonly phase: LifecyclePhase
+          readonly useRootExempt: boolean
+      }
 
-function modelControllerTransitions(h: ControllerTransitionHistory): readonly Entry[] {
-    const shouldClearDirty = h.dirtyFieldOnUnauth !== 'clean'
+const controllerTransitionArb: fc.Arbitrary<ControllerTransitionHistory> = weighted(
+    [
+        3,
+        fc.record({
+            op: fc.constant('meta-and-helpers' as const),
+            useRootExempt: fc.boolean(),
+            useRegexExempt: fc.boolean(),
+            docAccepted: fc.boolean(),
+            routeKind: fc.constantFrom(
+                'doc-single' as const,
+                'other-single' as const,
+                'en-root' as const,
+                'en-doc' as const,
+                'root-star' as const,
+                'regex-hit' as const,
+                'regex-miss' as const,
+                'unknown' as const,
+            ),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('unauth-and-defensive' as const),
+            dirtyFieldOnUnauth: fc.constantFrom<DirtyField>('clean', 'isPending', 'data', 'error', 'isRefetching'),
+            sessionShape: fc.constantFrom<DefensiveSessionShape>(
+                'null-session',
+                'null-user',
+                'undefined-state',
+                'subscribe-null',
+            ),
+        }),
+    ],
+    [
+        2,
+        fc.record({
+            op: fc.constant('pending-and-manual' as const),
+            checkMountAutoSkip: fc.boolean(),
+        }),
+    ],
+    [
+        4,
+        fc.record({
+            op: fc.constant('fetch-and-race' as const),
+            fetchMode: fc.constantFrom<FetchOutcomeMode>('resolve', 'http-error', 'reject'),
+            raceMode: fc.constantFrom<RaceMode>(
+                'overlap-success',
+                'overlap-reject',
+                'epoch-stale-success',
+                'epoch-stale-error',
+                'epoch-stale-throw',
+                'settle-reset-clear',
+            ),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('store-lifecycle' as const),
+            phase: fc.constantFrom<LifecyclePhase>(
+                'unmounted-signal',
+                'mount-switch-signout-refresh',
+                'unmount-cleanup',
+            ),
+            useRootExempt: fc.boolean(),
+        }),
+    ],
+)
+
+function modelMetaAndHelpers(h: Extract<ControllerTransitionHistory, { op: 'meta-and-helpers' }>): readonly Entry[] {
+    const exemptMatches =
+        h.routeKind === 'doc-single' ||
+        h.routeKind === 'en-doc' ||
+        (h.routeKind === 'root-star' && h.useRootExempt) ||
+        (h.routeKind === 'regex-hit' && true) ||
+        (h.routeKind === 'unknown' && h.useRootExempt)
     return [
         [
             'pluginMeta',
@@ -1180,68 +1496,113 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
             },
         ],
         [
-            'helperEdges',
+            'helpers',
             {
                 hasConsentUndef: { returned: false },
-                singleSegNoOpt: { returned: true },
-                singleSegNoOptMiss: { returned: false },
-                singleSegLocaleNotRoot: { returned: false },
-                twoSegLocaleMatched: { returned: true },
-                rootStar: { returned: h.useRootExempt },
-                regexGlobalMatch: { returned: true },
-                regexGlobalMiss: { returned: false },
-                nullStatusExempt: { returned: h.useRootExempt },
-                unacceptedTerms: { returned: false },
-                wrongDocAccepted: { returned: false },
-            },
-        ],
-        [
-            'controller',
-            {
-                initialSignalFalse: true,
-                bindAuthPending: true,
-                pendingAutoSkipped: true,
-                pendingManualCallsFetch: true,
-                fetchMethodIsGet: true,
-                bindAuthUnauth: true,
-                unauthDirtyCleared: shouldClearDirty,
-                unauthCleanSkipsSet: true,
-                unauthRet: { data: null, error: null },
-                nullUserInSessionUnauth: true,
-                undefSessionStateUnauth: true,
-                subscribeNullDataOk: true,
-                currentOnRequestSetsRefetching: true,
-                overlapReq1Stale: { data: null, error: null },
-                overlapStaleCallbacksSuppressed: true,
-                overlapCurrentCallbacksRan: true,
-                overlapReq2Won: true,
-                staleRejectSuppressed: { data: null, error: null },
-                epochStaleSuccessSuppressed: true,
-                epochStaleErrorSuppressed: true,
-                epochStaleThrownSuppressed: true,
-                currentHttpErrMessage: 'http boom',
-                currentRejectErrorMsg: 'current boom',
-                resetClearsDirtyFields: true,
-                clearClearsDirtyFields: true,
-                refetchAwaitsResult: true,
-                actionExemptExplicit: true,
-                actionExemptFallback: true,
-                unmountedSignalIgnoredWhenPendingFalse: true,
-                firstMountDoesNotReset: true,
-                dupSameUserSkipped: true,
-                pendingIgnored: true,
-                switchUserResetsAndNotifies: true,
-                signOutClearsWithoutNotify: true,
-                dupNullSkippedClear: true,
-                nullRefreshClearsBackToNotPending: true,
-                refreshIgnoresRefetchingThenCompletes: true,
-                unmountCleansUpSync: true,
+                hasConsentTerms: { returned: h.docAccepted },
+                hasConsentMarketing: { returned: false },
+                routeExempt: { returned: exemptMatches },
             },
         ],
     ]
 }
 
-const CONTROLLER_STATES = ['clean-unauth-skip', 'dirty-unauth-clear', 'root-star-exempt', 'regex-exempt'] as const
+function modelControllerTransitions(h: ControllerTransitionHistory): readonly Entry[] {
+    if (h.op === 'meta-and-helpers') return modelMetaAndHelpers(h)
+    if (h.op === 'unauth-and-defensive') {
+        const shouldClearDirty = h.dirtyFieldOnUnauth !== 'clean'
+        return [
+            [
+                'unauth',
+                {
+                    initialSignalFalse: true,
+                    nullDataIdle: { returned: true },
+                    bindAuthUnauth: true,
+                    dirtyCleared: shouldClearDirty,
+                    cleanSkipsSet: true,
+                    finalRet: { data: null, error: null },
+                    sessionHandled: true,
+                },
+            ],
+        ]
+    }
+    if (h.op === 'pending-and-manual') {
+        return [
+            [
+                'pending',
+                {
+                    bindAuthPending: true,
+                    ...(h.checkMountAutoSkip ? { pendingAutoSkipped: true } : {}),
+                    refetchAwaitsResult: true,
+                    fetchMethodIsGet: true,
+                },
+            ],
+        ]
+    }
+    if (h.op === 'fetch-and-race') {
+        const expectedFetchError =
+            h.fetchMode === 'resolve' ? null : h.fetchMode === 'http-error' ? 'http boom' : 'current boom'
+        return [
+            [
+                'race',
+                {
+                    onRequestSetsRefetching: true,
+                    fetchError: expectedFetchError,
+                    fetchHasData: h.fetchMode === 'resolve',
+                    raceClean: true,
+                    actionExemptExplicit: true,
+                    actionExemptFallback: h.fetchMode === 'resolve',
+                },
+            ],
+        ]
+    }
+    return [
+        [
+            'lifecycle',
+            h.phase === 'unmounted-signal'
+                ? { unmountedSignalIgnoredWhenPendingFalse: true }
+                : h.phase === 'mount-switch-signout-refresh'
+                  ? {
+                        firstMountDoesNotReset: true,
+                        dupSameUserSkipped: true,
+                        pendingIgnored: true,
+                        switchUserResetsAndNotifies: true,
+                        signOutClearsWithoutNotify: true,
+                        dupNullSkippedClear: true,
+                        nullRefreshClearsBackToNotPending: true,
+                        refreshIgnoresRefetchingThenCompletes: true,
+                    }
+                  : { unmountCleansUpSync: true },
+        ],
+    ]
+}
+
+const CONTROLLER_STATES = [
+    'clean-unauth-skip',
+    'dirty-unauth-clear',
+    'root-star-exempt',
+    'regex-exempt',
+    'pending-manual-await',
+    'race-isolated',
+    'lifecycle-transitions',
+] as const
+
+type ControllerState = (typeof CONTROLLER_STATES)[number]
+
+function reachController(h: ControllerTransitionHistory): readonly ControllerState[] {
+    if (h.op === 'meta-and-helpers') {
+        const out: ControllerState[] = []
+        if (h.useRootExempt) out.push('root-star-exempt')
+        if (h.useRegexExempt) out.push('regex-exempt')
+        return out
+    }
+    if (h.op === 'unauth-and-defensive') {
+        return [h.dirtyFieldOnUnauth === 'clean' ? 'clean-unauth-skip' : 'dirty-unauth-clear']
+    }
+    if (h.op === 'pending-and-manual') return ['pending-manual-await']
+    if (h.op === 'fetch-and-race') return ['race-isolated']
+    return ['lifecycle-transitions']
+}
 
 type MockSessionState = AuthQueryState<{ user: { id: string } }>
 type MockError = NonNullable<MockSessionState['error']>
@@ -1266,53 +1627,97 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
     },
     histories: {
         arbitrary: controllerTransitionArb,
-        runs: 25,
+        runs: 120,
         fixedSeeds: SEEDS,
         states: CONTROLLER_STATES,
         constructed: [
             {
                 name: 'clean-root-regex',
-                enters: ['clean-unauth-skip', 'root-star-exempt', 'regex-exempt'],
-                build: () => ({ dirtyFieldOnUnauth: 'clean', useRootExempt: true, useRegexExempt: true }),
+                enters: ['root-star-exempt', 'regex-exempt'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'meta-and-helpers',
+                    useRootExempt: true,
+                    useRegexExempt: true,
+                    docAccepted: true,
+                    routeKind: 'root-star',
+                }),
+            },
+            {
+                name: 'clean-unauth-skip',
+                enters: ['clean-unauth-skip'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'unauth-and-defensive',
+                    dirtyFieldOnUnauth: 'clean',
+                    sessionShape: 'null-session',
+                }),
             },
             {
                 name: 'dirty-is-pending',
                 enters: ['dirty-unauth-clear'],
-                build: () => ({ dirtyFieldOnUnauth: 'isPending', useRootExempt: false, useRegexExempt: false }),
+                build: (): ControllerTransitionHistory => ({
+                    op: 'unauth-and-defensive',
+                    dirtyFieldOnUnauth: 'isPending',
+                    sessionShape: 'null-user',
+                }),
             },
             {
                 name: 'dirty-data',
                 enters: ['dirty-unauth-clear'],
-                build: () => ({ dirtyFieldOnUnauth: 'data', useRootExempt: false, useRegexExempt: false }),
+                build: (): ControllerTransitionHistory => ({
+                    op: 'unauth-and-defensive',
+                    dirtyFieldOnUnauth: 'data',
+                    sessionShape: 'undefined-state',
+                }),
             },
             {
                 name: 'dirty-error',
                 enters: ['dirty-unauth-clear'],
-                build: () => ({ dirtyFieldOnUnauth: 'error', useRootExempt: false, useRegexExempt: false }),
+                build: (): ControllerTransitionHistory => ({
+                    op: 'unauth-and-defensive',
+                    dirtyFieldOnUnauth: 'error',
+                    sessionShape: 'subscribe-null',
+                }),
             },
             {
                 name: 'dirty-refetching',
                 enters: ['dirty-unauth-clear'],
-                build: () => ({ dirtyFieldOnUnauth: 'isRefetching', useRootExempt: false, useRegexExempt: false }),
+                build: (): ControllerTransitionHistory => ({
+                    op: 'unauth-and-defensive',
+                    dirtyFieldOnUnauth: 'isRefetching',
+                    sessionShape: 'null-session',
+                }),
+            },
+            {
+                name: 'pending-manual-await',
+                enters: ['pending-manual-await'],
+                build: (): ControllerTransitionHistory => ({ op: 'pending-and-manual', checkMountAutoSkip: true }),
+            },
+            {
+                name: 'race-overlap-success',
+                enters: ['race-isolated'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'fetch-and-race',
+                    fetchMode: 'resolve',
+                    raceMode: 'overlap-success',
+                }),
+            },
+            {
+                name: 'lifecycle-mount-switch',
+                enters: ['lifecycle-transitions'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'store-lifecycle',
+                    phase: 'mount-switch-signout-refresh',
+                    useRootExempt: false,
+                }),
             },
         ],
     },
-    reached: (h) => {
-        const states: string[] = [h.dirtyFieldOnUnauth === 'clean' ? 'clean-unauth-skip' : 'dirty-unauth-clear']
-        if (h.useRootExempt) states.push('root-star-exempt')
-        if (h.useRegexExempt) states.push('regex-exempt')
-        return states
-    },
+    reached: reachController,
     model: modelControllerTransitions,
     driver: async (h, observe) => {
         const mods = await loadWireAndClient(observe)
         if (!mods) return
 
-        const exemptPatterns: (string | RegExp)[] = [
-            ...(h.useRootExempt ? ['/*'] : []),
-            ...(h.useRegexExempt ? [/^\/private$/gu] : []),
-        ]
-        const plugin = mods.client.consentClient({ exemptPaths: exemptPatterns })
         const termsDoc: ConsentStatus<'terms'>['documents'][number] = {
             document: 'terms',
             version: '1',
@@ -1344,584 +1749,552 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             enforcedDocuments: [],
             documents: [termsDoc],
         }
-        const sampleMultiStatus: ConsentStatus<'terms' | 'marketing'> = {
-            hasPendingConsent: false,
-            needsConsent: false,
-            pendingDocuments: [],
-            enforcedDocuments: [],
-            documents: [
-                termsDoc,
-                {
-                    ...termsDoc,
-                    document: 'marketing',
-                    required: false,
-                    revocable: true,
-                    enforced: false,
-                    accepted: false,
-                    acceptedVersion: null,
-                    path: null,
-                },
-            ],
+
+        if (h.op === 'meta-and-helpers') {
+            const exemptPatterns: (string | RegExp)[] = [
+                ...(h.useRootExempt ? ['/*'] : []),
+                ...(h.useRegexExempt ? [/^\/private$/gu] : []),
+            ]
+            const plugin = mods.client.consentClient({ exemptPaths: exemptPatterns })
+            const listener = Array.isArray(plugin.atomListeners) ? plugin.atomListeners[0] : undefined
+            observe('pluginMeta', {
+                id: plugin.id,
+                hasInferServerPlugin: Object.hasOwn(plugin, '$InferServerPlugin'),
+                pathMethods: plugin.pathMethods,
+                fetchPluginsCount: Array.isArray(plugin.fetchPlugins) ? plugin.fetchPlugins.length : null,
+                listenerSignal: listener?.signal ?? null,
+                acceptMatch: typeof listener?.matcher === 'function' ? listener.matcher('/consent/accept') : null,
+                revokeMatch: typeof listener?.matcher === 'function' ? listener.matcher('/consent/revoke') : null,
+                otherMatch: typeof listener?.matcher === 'function' ? listener.matcher('/sign-in/email') : null,
+            })
+
+            const regex = /^\/private$/gu
+            const statusObj: ConsentStatus<'terms'> = {
+                ...sampleTermsStatus,
+                documents: [{ ...termsDoc, accepted: h.docAccepted }],
+            }
+            const multiStatus: ConsentStatus<'terms' | 'marketing'> = {
+                ...sampleTermsStatus,
+                documents: [
+                    { ...termsDoc, accepted: h.docAccepted },
+                    {
+                        ...termsDoc,
+                        document: 'marketing',
+                        required: false,
+                        revocable: true,
+                        enforced: false,
+                        accepted: false,
+                        acceptedVersion: null,
+                        path: null,
+                    },
+                ],
+            }
+            const routeOutcome = outcome(() => {
+                if (h.routeKind === 'doc-single') return mods.client.isConsentExemptPath('/terms', statusObj)
+                if (h.routeKind === 'other-single') return mods.client.isConsentExemptPath('/other', statusObj)
+                if (h.routeKind === 'en-root')
+                    return mods.client.isConsentExemptPath('/en', null, { exemptPaths: ['/'] })
+                if (h.routeKind === 'en-doc')
+                    return mods.client.isConsentExemptPath('/en/terms', null, { exemptPaths: ['/terms'] })
+                if (h.routeKind === 'root-star')
+                    return mods.client.isConsentExemptPath('/anything/here', null, {
+                        exemptPaths: h.useRootExempt ? ['/*'] : [],
+                    })
+                if (h.routeKind === 'regex-hit') {
+                    return (
+                        mods.client.isConsentExemptPath('/private', null, { exemptPaths: [regex] }) &&
+                        mods.client.isConsentExemptPath('/private', null, { exemptPaths: [regex] })
+                    )
+                }
+                if (h.routeKind === 'regex-miss') {
+                    return mods.client.isConsentExemptPath('/public', null, { exemptPaths: [regex] })
+                }
+                return mods.client.isConsentExemptPath('/unknown', null, {
+                    exemptPaths: h.useRootExempt ? ['/*'] : [],
+                })
+            })
+            observe('helpers', {
+                hasConsentUndef: outcome(() => mods.client.hasConsent(undefined, 'terms')),
+                hasConsentTerms: outcome(() => mods.client.hasConsent(statusObj, 'terms')),
+                hasConsentMarketing: outcome(() => mods.client.hasConsent(multiStatus, 'marketing')),
+                routeExempt: routeOutcome,
+            })
+            return
         }
 
-        const listener = Array.isArray(plugin.atomListeners) ? plugin.atomListeners[0] : undefined
-        observe('pluginMeta', {
-            id: plugin.id,
-            hasInferServerPlugin: Object.hasOwn(plugin, '$InferServerPlugin'),
-            pathMethods: plugin.pathMethods,
-            fetchPluginsCount: Array.isArray(plugin.fetchPlugins) ? plugin.fetchPlugins.length : null,
-            listenerSignal: listener?.signal ?? null,
-            acceptMatch: typeof listener?.matcher === 'function' ? listener.matcher('/consent/accept') : null,
-            revokeMatch: typeof listener?.matcher === 'function' ? listener.matcher('/consent/revoke') : null,
-            otherMatch: typeof listener?.matcher === 'function' ? listener.matcher('/sign-in/email') : null,
-        })
-
-        const regex = /^\/private$/gu
-        const unacceptedStatus: ConsentStatus<'terms'> = {
-            ...sampleTermsStatus,
-            documents: [{ ...termsDoc, accepted: false }],
-        }
-        observe('helperEdges', {
-            hasConsentUndef: outcome(() => mods.client.hasConsent(undefined, 'terms')),
-            singleSegNoOpt: outcome(() => mods.client.isConsentExemptPath('/terms', sampleTermsStatus)),
-            singleSegNoOptMiss: outcome(() => mods.client.isConsentExemptPath('/other', sampleTermsStatus)),
-            singleSegLocaleNotRoot: outcome(() => mods.client.isConsentExemptPath('/en', null, { exemptPaths: ['/'] })),
-            twoSegLocaleMatched: outcome(() =>
-                mods.client.isConsentExemptPath('/en/terms', null, { exemptPaths: ['/terms'] }),
-            ),
-            rootStar: outcome(() =>
-                mods.client.isConsentExemptPath('/anything/here', null, { exemptPaths: h.useRootExempt ? ['/*'] : [] }),
-            ),
-            regexGlobalMatch: outcome(
-                () =>
-                    mods.client.isConsentExemptPath('/private', null, { exemptPaths: [regex] }) &&
-                    mods.client.isConsentExemptPath('/private', null, { exemptPaths: [regex] }),
-            ),
-            regexGlobalMiss: outcome(() => mods.client.isConsentExemptPath('/public', null, { exemptPaths: [regex] })),
-            nullStatusExempt: outcome(() =>
-                mods.client.isConsentExemptPath('/unknown', null, { exemptPaths: h.useRootExempt ? ['/*'] : [] }),
-            ),
-            unacceptedTerms: outcome(() => mods.client.hasConsent(unacceptedStatus, 'terms')),
-            wrongDocAccepted: outcome(() => mods.client.hasConsent(sampleMultiStatus, 'marketing')),
-        })
+        const plugin = mods.client.consentClient({ exemptPaths: [] })
+        type FetchFn = Parameters<typeof plugin.getAtoms>[0]
+        const okFetch = (async (_url: string, options?: BetterFetchOption) => {
+            await options?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
+            await options?.onSuccess?.({
+                data: sampleTermsStatus,
+            } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+            return { data: sampleTermsStatus, error: null }
+        }) as unknown as FetchFn
 
         vi.stubGlobal('window', new EventTarget())
         try {
-            const sessionAtom = atom<MockSessionState>({
-                data: null,
-                error: null,
-                isPending: true,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            const sessionSignal = atom(false)
-            const listeners = new Map<string, Set<() => void>>()
-            let fetchCount = 0
-            let lastMethod: string | undefined
-            let nextFetchMode: 'resolve' | 'hold' | 'http-error' | 'reject' = 'resolve'
-            let holdResolve!: (v: { data: ConsentStatus<'terms'>; error: null }) => void
-            let holdReject!: (e: Error) => void
-
-            type FetchFn = Parameters<typeof plugin.getAtoms>[0]
-            const mockFetch = (async (_url: string, options?: BetterFetchOption) => {
-                fetchCount++
-                lastMethod = options?.method
-                await options?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
-                if (nextFetchMode === 'hold') {
-                    return new Promise<{ data: ConsentStatus<'terms'>; error: null }>((res, rej) => {
-                        holdResolve = res
-                        holdReject = rej
-                    })
-                }
-                if (nextFetchMode === 'http-error') {
-                    await options?.onError?.({
-                        request: makeRequest(),
-                        error: makeError(500, 'http error'),
-                        response: new Response(null, { status: 500 }),
-                    })
-                    return { data: null, error: makeError(500, 'http error') }
-                }
-                if (nextFetchMode === 'reject') {
-                    throw new Error('fetch boom')
-                }
-                const res = { data: sampleTermsStatus, error: null }
-                await options?.onSuccess?.({
-                    data: sampleTermsStatus,
-                } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
-                return res
-            }) as unknown as FetchFn
-
-            const nullDataAtoms = plugin.getAtoms(mockFetch)
-            const nullDataSession = atom<MockSessionState>({
-                data: null,
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            const nullDataProbe = outcome(() => {
-                plugin.getActions(mockFetch, {
-                    atoms: { ...nullDataAtoms, session: nullDataSession, $sessionSignal: atom(false) },
-                    notify: () => {},
-                    listen: () => {},
-                })
-                const unsub = nullDataAtoms.$consentSignal.subscribe(() => {})
-                unsub()
-                return !nullDataAtoms.consentStatus.value.isPending
-            })
-            cleanStores(nullDataAtoms.$consentSignal)
-            if ('threw' in nullDataProbe) {
-                observe('controller', { nullDataProbe })
-                return
-            }
-
-            const atoms = plugin.getAtoms(mockFetch)
-            const initialSignalFalse = !atoms.$consentSignal.get()
-            const store = {
-                atoms: {
-                    ...atoms,
-                    session: sessionAtom,
-                    $sessionSignal: sessionSignal,
-                },
-                notify(name: string) {
-                    if (name === '$consentSignal') {
-                        atoms.$consentSignal.set(!atoms.$consentSignal.get())
-                    }
-                    for (const fn of listeners.get(name) ?? []) fn()
-                },
-                listen(name: string, fn: () => void) {
-                    let set = listeners.get(name)
-                    if (!set) {
-                        set = new Set()
-                        listeners.set(name, set)
-                    }
-                    set.add(fn)
-                },
-            } as unknown as ClientStore
-
-            plugin.getActions(mockFetch, store)
-            const bindAuthPending = atoms.consentStatus.value.isPending && (atoms.$consentEpoch?.value ?? -1) === 0
-
-            // 1. Auto fetch when pending (`manual === 0`): mount consentStatus BEFORE session resolves
-            const unsubStatus = atoms.consentStatus.subscribe(() => {})
-            await new Promise<void>((r) => setTimeout(r, 10))
-            const pendingAutoSkipped = fetchCount === 0
-
-            // 2. Manual refetch while session pending (`manual > 0`)
-            let resolvedInMock = false
-            const delayFetch = (async (_url: string, options?: BetterFetchOption) => {
-                lastMethod = options?.method
-                await new Promise<void>((r) => setTimeout(r, 15))
-                resolvedInMock = true
-                const res = { data: sampleTermsStatus, error: null }
-                await options?.onSuccess?.({
-                    data: sampleTermsStatus,
-                } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
-                return res
-            }) as unknown as FetchFn
-            const atomsManual = plugin.getAtoms(delayFetch)
-            const storeManual = {
-                ...store,
-                atoms: { ...atomsManual, session: sessionAtom, $sessionSignal: sessionSignal },
-            } as unknown as ClientStore
-            const actionsManual = plugin.getActions(delayFetch, storeManual)
-            await actionsManual.consent.refetch()
-            const refetchResolvedAfterFetch = resolvedInMock
-            const pendingManualCallsFetch = resolvedInMock
-            const fetchMethodIsGet = lastMethod === 'GET'
-
-            // 3. Test unauthenticated branch of scopedFetch + dirty/clean optimization
-            const atomsUnauth = plugin.getAtoms(mockFetch)
-            const sessionUnauth = atom<MockSessionState>({
-                data: null,
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            const storeUnauth = {
-                atoms: { ...atomsUnauth, session: sessionUnauth, $sessionSignal: atom(false) },
-                notify: () => {},
-                listen: () => {},
-            } as unknown as ClientStore
-            plugin.getActions(mockFetch, storeUnauth)
-            const bindAuthUnauth =
-                !atomsUnauth.consentStatus.value.isPending && (atomsUnauth.$consentEpoch?.value ?? -1) === 1
-            const unauthAtom = atomsUnauth.consentStatus
-            const unsubUnauthStatus = unauthAtom.subscribe(() => {})
-            unauthAtom.set({
-                ...unauthAtom.get(),
-                data: h.dirtyFieldOnUnauth === 'data' ? sampleTermsStatus : null,
-                error: h.dirtyFieldOnUnauth === 'error' ? makeError(500, 'e') : null,
-                isPending: h.dirtyFieldOnUnauth === 'isPending',
-                isRefetching: h.dirtyFieldOnUnauth === 'isRefetching',
-            })
-            let unauthSetCount = 0
-            const origUnauthSet = unauthAtom.set.bind(unauthAtom)
-            unauthAtom.set = (val: ReturnType<typeof unauthAtom.get>) => {
-                unauthSetCount++
-                origUnauthSet(val)
-            }
-            await unauthAtom.get().refetch()
-            const afterUnauth = { ...unauthAtom.value }
-            unsubUnauthStatus()
-            cleanStores(unauthAtom, atomsUnauth.$consentSignal)
-            const unauthDirtyCleared =
-                unauthSetCount >= 1 &&
-                !afterUnauth.isPending &&
-                afterUnauth.data === null &&
-                afterUnauth.error === null &&
-                !afterUnauth.isRefetching
-            const unauthCleanSkipsSet = h.dirtyFieldOnUnauth === 'clean' ? unauthSetCount === 0 : true
-            const unauthRet = { data: afterUnauth.data, error: afterUnauth.error }
-
-            // Test state.data = { user: null } and undefined session.value (runtime defensive optional chain)
-            const sessionNullUser = atom<MockSessionState>({
-                data: { user: null } as unknown as NonNullable<MockSessionState['data']>,
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            const atomsNullUser = plugin.getAtoms(mockFetch)
-            const nullUserOutcome = outcome(() =>
-                plugin.getActions(mockFetch, {
-                    atoms: { ...atomsNullUser, session: sessionNullUser, $sessionSignal: atom(false) },
-                    notify: () => {},
-                    listen: () => {},
-                }),
-            )
-            const nullUserGetOutcome = outcome(() => atomsNullUser.consentStatus.get().isPending)
-            cleanStores(atomsNullUser.consentStatus, atomsNullUser.$consentSignal)
-            const nullUserInSessionUnauth =
-                !('threw' in nullUserOutcome) &&
-                'returned' in nullUserGetOutcome &&
-                nullUserGetOutcome.returned === false
-
-            const sessionUndefVal = atom<MockSessionState>(undefined as unknown as MockSessionState)
-            const atomsUndefVal = plugin.getAtoms(mockFetch)
-            const undefValOutcome = outcome(() =>
-                plugin.getActions(mockFetch, {
-                    atoms: { ...atomsUndefVal, session: sessionUndefVal, $sessionSignal: atom(false) },
-                    notify: () => {},
-                    listen: () => {},
-                }),
-            )
-            const undefGetOutcome = outcome(() => atomsUndefVal.consentStatus.get().isPending)
-            cleanStores(atomsUndefVal.consentStatus, atomsUndefVal.$consentSignal)
-            const undefSessionStateUnauth =
-                !('threw' in undefValOutcome) &&
-                'returned' in undefGetOutcome &&
-                undefGetOutcome.returned === false &&
-                !atomsUndefVal.consentStatus.value.isPending
-
-            // Test session.subscribe receiving state.data = null
-            const subNullAtoms = plugin.getAtoms(mockFetch)
-            const subNullSession = atom<MockSessionState>({
-                data: { user: { id: 'u0' } },
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            plugin.getActions(mockFetch, {
-                atoms: { ...subNullAtoms, session: subNullSession, $sessionSignal: atom(false) },
-                notify: () => {},
-                listen: () => {},
-            })
-            const unsubSubNull = subNullAtoms.$consentSignal.subscribe(() => {})
-            const subNullOutcome = outcome(() =>
-                subNullSession.set({
+            if (h.op === 'unauth-and-defensive') {
+                const initAtoms = plugin.getAtoms(okFetch)
+                const initialSignalFalse = !initAtoms.$consentSignal.get()
+                const idleSess = atom<MockSessionState>({
                     data: null,
                     error: null,
                     isPending: false,
                     isRefetching: false,
                     refetch: async () => {},
-                }),
-            )
-            const subscribeNullDataOk = !('threw' in subNullOutcome) && !subNullAtoms.consentStatus.get().isPending
-            unsubSubNull()
-            cleanStores(subNullAtoms.$consentSignal)
+                })
+                const nullDataIdle = outcome(() => {
+                    plugin.getActions(okFetch, {
+                        atoms: { ...initAtoms, session: idleSess, $sessionSignal: atom(false) },
+                        notify: () => {},
+                        listen: () => {},
+                    })
+                    const unsub = initAtoms.$consentSignal.subscribe(() => {})
+                    unsub()
+                    return !initAtoms.consentStatus.value.isPending
+                })
+                cleanStores(initAtoms.$consentSignal)
 
-            // 4. Test scopedFetch overlap (req1 vs req2), epoch-stale without second refetch, current callbacks & dirty settle
-            let cbEvents: string[] = []
-            let holdFireRequest!: () => Promise<void>
-            let holdRejectPlain!: (e: Error) => void
-            let skipHoldErrorCb = false
-            const cbFetch = (async (_url: string, opts?: BetterFetchOption) => {
-                cbEvents.push('raw-enter')
-                if (nextFetchMode === 'hold') {
-                    return new Promise<{ data: ConsentStatus<'terms'>; error: null }>((res, rej) => {
-                        holdFireRequest = async () => {
-                            await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
-                        }
-                        holdResolve = (v) => {
-                            void Promise.resolve(
-                                opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0]),
-                            )
-                            void Promise.resolve(
-                                opts?.onSuccess?.({
-                                    data: sampleTermsStatus,
-                                } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0]),
-                            )
-                            res(v)
-                        }
-                        holdReject = (e) => {
-                            void Promise.resolve(
-                                opts?.onError?.({
-                                    request: makeRequest(),
-                                    error: makeError(500, e.message),
-                                    response: new Response(null, { status: 500 }),
-                                }),
-                            )
-                            rej(e)
-                        }
-                        holdRejectPlain = (e) => {
-                            if (skipHoldErrorCb) {
-                                rej(e)
-                                return
+                const atomsUnauth = plugin.getAtoms(okFetch)
+                const unauthInit = outcome(() =>
+                    plugin.getActions(okFetch, {
+                        atoms: { ...atomsUnauth, session: idleSess, $sessionSignal: atom(false) },
+                        notify: () => {},
+                        listen: () => {},
+                    }),
+                )
+                if ('threw' in unauthInit) {
+                    cleanStores(atomsUnauth.consentStatus, atomsUnauth.$consentSignal)
+                    observe('unauth', { unauthInit })
+                    return
+                }
+                const bindAuthUnauth =
+                    !atomsUnauth.consentStatus.value.isPending && (atomsUnauth.$consentEpoch?.value ?? -1) === 1
+                const unauthAtom = atomsUnauth.consentStatus
+                const unsubUnauth = unauthAtom.subscribe(() => {})
+                unauthAtom.set({
+                    ...unauthAtom.get(),
+                    data: h.dirtyFieldOnUnauth === 'data' ? sampleTermsStatus : null,
+                    error: h.dirtyFieldOnUnauth === 'error' ? makeError(500, 'e') : null,
+                    isPending: h.dirtyFieldOnUnauth === 'isPending',
+                    isRefetching: h.dirtyFieldOnUnauth === 'isRefetching',
+                })
+                let setCount = 0
+                const origSet = unauthAtom.set.bind(unauthAtom)
+                unauthAtom.set = (val: ReturnType<typeof unauthAtom.get>) => {
+                    setCount++
+                    origSet(val)
+                }
+                await unauthAtom.get().refetch()
+                const after = { ...unauthAtom.value }
+                unsubUnauth()
+                cleanStores(unauthAtom, atomsUnauth.$consentSignal)
+                const dirtyCleared =
+                    setCount >= 1 &&
+                    !after.isPending &&
+                    after.data === null &&
+                    after.error === null &&
+                    !after.isRefetching
+                const cleanSkipsSet = h.dirtyFieldOnUnauth === 'clean' ? setCount === 0 : true
+
+                let sessionHandled = false
+                if (h.sessionShape === 'null-session') {
+                    sessionHandled = !after.isPending
+                } else if (h.sessionShape === 'null-user') {
+                    const sessAtom = atom<MockSessionState>({
+                        data: { user: null } as unknown as NonNullable<MockSessionState['data']>,
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                        refetch: async () => {},
+                    })
+                    const a = plugin.getAtoms(okFetch)
+                    const out = outcome(() =>
+                        plugin.getActions(okFetch, {
+                            atoms: { ...a, session: sessAtom, $sessionSignal: atom(false) },
+                            notify: () => {},
+                            listen: () => {},
+                        }),
+                    )
+                    const g = outcome(() => a.consentStatus.get().isPending)
+                    cleanStores(a.consentStatus, a.$consentSignal)
+                    sessionHandled = !('threw' in out) && 'returned' in g && g.returned === false
+                } else if (h.sessionShape === 'undefined-state') {
+                    const sessAtom = atom<MockSessionState>(undefined as unknown as MockSessionState)
+                    const a = plugin.getAtoms(okFetch)
+                    const out = outcome(() =>
+                        plugin.getActions(okFetch, {
+                            atoms: { ...a, session: sessAtom, $sessionSignal: atom(false) },
+                            notify: () => {},
+                            listen: () => {},
+                        }),
+                    )
+                    const g = outcome(() => a.consentStatus.get().isPending)
+                    cleanStores(a.consentStatus, a.$consentSignal)
+                    sessionHandled =
+                        !('threw' in out) && 'returned' in g && g.returned === false && !a.consentStatus.value.isPending
+                } else {
+                    const subAtoms = plugin.getAtoms(okFetch)
+                    const subSess = atom<MockSessionState>({
+                        data: { user: { id: 'u0' } },
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                        refetch: async () => {},
+                    })
+                    const subInit = outcome(() =>
+                        plugin.getActions(okFetch, {
+                            atoms: { ...subAtoms, session: subSess, $sessionSignal: atom(false) },
+                            notify: () => {},
+                            listen: () => {},
+                        }),
+                    )
+                    if ('threw' in subInit) {
+                        cleanStores(subAtoms.$consentSignal)
+                        observe('unauth', { subInit })
+                        return
+                    }
+                    const unsub = subAtoms.$consentSignal.subscribe(() => {})
+                    const subOut = outcome(() =>
+                        subSess.set({
+                            data: null,
+                            error: null,
+                            isPending: false,
+                            isRefetching: false,
+                            refetch: async () => {},
+                        }),
+                    )
+                    sessionHandled = !('threw' in subOut) && !subAtoms.consentStatus.get().isPending
+                    unsub()
+                    cleanStores(subAtoms.$consentSignal)
+                }
+
+                observe('unauth', {
+                    initialSignalFalse,
+                    nullDataIdle,
+                    bindAuthUnauth,
+                    dirtyCleared,
+                    cleanSkipsSet,
+                    finalRet: { data: after.data, error: after.error },
+                    sessionHandled,
+                })
+                return
+            }
+
+            if (h.op === 'pending-and-manual') {
+                const pendingSess = atom<MockSessionState>({
+                    data: null,
+                    error: null,
+                    isPending: true,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                let fetchCount = 0
+                let lastMethod: string | undefined
+                let resolvedInMock = false
+                let releaseManual!: () => void
+                const manualGate = new Promise<void>((r) => {
+                    releaseManual = r
+                })
+                const manualFetch = (async (_url: string, options?: BetterFetchOption) => {
+                    fetchCount++
+                    lastMethod = options?.method
+                    await manualGate
+                    resolvedInMock = true
+                    const res = { data: sampleTermsStatus, error: null }
+                    await options?.onSuccess?.({
+                        data: sampleTermsStatus,
+                    } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                    return res
+                }) as unknown as FetchFn
+
+                const atoms = plugin.getAtoms(manualFetch)
+                const actions = plugin.getActions(manualFetch, {
+                    atoms: { ...atoms, session: pendingSess, $sessionSignal: atom(false) },
+                    notify: () => {},
+                    listen: () => {},
+                })
+                const bindAuthPending = atoms.consentStatus.value.isPending && (atoms.$consentEpoch?.value ?? -1) === 0
+                let pendingAutoSkipped: boolean | undefined
+                if (h.checkMountAutoSkip) {
+                    const unsub = atoms.consentStatus.subscribe(() => {})
+                    atoms.$consentSignal.set(!atoms.$consentSignal.get())
+                    await Promise.resolve()
+                    pendingAutoSkipped = fetchCount === 0
+                    unsub()
+                    cleanStores(atoms.consentStatus)
+                }
+                let settledBeforeGate = false
+                const manualPromise = actions.consent.refetch().then(() => {
+                    if (!resolvedInMock) settledBeforeGate = true
+                })
+                await Promise.resolve()
+                await Promise.resolve()
+                await Promise.resolve()
+                releaseManual()
+                await manualPromise
+                cleanStores(atoms.$consentSignal)
+                observe('pending', {
+                    bindAuthPending,
+                    ...(pendingAutoSkipped !== undefined ? { pendingAutoSkipped } : {}),
+                    refetchAwaitsResult: !settledBeforeGate && resolvedInMock,
+                    fetchMethodIsGet: lastMethod === 'GET',
+                })
+                return
+            }
+
+            if (h.op === 'fetch-and-race') {
+                let mode: 'resolve' | 'hold' | 'http-error' | 'reject' = h.fetchMode
+                let cbEvents: string[] = []
+                let holdFireRequest!: () => Promise<void>
+                let holdResolve!: (v: { data: ConsentStatus<'terms'>; error: null }) => void
+                let holdReject!: (e: Error) => void
+                let holdRejectPlain!: (e: Error) => void
+                let skipErrCb = false
+
+                const cbFetch = (async (_url: string, opts?: BetterFetchOption) => {
+                    cbEvents.push('raw-enter')
+                    if (mode === 'hold') {
+                        return new Promise<{ data: ConsentStatus<'terms'>; error: null }>((res, rej) => {
+                            holdFireRequest = async () => {
+                                await opts?.onRequest?.(
+                                    {} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0],
+                                )
                             }
-                            rej(e)
-                        }
+                            holdResolve = (v) => {
+                                void Promise.resolve(
+                                    opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0]),
+                                )
+                                void Promise.resolve(
+                                    opts?.onSuccess?.({
+                                        data: sampleTermsStatus,
+                                    } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0]),
+                                )
+                                res(v)
+                            }
+                            holdReject = (e) => {
+                                void Promise.resolve(
+                                    opts?.onError?.({
+                                        request: makeRequest(),
+                                        error: makeError(500, e.message),
+                                        response: new Response(null, { status: 500 }),
+                                    }),
+                                )
+                                rej(e)
+                            }
+                            holdRejectPlain = (e) => {
+                                if (skipErrCb) {
+                                    rej(e)
+                                    return
+                                }
+                                rej(e)
+                            }
+                        })
+                    }
+                    if (mode === 'http-error') {
+                        await opts?.onError?.({
+                            request: makeRequest(),
+                            error: makeError(500, 'http boom'),
+                            response: new Response(null, { status: 500 }),
+                        })
+                        return { data: null, error: makeError(500, 'http boom') }
+                    }
+                    if (mode === 'reject') throw new Error('current boom')
+                    await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
+                    await opts?.onSuccess?.({
+                        data: sampleTermsStatus,
+                    } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                    return { data: sampleTermsStatus, error: null }
+                }) as unknown as FetchFn
+
+                const sessAtom = atom<MockSessionState>({
+                    data: { user: { id: 'u1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const atoms = plugin.getAtoms(cbFetch)
+                const sigHooks = new Set<() => void>()
+                const actions = plugin.getActions(cbFetch, {
+                    atoms: { ...atoms, session: sessAtom, $sessionSignal: atom(false) },
+                    notify: () => {},
+                    listen: (_n: string, fn: () => void) => sigHooks.add(fn),
+                })
+                const unsub = atoms.$consentSignal.subscribe(() => {})
+                await Promise.resolve()
+
+                // Check selected fetchMode from a clean initial state
+                mode = h.fetchMode
+                await actions.consent.refetch().catch(() => {})
+                const stAfterFetch = atoms.consentStatus.get()
+                let fetchError: string | null = null
+                if (h.fetchMode === 'http-error') {
+                    const errObj = stAfterFetch.error as { error?: { message?: unknown } } | null
+                    fetchError = typeof errObj?.error?.message === 'string' ? errObj.error.message : null
+                } else if (h.fetchMode === 'reject') {
+                    fetchError = stAfterFetch.error instanceof Error ? stAfterFetch.error.message : null
+                }
+                const fetchHasData = stAfterFetch.data !== null
+                const actionExemptExplicit = actions.consent.isExemptPath('/terms', sampleTermsStatus)
+                const actionExemptFallback = actions.consent.isExemptPath('/terms')
+
+                // Verify onRequest sets isRefetching while in flight and reset clean state
+                mode = 'hold'
+                const curDone = actions.consent.refetch()
+                await Promise.resolve()
+                await holdFireRequest()
+                const onRequestSetsRefetching = atoms.consentStatus.get().isRefetching
+                holdResolve({ data: sampleTermsStatus, error: null })
+                await curDone
+
+                let raceClean = false
+                if (h.raceMode === 'overlap-success') {
+                    mode = 'hold'
+                    const req1Done = actions.consent.refetch().catch(() => {})
+                    const req1Resolve = holdResolve
+                    mode = 'resolve'
+                    cbEvents = []
+                    await actions.consent.refetch()
+                    const req2Ran = cbEvents.includes('raw-enter')
+                    const req2Won = atoms.consentStatus.get().data?.documents[0]?.document === 'terms'
+                    cbEvents = []
+                    const beforeStale = cbEvents.length
+                    req1Resolve({ data: sampleTermsStatus, error: null })
+                    await req1Done
+                    raceClean = req2Ran && req2Won && cbEvents.length === beforeStale
+                } else if (h.raceMode === 'overlap-reject') {
+                    mode = 'hold'
+                    const reqADone = atoms.consentStatus.get().refetch()
+                    const rejectA = holdReject
+                    mode = 'resolve'
+                    await actions.consent.refetch()
+                    rejectA(new Error('late reject'))
+                    await reqADone
+                    raceClean = atoms.consentStatus.get().error === null
+                } else if (h.raceMode === 'epoch-stale-success') {
+                    mode = 'hold'
+                    const done = actions.consent.refetch()
+                    const fire = holdFireRequest
+                    const resolve = holdResolve
+                    sessAtom.set({
+                        data: null,
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                        refetch: async () => {},
                     })
-                }
-                if (nextFetchMode === 'http-error') {
-                    await opts?.onError?.({
-                        request: makeRequest(),
-                        error: makeError(500, 'http boom'),
-                        response: new Response(null, { status: 500 }),
+                    await fire()
+                    resolve({ data: sampleTermsStatus, error: null })
+                    await done
+                    const st = atoms.consentStatus.get()
+                    raceClean = st.data === null && st.error === null && !st.isPending && !st.isRefetching
+                } else if (h.raceMode === 'epoch-stale-error') {
+                    mode = 'hold'
+                    const done = actions.consent.refetch()
+                    const reject = holdReject
+                    sessAtom.set({
+                        data: null,
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                        refetch: async () => {},
                     })
-                    return { data: null, error: makeError(500, 'http boom') }
+                    reject(new Error('epoch stale onError'))
+                    await done
+                    raceClean = atoms.consentStatus.get().error === null
+                } else if (h.raceMode === 'epoch-stale-throw') {
+                    mode = 'hold'
+                    skipErrCb = true
+                    const done = actions.consent.refetch()
+                    const reject = holdRejectPlain
+                    sessAtom.set({
+                        data: null,
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                        refetch: async () => {},
+                    })
+                    reject(new Error('epoch stale throw'))
+                    await done
+                    raceClean = atoms.consentStatus.get().error === null
+                } else {
+                    atoms.consentStatus.set({
+                        ...atoms.consentStatus.get(),
+                        data: sampleTermsStatus,
+                        error: makeError(500, 'dirty1'),
+                        isPending: false,
+                        isRefetching: true,
+                    })
+                    for (const fn of sigHooks) fn()
+                    for (const fn of sigHooks) fn()
+                    const r = atoms.consentStatus.get()
+                    const resetOk = r.data === null && r.error === null && r.isPending && !r.isRefetching
+                    atoms.consentStatus.set({
+                        ...atoms.consentStatus.get(),
+                        data: sampleTermsStatus,
+                        error: makeError(500, 'dirty2'),
+                        isPending: true,
+                        isRefetching: true,
+                    })
+                    sessAtom.set({
+                        data: null,
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                        refetch: async () => {},
+                    })
+                    const c = atoms.consentStatus.get()
+                    const clearOk = c.data === null && c.error === null && !c.isPending && !c.isRefetching
+                    raceClean = resetOk && clearOk
                 }
-                if (nextFetchMode === 'reject') {
-                    throw new Error('current boom')
-                }
-                await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
-                await opts?.onSuccess?.({
-                    data: sampleTermsStatus,
-                } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
-                return { data: sampleTermsStatus, error: null }
-            }) as unknown as FetchFn
 
-            const authSessionAtom = atom<MockSessionState>({
-                data: { user: { id: 'u1' } },
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            const atomsScoped = plugin.getAtoms(cbFetch)
-            const scopedSigHooks = new Set<() => void>()
-            const storeScoped = {
-                atoms: { ...atomsScoped, session: authSessionAtom, $sessionSignal: atom(false) },
-                notify: () => {},
-                listen: (_name: string, fn: () => void) => scopedSigHooks.add(fn),
-            } as unknown as ClientStore
-            const actionsScoped = plugin.getActions(cbFetch, storeScoped)
-            const unsubScoped = atomsScoped.$consentSignal.subscribe(() => {})
-            await Promise.resolve()
+                unsub()
+                cleanStores(atoms.$consentSignal)
+                observe('race', {
+                    onRequestSetsRefetching,
+                    fetchError,
+                    fetchHasData,
+                    raceClean,
+                    actionExemptExplicit,
+                    actionExemptFallback,
+                })
+                return
+            }
 
-            // Test current onRequest callback sets isRefetching = true while held
-            nextFetchMode = 'hold'
-            const curReqDone = actionsScoped.consent.refetch()
-            await Promise.resolve()
-            await holdFireRequest()
-            const currentOnRequestSetsRefetching = atomsScoped.consentStatus.get().isRefetching
-            holdResolve({ data: sampleTermsStatus, error: null })
-            await curReqDone
+            // op === 'store-lifecycle'
+            if (h.phase === 'unmounted-signal') {
+                const unmAtoms = plugin.getAtoms(okFetch)
+                const unmHooks = new Set<() => void>()
+                let unmNotify = 0
+                const unmSession = atom<MockSessionState>({
+                    data: { user: { id: 'u1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: true,
+                    refetch: async () => {},
+                })
+                plugin.getActions(okFetch, {
+                    atoms: { ...unmAtoms, session: unmSession, $sessionSignal: atom(false) },
+                    notify: (n: string) => {
+                        if (n === '$consentSignal') unmNotify++
+                    },
+                    listen: (_n: string, fn: () => void) => unmHooks.add(fn),
+                })
+                for (const fn of unmHooks) fn()
+                for (const fn of unmHooks) fn()
+                const epBefore = unmAtoms.$consentEpoch?.get() ?? -1
+                const unsubUnm = unmAtoms.$consentSignal.subscribe(() => {})
+                const unmountedSignalIgnoredWhenPendingFalse =
+                    unmNotify === 1 && (unmAtoms.$consentEpoch?.get() ?? -1) === epBefore
+                unsubUnm()
+                cleanStores(unmAtoms.$consentSignal)
+                observe('lifecycle', { unmountedSignalIgnoredWhenPendingFalse })
+                return
+            }
 
-            // Start overlapping req1 (held), then req2 (immediate resolve)
-            nextFetchMode = 'hold'
-            const req1Done = actionsScoped.consent.refetch().catch(() => {})
-            const req1ResolveHold = holdResolve
-            nextFetchMode = 'resolve'
-            cbEvents = []
-            await actionsScoped.consent.refetch()
-            const req2CallbackRan = cbEvents.includes('raw-enter')
-            const req2Won = atomsScoped.consentStatus.get().data?.documents[0]?.document === 'terms'
-            cbEvents = []
-            const beforeStaleCallbacks = cbEvents.length
-            req1ResolveHold({ data: sampleTermsStatus, error: null })
-            await req1Done
-            const overlapStaleCallbacksSuppressed = cbEvents.length === beforeStaleCallbacks
-
-            // Overlapping stale REJECTION (held reqA rejects after reqB starts)
-            nextFetchMode = 'hold'
-            const reqADone = atomsScoped.consentStatus.get().refetch()
-            const rejectStale = holdReject
-            nextFetchMode = 'resolve'
-            await actionsScoped.consent.refetch()
-            rejectStale(new Error('late reject'))
-            await reqADone
-            const staleRejectSuppressed = { data: null, error: atomsScoped.consentStatus.get().error }
-
-            // Epoch-stale WITHOUT a second refetch: (a) onRequest + onSuccess after sign-out
-            nextFetchMode = 'hold'
-            const epochStaleOkDone = actionsScoped.consent.refetch()
-            const fireStaleReq = holdFireRequest
-            const resolveEpochStale = holdResolve
-            authSessionAtom.set({
-                data: null,
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            await fireStaleReq()
-            resolveEpochStale({ data: sampleTermsStatus, error: null })
-            await epochStaleOkDone
-            const staleOkState = atomsScoped.consentStatus.get()
-            const epochStaleSuccessSuppressed =
-                staleOkState.data === null &&
-                staleOkState.error === null &&
-                !staleOkState.isPending &&
-                !staleOkState.isRefetching
-
-            // (b) Epoch-stale onError after sign-out (NO second refetch!)
-            authSessionAtom.set({
-                data: { user: { id: 'u1' } },
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            nextFetchMode = 'hold'
-            const epochStaleErrDone = actionsScoped.consent.refetch()
-            const rejectEpochStaleErr = holdReject
-            authSessionAtom.set({
-                data: null,
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            rejectEpochStaleErr(new Error('epoch stale onError'))
-            await epochStaleErrDone
-            const epochStaleErrorSuppressed = atomsScoped.consentStatus.get().error === null
-
-            // (c) Epoch-stale thrown rejection (no onError callback) after sign-out (NO second refetch!)
-            authSessionAtom.set({
-                data: { user: { id: 'u1' } },
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            nextFetchMode = 'hold'
-            skipHoldErrorCb = true
-            const epochStaleThrowDone = actionsScoped.consent.refetch()
-            const rejectEpochStalePlain = holdRejectPlain
-            authSessionAtom.set({
-                data: null,
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            rejectEpochStalePlain(new Error('epoch stale throw'))
-            await epochStaleThrowDone
-            skipHoldErrorCb = false
-            const epochStaleThrownSuppressed = atomsScoped.consentStatus.get().error === null
-
-            // Current onError + clean resolve + current thrown rejection
-            authSessionAtom.set({
-                data: { user: { id: 'u1' } },
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            nextFetchMode = 'http-error'
-            await actionsScoped.consent.refetch()
-            const errObj = atomsScoped.consentStatus.get().error as { error?: { message?: unknown } } | null
-            const currentHttpErrMessage = typeof errObj?.error?.message === 'string' ? errObj.error.message : null
-            nextFetchMode = 'resolve'
-            await actionsScoped.consent.refetch()
-            nextFetchMode = 'reject'
-            await actionsScoped.consent.refetch().catch(() => {})
-            const curRejErr = atomsScoped.consentStatus.get().error
-            const currentRejectErrorMsg = curRejErr instanceof Error ? curRejErr.message : null
-
-            // Verify settle() clears all dirty fields on reset() and clear()
-            atomsScoped.consentStatus.set({
-                ...atomsScoped.consentStatus.get(),
-                data: sampleTermsStatus,
-                error: makeError(500, 'dirty1'),
-                isPending: false,
-                isRefetching: true,
-            })
-            for (const fn of scopedSigHooks) fn()
-            for (const fn of scopedSigHooks) fn()
-            const afterReset = atomsScoped.consentStatus.get()
-            const resetClearsDirtyFields =
-                afterReset.data === null &&
-                afterReset.error === null &&
-                afterReset.isPending &&
-                !afterReset.isRefetching
-
-            atomsScoped.consentStatus.set({
-                ...atomsScoped.consentStatus.get(),
-                data: sampleTermsStatus,
-                error: makeError(500, 'dirty2'),
-                isPending: true,
-                isRefetching: true,
-            })
-            authSessionAtom.set({
-                data: null,
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            const afterClear = atomsScoped.consentStatus.get()
-            const clearClearsDirtyFields =
-                afterClear.data === null &&
-                afterClear.error === null &&
-                !afterClear.isPending &&
-                !afterClear.isRefetching
-
-            // Direct actions.consent.isExemptPath with explicit status & implicit atom fallback
-            authSessionAtom.set({
-                data: { user: { id: 'u1' } },
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            nextFetchMode = 'resolve'
-            await actionsScoped.consent.refetch()
-            const actionExemptExplicit = actionsScoped.consent.isExemptPath('/terms', sampleTermsStatus)
-            const actionExemptFallback = actionsScoped.consent.isExemptPath('/terms')
-
-            // 5a. Unmounted $sessionSignal ignores refreshingSession when session mounts with isRefetching: true
-            const unmAtoms = plugin.getAtoms(mockFetch)
-            const unmHooks = new Set<() => void>()
-            let unmNotify = 0
-            const unmSession = atom<MockSessionState>({
-                data: { user: { id: 'u1' } },
-                error: null,
-                isPending: false,
-                isRefetching: true,
-                refetch: async () => {},
-            })
-            plugin.getActions(mockFetch, {
-                atoms: { ...unmAtoms, session: unmSession, $sessionSignal: atom(false) },
-                notify: (n: string) => {
-                    if (n === '$consentSignal') unmNotify++
-                },
-                listen: (_n: string, fn: () => void) => unmHooks.add(fn),
-            })
-            for (const fn of unmHooks) fn()
-            for (const fn of unmHooks) fn()
-            const unmEpochBeforeMount = unmAtoms.$consentEpoch?.get() ?? -1
-            const unsubUnm = unmAtoms.$consentSignal.subscribe(() => {})
-            const unmountedSignalIgnoredWhenPendingFalse =
-                unmNotify === 1 && (unmAtoms.$consentEpoch?.get() ?? -1) === unmEpochBeforeMount
-            unsubUnm()
-            cleanStores(unmAtoms.$consentSignal)
-
-            // 5b. Full getActions mount / subscribe / switch / sign-out / refresh / cleanStores unmount lifecycle
-            const lifeAtoms = plugin.getAtoms(mockFetch)
+            const lifeAtoms = plugin.getAtoms(okFetch)
             const lifeHooks = new Set<() => void>()
             let lifeNotify = 0
             const lifeSession = atom<MockSessionState>({
@@ -1931,23 +2304,52 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 isRefetching: false,
                 refetch: async () => {},
             })
-            plugin.getActions(mockFetch, {
+            plugin.getActions(okFetch, {
                 atoms: { ...lifeAtoms, session: lifeSession, $sessionSignal: atom(false) },
                 notify: (n: string) => {
                     if (n === '$consentSignal') lifeNotify++
                 },
                 listen: (_n: string, fn: () => void) => lifeHooks.add(fn),
             })
-            const emitLifeSig = () => {
+            const emitSig = () => {
                 for (const fn of lifeHooks) fn()
             }
             const ep = () => lifeAtoms.$consentEpoch?.get() ?? -1
 
-            // Mount first user u1 (skipped initial $sessionSignal emission implicitly initialized later; verify epoch === 0, notify === 1)
-            const unsubLife1 = lifeAtoms.$consentSignal.subscribe(() => {})
-            const firstMountDoesNotReset = lifeNotify === 1 && ep() === 0
+            const unsub1 = lifeAtoms.$consentSignal.subscribe(() => {})
+            if (h.phase === 'unmount-cleanup') {
+                emitSig()
+                emitSig()
+                const epBefore = ep()
+                const notifyBefore = lifeNotify
+                unsub1()
+                cleanStores(lifeAtoms.$consentSignal)
+                lifeSession.set({
+                    data: { user: { id: 'after_unmount' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const unsubWorked = ep() === epBefore && lifeNotify === notifyBefore
+                emitSig()
+                const epBeforeRemount = ep()
+                lifeSession.set({
+                    data: { user: { id: 'after_unmount' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: true,
+                    refetch: async () => {},
+                })
+                const unsub2 = lifeAtoms.$consentSignal.subscribe(() => {})
+                const unmountCleansUpSync = unsubWorked && ep() === epBeforeRemount && lifeNotify === notifyBefore + 1
+                unsub2()
+                cleanStores(lifeAtoms.$consentSignal)
+                observe('lifecycle', { unmountCleansUpSync })
+                return
+            }
 
-            // Duplicate u1 without $sessionSignal -> no notify, no epoch increment
+            const firstMountDoesNotReset = lifeNotify === 1 && ep() === 0
             lifeSession.set({
                 data: { user: { id: 'u1' } },
                 error: null,
@@ -1957,7 +2359,6 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             })
             const dupSameUserSkipped = lifeNotify === 1 && ep() === 0
 
-            // isPending: true -> ignored
             lifeSession.set({
                 data: null,
                 error: null,
@@ -1967,7 +2368,6 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             })
             const pendingIgnored = lifeNotify === 1 && ep() === 0
 
-            // Switch u1 -> u2 -> reset() + notify
             lifeSession.set({
                 data: { user: { id: 'u2' } },
                 error: null,
@@ -1977,7 +2377,6 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             })
             const switchUserResetsAndNotifies = ep() === 1 && lifeNotify === 2
 
-            // Sign-out u2 -> null -> clear() without notify
             lifeSession.set({
                 data: null,
                 error: null,
@@ -1988,7 +2387,6 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             const signOutClearsWithoutNotify =
                 ep() === 2 && !lifeAtoms.consentStatus.get().isPending && lifeNotify === 2
 
-            // Duplicate null while userId === null && !wasRefreshing -> skips controller.clear()
             lifeSession.set({
                 data: null,
                 error: null,
@@ -1998,9 +2396,8 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             })
             const dupNullSkippedClear = ep() === 2 && lifeNotify === 2
 
-            // $sessionSignal while null -> refreshingSession=true, reset() sets isPending=true -> null resolve clears back
-            emitLifeSig()
-            emitLifeSig()
+            emitSig()
+            emitSig()
             const nullResetPending = ep() === 3 && lifeAtoms.consentStatus.get().isPending
             lifeSession.set({
                 data: null,
@@ -2012,7 +2409,6 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             const nullRefreshClearsBackToNotPending =
                 nullResetPending && ep() === 4 && !lifeAtoms.consentStatus.get().isPending && lifeNotify === 2
 
-            // Refresh while mounted with u1 ignores isRefetching: true then completes when isRefetching: false
             lifeSession.set({
                 data: { user: { id: 'u1' } },
                 error: null,
@@ -2022,7 +2418,7 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             })
             const epAfterU1 = ep()
             const notifyAfterU1 = lifeNotify
-            emitLifeSig()
+            emitSig()
             lifeSession.set({
                 data: { user: { id: 'u1' } },
                 error: null,
@@ -2041,70 +2437,9 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             const refreshIgnoresRefetchingThenCompletes =
                 skippedWhileRefetching && ep() === epAfterU1 + 2 && lifeNotify === notifyAfterU1 + 1
 
-            // Unmount via cleanStores after setting refreshingSession=true
-            emitLifeSig()
-            const epBeforeUnmount = ep()
-            const notifyBeforeUnmount = lifeNotify
-            unsubLife1()
+            unsub1()
             cleanStores(lifeAtoms.$consentSignal)
-            lifeSession.set({
-                data: { user: { id: 'after_unmount' } },
-                error: null,
-                isPending: false,
-                isRefetching: false,
-                refetch: async () => {},
-            })
-            const unsubWorked = ep() === epBeforeUnmount && lifeNotify === notifyBeforeUnmount
-            emitLifeSig()
-            const epBeforeRemount = ep()
-            lifeSession.set({
-                data: { user: { id: 'after_unmount' } },
-                error: null,
-                isPending: false,
-                isRefetching: true,
-                refetch: async () => {},
-            })
-            const unsubLife2 = lifeAtoms.$consentSignal.subscribe(() => {})
-            const unmountCleansUpSync =
-                unsubWorked && ep() === epBeforeRemount && lifeNotify === notifyBeforeUnmount + 1
-
-            unsubLife2()
-            cleanStores(lifeAtoms.$consentSignal)
-            unsubScoped()
-            cleanStores(atomsScoped.$consentSignal)
-            unsubStatus()
-            cleanStores(atoms.consentStatus)
-
-            observe('controller', {
-                initialSignalFalse,
-                bindAuthPending,
-                pendingAutoSkipped,
-                pendingManualCallsFetch,
-                fetchMethodIsGet,
-                bindAuthUnauth,
-                unauthDirtyCleared,
-                unauthCleanSkipsSet,
-                unauthRet,
-                nullUserInSessionUnauth,
-                undefSessionStateUnauth,
-                subscribeNullDataOk,
-                currentOnRequestSetsRefetching,
-                overlapReq1Stale: { data: null, error: null },
-                overlapStaleCallbacksSuppressed,
-                overlapCurrentCallbacksRan: req2CallbackRan,
-                overlapReq2Won: req2Won,
-                staleRejectSuppressed,
-                epochStaleSuccessSuppressed,
-                epochStaleErrorSuppressed,
-                epochStaleThrownSuppressed,
-                currentHttpErrMessage,
-                currentRejectErrorMsg,
-                resetClearsDirtyFields,
-                clearClearsDirtyFields,
-                refetchAwaitsResult: refetchResolvedAfterFetch,
-                actionExemptExplicit,
-                actionExemptFallback,
-                unmountedSignalIgnoredWhenPendingFalse,
+            observe('lifecycle', {
                 firstMountDoesNotReset,
                 dupSameUserSkipped,
                 pendingIgnored,
@@ -2113,7 +2448,6 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 dupNullSkippedClear,
                 nullRefreshClearsBackToNotPending,
                 refreshIgnoresRefetchingThenCompletes,
-                unmountCleansUpSync,
             })
         } finally {
             vi.unstubAllGlobals()
@@ -2126,17 +2460,17 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             law: 'client/controller-and-store-transitions',
             history: { constructed: 'dirty-is-pending' },
             corrupt: (trace) =>
-                replaceAt(trace, 'controller', (c) => ({
+                replaceAt(trace, 'unauth', (c) => ({
                     ...(c as Record<string, unknown>),
-                    unauthDirtyCleared: false,
+                    dirtyCleared: false,
                 })),
         },
         {
             name: 'manual refetch returns before fetch settles',
             law: 'client/controller-and-store-transitions',
-            history: { constructed: 'clean-root-regex' },
+            history: { constructed: 'pending-manual-await' },
             corrupt: (trace) =>
-                replaceAt(trace, 'controller', (c) => ({
+                replaceAt(trace, 'pending', (c) => ({
                     ...(c as Record<string, unknown>),
                     refetchAwaitsResult: false,
                 })),

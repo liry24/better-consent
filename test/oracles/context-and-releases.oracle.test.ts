@@ -720,256 +720,232 @@ oracleProperty<ReleaseHistory, readonly Entry[]>({
     ],
 })
 
-type ReleaseBoundaryScenario =
-    | 'unique-errors-and-validation'
-    | 'custom-fields-and-same-value'
-    | 'pagination-and-db-batches'
+type PublishTarget = 'version' | 'revision' | 'revisions-map' | 'dates'
+type UniqueRaceKind =
+    | 'code-non-error'
+    | 'errcode'
+    | 'errno'
+    | 'msg-error'
+    | 'depth4'
+    | 'depth5'
+    | 'raw-string'
+    | 'plain-dup-msg'
+    | 'missing-race-row'
+    | 'future-update-null'
+type FieldMatchKind =
+    | 'create-and-idempotent'
+    | 'diff-note'
+    | 'diff-date'
+    | 'diff-omitted-date'
+    | 'diff-arr-len'
+    | 'diff-arr-elem'
+    | 'diff-null-vs-obj'
+    | 'diff-obj-vs-null'
+    | 'diff-arr-vs-obj'
+    | 'diff-obj-vs-arr'
+    | 'diff-obj-vs-prim'
+    | 'diff-key-count'
+    | 'diff-missing-own-key'
+    | 'diff-nested-val'
+    | 'future-update-persisted'
+    | 'seeded-null-undef'
+type PaginationCheckKind =
+    | 'utf8-serial-cmp'
+    | 'keyset-pages'
+    | 'bad-cursors'
+    | 'multi-page-500-and-stops'
+    | 'tiebreak-order'
 
-interface ReleaseBoundaryHistory {
-    readonly scenario: ReleaseBoundaryScenario
-}
+type ReleaseBoundaryHistory =
+    | {
+          readonly op: 'publish-validation'
+          readonly target: PublishTarget
+          readonly subCase: number
+      }
+    | {
+          readonly op: 'unique-race'
+          readonly raceKind: UniqueRaceKind
+      }
+    | {
+          readonly op: 'custom-field-match'
+          readonly kind: FieldMatchKind
+      }
+    | {
+          readonly op: 'pagination-and-batches'
+          readonly checkKind: PaginationCheckKind
+          readonly serial: boolean
+      }
 
 const RELEASE_BOUNDARY_STATES = [
-    'unique-errors-and-validation',
-    'custom-fields-and-same-value',
-    'pagination-and-db-batches',
+    'publish-validation-error',
+    'publish-validation-ok',
+    'unique-race-recovered',
+    'unique-race-rejected',
+    'field-match-idempotent',
+    'field-match-conflict',
+    'future-update-persisted',
+    'pagination-utf8',
+    'pagination-serial',
+    'pagination-bad-cursor',
+    'multi-page-batches',
 ] as const
 
-const RELEASE_BOUNDARY_MODEL: Record<ReleaseBoundaryScenario, Record<string, unknown>> = {
-    'unique-errors-and-validation': {
-        verNonString: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Consent release version must be a non-empty string',
-        },
-        verEmpty: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Consent release version must be a non-empty string',
-        },
-        verTooLong: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Consent release version must be a non-empty string',
-        },
-        verMax128Ok: { returned: { versionLen: 128 } },
-        revNonString: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid consent release revision',
-        },
-        revEmpty: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid consent release revision',
-        },
-        revTooLong: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid consent release revision',
-        },
-        revMax512Ok: { returned: { revisionLen: 512 } },
-        revsNonPlain: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid consent release revisions map',
-        },
-        revsEmptyMap: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid revisions map: cannot be empty',
-        },
-        badEffStr: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid effectiveAt or enforceAt date',
-        },
-        badEffNaN: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid effectiveAt or enforceAt date',
-        },
-        badEffInvalidDate: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid effectiveAt or enforceAt date',
-        },
-        badEffObj: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid effectiveAt or enforceAt date',
-        },
-        badEffBool: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid effectiveAt or enforceAt date',
-        },
-        badEnfStr: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_RELEASE',
-            message: 'Invalid effectiveAt or enforceAt date',
-        },
-        strAndEpochDatesOk: { returned: { effectiveAtMs: 1767225600000, enforceAtMs: 1767225600000 } },
-        revMapCreate: { returned: { created: true, updated: false } },
-        revMapSame: { returned: { created: false, updated: false } },
-        revMapDiffKey: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-revmap) is already effective and cannot be modified',
-        },
-        revMapExtraKey: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-revmap) is already effective and cannot be modified',
-        },
-        revMapDiffVal: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-revmap) is already effective and cannot be modified',
-        },
-        revMapToNull: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-revmap) is already effective and cannot be modified',
-        },
-        nullRevsToMap: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-nullrevs) is already effective and cannot be modified',
-        },
-        raceCodeNonError: { returned: { created: false, updated: false } },
-        raceErrcode: { returned: { created: false, updated: false } },
-        raceErrno: { returned: { created: false, updated: false } },
-        raceMsgError: { returned: { created: false, updated: false } },
-        raceDepth4Ok: { returned: { created: false, updated: false } },
-        raceDepth5Rejected: { threw: 'Error', message: 'w0' },
-        raceStringErrRejected: { threw: 'string', message: 'raw-str-err' },
-        racePlainDupMsgRejected: { threw: 'object', message: '[object Object]' },
-        raceNoRowRejected: { threw: 'object', message: '[object Object]' },
-        futureUpdateNullRow: {
-            threw: 'APIError',
-            statusCode: 500,
-            code: 'CONSENT_RELEASE_FAILED',
-            message: 'Failed to update scheduled consent release',
-        },
-        directUniqueBool: {
-            isNullFalse: { returned: false },
-            isStrFalse: { returned: false },
-            isDepth5False: { returned: false },
-            isCodeTrue: { returned: true },
-        },
-    },
-    'custom-fields-and-same-value': {
-        createdFields: {
-            returned: {
-                managedBy: 'server-op',
-                note: 'n1',
-                count: 1,
-                flag: true,
-                publishedAtMs: 2000,
-                tags: ['a', 'b'],
-                meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: { p: 1 } },
+type ReleaseBoundaryState = (typeof RELEASE_BOUNDARY_STATES)[number]
+
+const releaseBoundaryArb: fc.Arbitrary<ReleaseBoundaryHistory> = weighted(
+    [
+        4,
+        fc.record({
+            op: fc.constant('publish-validation' as const),
+            target: fc.constantFrom<PublishTarget>('version', 'revision', 'revisions-map', 'dates'),
+            subCase: fc.integer({ min: 0, max: 7 }),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('unique-race' as const),
+            raceKind: fc.constantFrom<UniqueRaceKind>(
+                'code-non-error',
+                'errcode',
+                'errno',
+                'msg-error',
+                'depth4',
+                'depth5',
+                'raw-string',
+                'plain-dup-msg',
+                'missing-race-row',
+                'future-update-null',
+            ),
+        }),
+    ],
+    [
+        4,
+        fc.record({
+            op: fc.constant('custom-field-match' as const),
+            kind: fc.constantFrom<FieldMatchKind>(
+                'create-and-idempotent',
+                'diff-note',
+                'diff-date',
+                'diff-omitted-date',
+                'diff-arr-len',
+                'diff-arr-elem',
+                'diff-null-vs-obj',
+                'diff-obj-vs-null',
+                'diff-arr-vs-obj',
+                'diff-obj-vs-arr',
+                'diff-obj-vs-prim',
+                'diff-key-count',
+                'diff-missing-own-key',
+                'diff-nested-val',
+                'future-update-persisted',
+                'seeded-null-undef',
+            ),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('pagination-and-batches' as const),
+            checkKind: fc.constantFrom<PaginationCheckKind>(
+                'utf8-serial-cmp',
+                'keyset-pages',
+                'bad-cursors',
+                'multi-page-500-and-stops',
+                'tiebreak-order',
+            ),
+            serial: fc.boolean(),
+        }),
+    ],
+)
+
+function invalidRelease400(message: string) {
+    return {
+        threw: 'APIError' as const,
+        statusCode: 400,
+        code: 'CONSENT_INVALID_RELEASE',
+        message,
+    }
+}
+
+function immutableRelease409(version: string) {
+    return {
+        threw: 'APIError' as const,
+        statusCode: 409,
+        code: 'CONSENT_RELEASE_IMMUTABLE',
+        message: `Release (terms, ${version}) is already effective and cannot be modified`,
+    }
+}
+
+function modelPublishValidation(target: PublishTarget, subCase: number): Record<string, unknown> {
+    if (target === 'version') {
+        const idx = subCase % 4
+        if (idx === 3) return { result: { returned: { versionLen: 128 } } }
+        return { result: invalidRelease400('Consent release version must be a non-empty string') }
+    }
+    if (target === 'revision') {
+        const idx = subCase % 4
+        if (idx === 3) return { result: { returned: { revisionLen: 512 } } }
+        return { result: invalidRelease400('Invalid consent release revision') }
+    }
+    if (target === 'revisions-map') {
+        const idx = subCase % 8
+        if (idx === 0) return { result: invalidRelease400('Invalid consent release revisions map') }
+        if (idx === 1) return { result: invalidRelease400('Invalid revisions map: cannot be empty') }
+        if (idx === 2) return { result: { returned: { created: false, updated: false } } }
+        if (idx === 7) return { result: immutableRelease409('v-nullrevs') }
+        return { result: immutableRelease409('v-revmap') }
+    }
+    const idx = subCase % 7
+    if (idx === 6) return { result: { returned: { effectiveAtMs: 1767225600000, enforceAtMs: 1767225600000 } } }
+    return { result: invalidRelease400('Invalid effectiveAt or enforceAt date') }
+}
+
+function modelUniqueRace(kind: UniqueRaceKind): Record<string, unknown> {
+    const recovered =
+        kind === 'code-non-error' || kind === 'errcode' || kind === 'errno' || kind === 'msg-error' || kind === 'depth4'
+    const res = recovered
+        ? { returned: { created: false, updated: false } }
+        : kind === 'depth5'
+          ? { threw: 'Error', message: 'w0' }
+          : kind === 'raw-string'
+            ? { threw: 'string', message: 'raw-str-err' }
+            : kind === 'future-update-null'
+              ? {
+                    threw: 'APIError',
+                    statusCode: 500,
+                    code: 'CONSENT_RELEASE_FAILED',
+                    message: 'Failed to update scheduled consent release',
+                }
+              : { threw: 'object', message: '[object Object]' }
+    return {
+        res,
+        isNullFalse: { returned: false },
+        isStrFalse: { returned: false },
+        isDepth5False: { returned: false },
+        isCodeTrue: { returned: true },
+    }
+}
+
+function modelCustomFieldMatch(kind: FieldMatchKind): Record<string, unknown> {
+    if (kind === 'create-and-idempotent') {
+        return {
+            createdFields: {
+                returned: {
+                    managedBy: 'server-op',
+                    note: 'n1',
+                    count: 1,
+                    flag: true,
+                    publishedAtMs: 2000,
+                    tags: ['a', 'b'],
+                    meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: { p: 1 } },
+                },
             },
-        },
-        republishIdempotent: { returned: { created: false, updated: false } },
-        diffNote: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffDate: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffOmittedDate: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffArrLen: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffArrElem: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffNullVsObj: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffObjVsNull: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffArrVsObj: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffObjVsArr: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffObjVsPrim: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffKeyCount: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffMissingOwnKey: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        diffNestedVal: {
-            threw: 'APIError',
-            statusCode: 409,
-            code: 'CONSENT_RELEASE_IMMUTABLE',
-            message: 'Release (terms, v-fields) is already effective and cannot be modified',
-        },
-        futureUpdatedPersisted: {
+            republishIdempotent: { returned: { created: false, updated: false } },
+        }
+    }
+    if (kind === 'future-update-persisted') {
+        return {
             created: false,
             updated: true,
             revision: null,
@@ -977,8 +953,10 @@ const RELEASE_BOUNDARY_MODEL: Record<ReleaseBoundaryScenario, Record<string, unk
             effectiveAtMs: 9000,
             enforceAtMs: 9500,
             note: 'final',
-        },
-        seededVariants: {
+        }
+    }
+    if (kind === 'seeded-null-undef') {
+        return {
             listNullRevs: null,
             listNullEnforceMs: 1000,
             listUndefEnforceRevs: { en: 'obj-en' },
@@ -988,53 +966,66 @@ const RELEASE_BOUNDARY_MODEL: Record<ReleaseBoundaryScenario, Record<string, unk
             resolveNullEnforceMs: 1000,
             resolveObjRevs: { en: 'obj-en' },
             resolveObjEnforceMs: 1200,
-        },
-    },
-    'pagination-and-db-batches': {
-        utf8DescIds: ['\u{1F601}', '\u{1F600}', '\uE000', 'ab', 'a', '2', '10'],
-        pageATiedIds: ['t5', 't4'],
-        pageAHasMore: true,
-        pageBTiedExactIds: ['t3'],
-        pageBHasMore: true,
-        pageBHasCursor: true,
-        pageCTiedLastId: ['t2'],
-        pageDMixedNewerAndBoundaryIds: ['t1', 'n2', 'n1', 'm1', 'b3'],
-        pageDHasMore: true,
-        pageFinalIds: ['old'],
-        pageFinalHasMore: false,
-        pageFinalNextCursor: null,
-        pageUnfilteredHasPrivacy: true,
-        allPageFetchesSpecifiedLimit: true,
-        serialDescIds: ['b', 'a', '12', '10', '2'],
-        serialTiedCursorIds: ['12', '10'],
-        serialTiedCursorHasMore: true,
-        strictlyNewerUnsortedIds: ['a-4000', 'z-3000'],
-        directCmp: {
-            utf8PrefixLt: true,
-            utf8PrefixGt: true,
-            utf8Eq: true,
-            idNonSerialDigits: true,
-            idSerialDigitsLen: true,
-            idSerialDigitsEqLen: true,
-            idSerialNumVsNonNum: true,
-            idSerialNonNumVsNum: true,
-            idSerialNumVsPunct: true,
-            idSerialPunctVsNum: true,
-            idSerialBothNonNum: true,
-        },
-        badBase64WithEq: {
+        }
+    }
+    return { republishOutcome: immutableRelease409('v-fields') }
+}
+
+function modelPaginationBatch(kind: PaginationCheckKind, serial: boolean): Record<string, unknown> {
+    if (kind === 'utf8-serial-cmp') {
+        return {
+            orderedIds: serial
+                ? ['b', 'a', '12', '10', '2']
+                : ['\u{1F601}', '\u{1F600}', '\uE000', 'ab', 'a', '2', '10'],
+            tiedCursorIds: serial ? ['12', '10'] : ['a', '2'],
+            tiedCursorHasMore: true,
+            directCmp: {
+                utf8PrefixLt: true,
+                utf8PrefixGt: true,
+                utf8Eq: true,
+                idNonSerialDigits: true,
+                idSerialDigitsLen: true,
+                idSerialDigitsEqLen: true,
+                idSerialNumVsNonNum: true,
+                idSerialNonNumVsNum: true,
+                idSerialNumVsPunct: true,
+                idSerialPunctVsNum: true,
+                idSerialBothNonNum: true,
+            },
+        }
+    }
+    if (kind === 'keyset-pages') {
+        return {
+            pageATiedIds: ['t5', 't4'],
+            pageAHasMore: true,
+            pageBTiedExactIds: ['t3'],
+            pageBHasMore: true,
+            pageBHasCursor: true,
+            pageCTiedLastId: ['t2'],
+            pageDMixedNewerAndBoundaryIds: ['t1', 'n2', 'n1', 'm1', 'b3'],
+            pageDHasMore: true,
+            pageFinalIds: ['old'],
+            pageFinalHasMore: false,
+            pageFinalNextCursor: null,
+            pageUnfilteredHasPrivacy: true,
+            allPageFetchesSpecifiedLimit: true,
+            tiedOnlyNoOlderIds: ['old'],
+            tiedOnlyNoOlderHasMore: false,
+            tiedOnlyNoOlderNextCursor: null,
+            strictlyNewerUnsortedIds: ['a-4000', 'z-3000'],
+        }
+    }
+    if (kind === 'bad-cursors') {
+        const err = {
             threw: 'APIError',
             statusCode: 400,
             code: 'CONSENT_INVALID_CURSOR',
             message: 'Invalid cursor',
-        },
-        badNonJsonCursor: {
-            threw: 'APIError',
-            statusCode: 400,
-            code: 'CONSENT_INVALID_CURSOR',
-            message: 'Invalid cursor',
-        },
-        multiPage: {
+        }
+        return { badBase64WithEq: err, badNonJsonCursor: err }
+    }
+    if (kind === 'multi-page-500-and-stops') {
+        return {
             privacyExcluded: true,
             totalRows: 501,
             activeVersion: 'v-p2',
@@ -1042,20 +1033,45 @@ const RELEASE_BOUNDARY_MODEL: Record<ReleaseBoundaryScenario, Record<string, unk
             usedCursorGt: true,
             sawSortAsc: true,
             sawLimit500: true,
-        },
-        tiedOnlyNoOlderIds: ['old'],
-        tiedOnlyNoOlderHasMore: false,
-        tiedOnlyNoOlderNextCursor: null,
-        emptyTailStopCalls: 1,
-        sameCursorStopCalls: 2,
-        pageCapCalls: 200,
+            emptyTailStopCalls: 1,
+            sameCursorStopCalls: 2,
+            pageCapCalls: 200,
+        }
+    }
+    return {
         tieOrderActiveId: 'v-id-b',
         tieOrderUpcomingId: 'v-id-a',
         effOrderActiveVersion: 'v-eff',
         crOrderActiveVersion: 'v-cr-new',
         effOrderUpcomingVersion: 'v-up-soon',
         crOrderUpcomingVersion: 'v-up-early',
-    },
+    }
+}
+
+function modelReleaseBoundary(h: ReleaseBoundaryHistory): readonly Entry[] {
+    if (h.op === 'publish-validation') return [['boundary', modelPublishValidation(h.target, h.subCase)]]
+    if (h.op === 'unique-race') return [['boundary', modelUniqueRace(h.raceKind)]]
+    if (h.op === 'custom-field-match') return [['boundary', modelCustomFieldMatch(h.kind)]]
+    return [['boundary', modelPaginationBatch(h.checkKind, h.serial)]]
+}
+
+function reachReleaseBoundary(h: ReleaseBoundaryHistory): readonly ReleaseBoundaryState[] {
+    if (h.op === 'publish-validation') {
+        const res = modelPublishValidation(h.target, h.subCase).result as { threw?: string }
+        return [res.threw ? 'publish-validation-error' : 'publish-validation-ok']
+    }
+    if (h.op === 'unique-race') {
+        const res = modelUniqueRace(h.raceKind).res as { threw?: string }
+        return [res.threw ? 'unique-race-rejected' : 'unique-race-recovered']
+    }
+    if (h.op === 'custom-field-match') {
+        if (h.kind === 'create-and-idempotent' || h.kind === 'seeded-null-undef') return ['field-match-idempotent']
+        if (h.kind === 'future-update-persisted') return ['future-update-persisted']
+        return ['field-match-conflict']
+    }
+    if (h.checkKind === 'utf8-serial-cmp') return [h.serial ? 'pagination-serial' : 'pagination-utf8']
+    if (h.checkKind === 'bad-cursors') return ['pagination-bad-cursor']
+    return ['multi-page-batches']
 }
 
 oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
@@ -1068,24 +1084,91 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
         limits: 'Uses synthetic adapters for 500-row pagination and 200-page safety cap.',
     },
     histories: {
-        arbitrary: fc.record({
-            scenario: fc.constantFrom<ReleaseBoundaryScenario>(
-                'unique-errors-and-validation',
-                'custom-fields-and-same-value',
-                'pagination-and-db-batches',
-            ),
-        }),
-        runs: 8,
+        arbitrary: releaseBoundaryArb,
+        runs: 140,
         fixedSeeds: SEEDS,
         states: RELEASE_BOUNDARY_STATES,
-        constructed: RELEASE_BOUNDARY_STATES.map((scenario) => ({
-            name: scenario,
-            enters: [scenario],
-            build: () => ({ scenario }),
-        })),
+        constructed: [
+            {
+                name: 'publish-validation-error',
+                enters: ['publish-validation-error'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'publish-validation', target: 'version', subCase: 0 }),
+            },
+            {
+                name: 'publish-validation-ok',
+                enters: ['publish-validation-ok'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'publish-validation', target: 'version', subCase: 3 }),
+            },
+            {
+                name: 'publish-dates-str-epoch',
+                enters: ['publish-validation-ok'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'publish-validation', target: 'dates', subCase: 6 }),
+            },
+            {
+                name: 'unique-race-depth4',
+                enters: ['unique-race-recovered'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'unique-race', raceKind: 'depth4' }),
+            },
+            {
+                name: 'unique-race-depth5',
+                enters: ['unique-race-rejected'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'unique-race', raceKind: 'depth5' }),
+            },
+            {
+                name: 'field-match-idempotent',
+                enters: ['field-match-idempotent'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'custom-field-match', kind: 'create-and-idempotent' }),
+            },
+            {
+                name: 'field-match-conflict',
+                enters: ['field-match-conflict'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'custom-field-match', kind: 'diff-note' }),
+            },
+            {
+                name: 'future-update-persisted',
+                enters: ['future-update-persisted'],
+                build: (): ReleaseBoundaryHistory => ({ op: 'custom-field-match', kind: 'future-update-persisted' }),
+            },
+            {
+                name: 'pagination-utf8',
+                enters: ['pagination-utf8'],
+                build: (): ReleaseBoundaryHistory => ({
+                    op: 'pagination-and-batches',
+                    checkKind: 'utf8-serial-cmp',
+                    serial: false,
+                }),
+            },
+            {
+                name: 'pagination-serial-desc',
+                enters: ['pagination-serial'],
+                build: (): ReleaseBoundaryHistory => ({
+                    op: 'pagination-and-batches',
+                    checkKind: 'utf8-serial-cmp',
+                    serial: true,
+                }),
+            },
+            {
+                name: 'pagination-bad-cursor',
+                enters: ['pagination-bad-cursor'],
+                build: (): ReleaseBoundaryHistory => ({
+                    op: 'pagination-and-batches',
+                    checkKind: 'bad-cursors',
+                    serial: false,
+                }),
+            },
+            {
+                name: 'multi-page-batches',
+                enters: ['multi-page-batches'],
+                build: (): ReleaseBoundaryHistory => ({
+                    op: 'pagination-and-batches',
+                    checkKind: 'multi-page-500-and-stops',
+                    serial: false,
+                }),
+            },
+        ],
     },
-    reached: (h) => [h.scenario],
-    model: (h) => [['boundary', RELEASE_BOUNDARY_MODEL[h.scenario]]],
+    reached: reachReleaseBoundary,
+    model: modelReleaseBoundary,
     driver: async (h, observe) => {
         const mods = await loadContextAndReleases(observe)
         if (!mods) return
@@ -1103,7 +1186,7 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
         const docSet = new Set(['terms'])
         const now = new Date(5000)
 
-        if (h.scenario === 'unique-errors-and-validation') {
+        if (h.op === 'publish-validation') {
             const db = createMemoryDb({ enforceReleaseUnique: true })
             const runPub = (input: Record<string, unknown>) =>
                 settledDetailed(async () => {
@@ -1111,107 +1194,144 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                     return { created: res.created, updated: res.updated }
                 })
 
-            const verMax128Raw = await settledDetailed(async () => {
-                const res = await publishConsentRelease(
-                    db.adapter,
-                    docSet,
-                    {},
+            if (h.target === 'version') {
+                const idx = h.subCase % 4
+                const inputs: Record<string, unknown>[] = [
+                    { document: 'terms', version: 123, effectiveAt: new Date(1000) },
+                    { document: 'terms', version: '', effectiveAt: new Date(1000) },
+                    { document: 'terms', version: 'v'.repeat(129), effectiveAt: new Date(1000) },
                     { document: 'terms', version: 'v'.repeat(128), effectiveAt: new Date(1000) },
-                    now,
-                )
-                return { versionLen: res.release.version.length }
-            })
-            const revMax512Raw = await settledDetailed(async () => {
-                const res = await publishConsentRelease(
-                    db.adapter,
-                    docSet,
-                    {},
-                    {
-                        document: 'terms',
-                        version: 'v-rev512',
-                        revision: 'r'.repeat(512),
-                        effectiveAt: new Date(1000),
-                    },
-                    now,
-                )
-                return { revisionLen: res.release.revision?.length ?? -1 }
-            })
-            const strAndEpochDatesOk = await settledDetailed(async () => {
-                const res = await publishConsentRelease(
-                    db.adapter,
-                    docSet,
-                    {},
-                    {
-                        document: 'terms',
-                        version: 'v-str-num',
-                        effectiveAt: '2026-01-01T00:00:00.000Z',
-                        enforceAt: 1767225600000 as unknown as string,
-                    },
-                    now,
-                )
-                return {
-                    effectiveAtMs: res.release.effectiveAt.getTime(),
-                    enforceAtMs: res.release.enforceAt.getTime(),
+                ]
+                const res = await settledDetailed(async () => {
+                    const pub = await publishConsentRelease(db.adapter, docSet, {}, inputs[idx]! as never, now)
+                    return idx === 3 ? { versionLen: pub.release.version.length } : { created: pub.created }
+                })
+                observe('boundary', { result: res })
+                return
+            }
+            if (h.target === 'revision') {
+                const idx = h.subCase % 4
+                const inputs: Record<string, unknown>[] = [
+                    { document: 'terms', version: 'v-badrev', revision: 123, effectiveAt: new Date(1000) },
+                    { document: 'terms', version: 'v-emptyrev', revision: '', effectiveAt: new Date(1000) },
+                    { document: 'terms', version: 'v-longrev', revision: 'r'.repeat(513), effectiveAt: new Date(1000) },
+                    { document: 'terms', version: 'v-rev512', revision: 'r'.repeat(512), effectiveAt: new Date(1000) },
+                ]
+                const res = await settledDetailed(async () => {
+                    const pub = await publishConsentRelease(db.adapter, docSet, {}, inputs[idx]! as never, now)
+                    return idx === 3 ? { revisionLen: pub.release.revision?.length ?? -1 } : { created: pub.created }
+                })
+                observe('boundary', { result: res })
+                return
+            }
+            if (h.target === 'revisions-map') {
+                const idx = h.subCase % 8
+                if (idx === 0) {
+                    observe('boundary', {
+                        result: await runPub({
+                            document: 'terms',
+                            version: 'v-arrrev',
+                            revisions: ['bad'],
+                            effectiveAt: new Date(1000),
+                        }),
+                    })
+                    return
                 }
-            })
+                if (idx === 1) {
+                    observe('boundary', {
+                        result: await runPub({
+                            document: 'terms',
+                            version: 'v-emptyrevs',
+                            revisions: {},
+                            effectiveAt: new Date(1000),
+                        }),
+                    })
+                    return
+                }
+                if (idx === 7) {
+                    await runPub({
+                        document: 'terms',
+                        version: 'v-nullrevs',
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(1000),
+                    })
+                    observe('boundary', {
+                        result: await runPub({
+                            document: 'terms',
+                            version: 'v-nullrevs',
+                            revision: null,
+                            revisions: { en: 'a' },
+                            effectiveAt: new Date(1000),
+                        }),
+                    })
+                    return
+                }
+                await runPub({
+                    document: 'terms',
+                    version: 'v-revmap',
+                    revision: null,
+                    revisions: { en: 'a' },
+                    effectiveAt: new Date(1000),
+                })
+                const secondRevs = [
+                    undefined,
+                    undefined,
+                    { en: 'a' },
+                    { fr: 'a' },
+                    { en: 'a', fr: 'b' },
+                    { en: 'b' },
+                    null,
+                ] as const
+                observe('boundary', {
+                    result: await runPub({
+                        document: 'terms',
+                        version: 'v-revmap',
+                        revision: null,
+                        revisions: secondRevs[idx],
+                        effectiveAt: new Date(1000),
+                    }),
+                })
+                return
+            }
+            const idx = h.subCase % 7
+            if (idx === 6) {
+                observe('boundary', {
+                    result: await settledDetailed(async () => {
+                        const pub = await publishConsentRelease(
+                            db.adapter,
+                            docSet,
+                            {},
+                            {
+                                document: 'terms',
+                                version: 'v-str-num',
+                                effectiveAt: '2026-01-01T00:00:00.000Z',
+                                enforceAt: 1767225600000 as unknown as string,
+                            },
+                            now,
+                        )
+                        return {
+                            effectiveAtMs: pub.release.effectiveAt.getTime(),
+                            enforceAtMs: pub.release.enforceAt.getTime(),
+                        }
+                    }),
+                })
+                return
+            }
+            const badDateInputs: Record<string, unknown>[] = [
+                { document: 'terms', version: 'v-d1', effectiveAt: 'bad-iso' },
+                { document: 'terms', version: 'v-d2', effectiveAt: Number.NaN },
+                { document: 'terms', version: 'v-d3', effectiveAt: new Date(Number.NaN) },
+                { document: 'terms', version: 'v-d4', effectiveAt: {} },
+                { document: 'terms', version: 'v-d4b', effectiveAt: true },
+                { document: 'terms', version: 'v-d5', effectiveAt: new Date(1000), enforceAt: 'bad-iso' },
+            ]
+            observe('boundary', { result: await runPub(badDateInputs[idx]!) })
+            return
+        }
 
-            const revMapCreate = await runPub({
-                document: 'terms',
-                version: 'v-revmap',
-                revision: null,
-                revisions: { en: 'a' },
-                effectiveAt: new Date(1000),
-            })
-            const revMapSame = await runPub({
-                document: 'terms',
-                version: 'v-revmap',
-                revision: null,
-                revisions: { en: 'a' },
-                effectiveAt: new Date(1000),
-            })
-            const revMapDiffKey = await runPub({
-                document: 'terms',
-                version: 'v-revmap',
-                revision: null,
-                revisions: { fr: 'a' },
-                effectiveAt: new Date(1000),
-            })
-            const revMapExtraKey = await runPub({
-                document: 'terms',
-                version: 'v-revmap',
-                revision: null,
-                revisions: { en: 'a', fr: 'b' },
-                effectiveAt: new Date(1000),
-            })
-            const revMapDiffVal = await runPub({
-                document: 'terms',
-                version: 'v-revmap',
-                revision: null,
-                revisions: { en: 'b' },
-                effectiveAt: new Date(1000),
-            })
-            const revMapToNull = await runPub({
-                document: 'terms',
-                version: 'v-revmap',
-                revision: null,
-                revisions: null,
-                effectiveAt: new Date(1000),
-            })
-            await runPub({
-                document: 'terms',
-                version: 'v-nullrevs',
-                revision: null,
-                revisions: null,
-                effectiveAt: new Date(1000),
-            })
-            const nullRevsToMap = await runPub({
-                document: 'terms',
-                version: 'v-nullrevs',
-                revision: null,
-                revisions: { en: 'a' },
-                effectiveAt: new Date(1000),
-            })
-
+        if (h.op === 'unique-race') {
+            const db = createMemoryDb({ enforceReleaseUnique: true })
             let nextRaceErr: unknown
             let preinsertRaced = true
             let returnNullUpdate = false
@@ -1221,9 +1341,7 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                     if (nextRaceErr !== undefined) {
                         const err = nextRaceErr
                         nextRaceErr = undefined
-                        if (preinsertRaced) {
-                            db.seedRow('consentRelease', { ...params.data })
-                        }
+                        if (preinsertRaced) db.seedRow('consentRelease', { ...params.data })
                         throw err
                     }
                     return db.adapter.create(params)
@@ -1236,144 +1354,73 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                     return db.adapter.update(params)
                 },
             }
-
-            const runRace = (ver: string, err: unknown, seedRace = true) =>
-                settledDetailed(async () => {
-                    nextRaceErr = err
-                    preinsertRaced = seedRace
-                    const res = await publishConsentRelease(
-                        customDb,
-                        docSet,
-                        {},
-                        { document: 'terms', version: ver, effectiveAt: new Date(1000) },
-                        now,
-                    )
-                    return { created: res.created, updated: res.updated }
-                })
-
-            const raceCodeNonError = await runRace('r-code', {
-                code: 'SQLITE_CONSTRAINT_UNIQUE',
-                message: 'plain constraint fail',
-            })
-            const raceErrcode = await runRace('r-errcode', { errcode: '23505' })
-            const raceErrno = await runRace('r-errno', { errno: 1062 })
-            const raceMsgError = await runRace('r-msg', new Error('Duplicate key violation'))
-            const raceDepth4Ok = await runRace(
-                'r-d4',
-                new Error('w0', {
-                    cause: new Error('w1', {
-                        cause: { cause: { cause: { code: 'P2002' } } },
-                    }),
-                }),
-            )
             const raceDepth5Err = new Error('w0', {
                 cause: { cause: { cause: { cause: { cause: { code: 'P2002' } } } } },
             })
-            const raceDepth5Rejected = await runRace('r-d5', raceDepth5Err)
-            const raceStringErrRejected = await runRace('r-str', 'raw-str-err')
-            const racePlainDupMsgRejected = await runRace('r-plain-dup', { message: 'duplicate' })
-            const raceNoRowRejected = await runRace('r-missing', { code: '23505' }, false)
-
-            await publishConsentRelease(
-                customDb,
-                docSet,
-                {},
-                { document: 'terms', version: 'v-fut-null', revision: 'r1', effectiveAt: new Date(8000) },
-                now,
-            )
-            returnNullUpdate = true
-            const futureUpdateNullRow = await settledDetailed(() =>
-                publishConsentRelease(
+            let res: Awaited<ReturnType<typeof settledDetailed>>
+            if (h.raceKind === 'future-update-null') {
+                await publishConsentRelease(
                     customDb,
                     docSet,
                     {},
-                    { document: 'terms', version: 'v-fut-null', revision: 'r2', effectiveAt: new Date(8000) },
+                    { document: 'terms', version: 'v-fut-null', revision: 'r1', effectiveAt: new Date(8000) },
                     now,
-                ),
-            )
-
-            observe('boundary', {
-                verNonString: await runPub({ document: 'terms', version: 123, effectiveAt: new Date(1000) }),
-                verEmpty: await runPub({ document: 'terms', version: '', effectiveAt: new Date(1000) }),
-                verTooLong: await runPub({ document: 'terms', version: 'v'.repeat(129), effectiveAt: new Date(1000) }),
-                verMax128Ok: verMax128Raw,
-                revNonString: await runPub({
-                    document: 'terms',
-                    version: 'v-badrev',
-                    revision: 123,
-                    effectiveAt: new Date(1000),
-                }),
-                revEmpty: await runPub({
-                    document: 'terms',
-                    version: 'v-emptyrev',
-                    revision: '',
-                    effectiveAt: new Date(1000),
-                }),
-                revTooLong: await runPub({
-                    document: 'terms',
-                    version: 'v-longrev',
-                    revision: 'r'.repeat(513),
-                    effectiveAt: new Date(1000),
-                }),
-                revMax512Ok: revMax512Raw,
-                revsNonPlain: await runPub({
-                    document: 'terms',
-                    version: 'v-arrrev',
-                    revisions: ['bad'],
-                    effectiveAt: new Date(1000),
-                }),
-                revsEmptyMap: await runPub({
-                    document: 'terms',
-                    version: 'v-emptyrevs',
-                    revisions: {},
-                    effectiveAt: new Date(1000),
-                }),
-                badEffStr: await runPub({ document: 'terms', version: 'v-d1', effectiveAt: 'bad-iso' }),
-                badEffNaN: await runPub({ document: 'terms', version: 'v-d2', effectiveAt: Number.NaN }),
-                badEffInvalidDate: await runPub({
-                    document: 'terms',
-                    version: 'v-d3',
-                    effectiveAt: new Date(Number.NaN),
-                }),
-                badEffObj: await runPub({ document: 'terms', version: 'v-d4', effectiveAt: {} }),
-                badEffBool: await runPub({ document: 'terms', version: 'v-d4b', effectiveAt: true }),
-                badEnfStr: await runPub({
-                    document: 'terms',
-                    version: 'v-d5',
-                    effectiveAt: new Date(1000),
-                    enforceAt: 'bad-iso',
-                }),
-                strAndEpochDatesOk,
-                revMapCreate,
-                revMapSame,
-                revMapDiffKey,
-                revMapExtraKey,
-                revMapDiffVal,
-                revMapToNull,
-                nullRevsToMap,
-                raceCodeNonError,
-                raceErrcode,
-                raceErrno,
-                raceMsgError,
-                raceDepth4Ok,
-                raceDepth5Rejected,
-                raceStringErrRejected,
-                racePlainDupMsgRejected,
-                raceNoRowRejected,
-                futureUpdateNullRow,
-                directUniqueBool: {
-                    isNullFalse: await settledDetailed(() => isUniqueConstraintError(null)),
-                    isStrFalse: await settledDetailed(() => isUniqueConstraintError('str')),
-                    isDepth5False: await settledDetailed(() => isUniqueConstraintError(raceDepth5Err)),
-                    isCodeTrue: await settledDetailed(() =>
-                        isUniqueConstraintError({ code: 'SQLITE_CONSTRAINT_UNIQUE' }),
+                )
+                returnNullUpdate = true
+                res = await settledDetailed(() =>
+                    publishConsentRelease(
+                        customDb,
+                        docSet,
+                        {},
+                        { document: 'terms', version: 'v-fut-null', revision: 'r2', effectiveAt: new Date(8000) },
+                        now,
                     ),
-                },
+                )
+            } else {
+                const errMap: Record<Exclude<UniqueRaceKind, 'future-update-null'>, { err: unknown; seed: boolean }> = {
+                    'code-non-error': {
+                        err: { code: 'SQLITE_CONSTRAINT_UNIQUE', message: 'plain constraint fail' },
+                        seed: true,
+                    },
+                    errcode: { err: { errcode: '23505' }, seed: true },
+                    errno: { err: { errno: 1062 }, seed: true },
+                    'msg-error': { err: new Error('Duplicate key violation'), seed: true },
+                    depth4: {
+                        err: new Error('w0', {
+                            cause: new Error('w1', { cause: { cause: { cause: { code: 'P2002' } } } }),
+                        }),
+                        seed: true,
+                    },
+                    depth5: { err: raceDepth5Err, seed: true },
+                    'raw-string': { err: 'raw-str-err', seed: true },
+                    'plain-dup-msg': { err: { message: 'duplicate' }, seed: true },
+                    'missing-race-row': { err: { code: '23505' }, seed: false },
+                }
+                const spec = errMap[h.raceKind]
+                res = await settledDetailed(async () => {
+                    nextRaceErr = spec.err
+                    preinsertRaced = spec.seed
+                    const pub = await publishConsentRelease(
+                        customDb,
+                        docSet,
+                        {},
+                        { document: 'terms', version: `v-${h.raceKind}`, effectiveAt: new Date(1000) },
+                        now,
+                    )
+                    return { created: pub.created, updated: pub.updated }
+                })
+            }
+            observe('boundary', {
+                res,
+                isNullFalse: await settledDetailed(() => isUniqueConstraintError(null)),
+                isStrFalse: await settledDetailed(() => isUniqueConstraintError('str')),
+                isDepth5False: await settledDetailed(() => isUniqueConstraintError(raceDepth5Err)),
+                isCodeTrue: await settledDetailed(() => isUniqueConstraintError({ code: 'SQLITE_CONSTRAINT_UNIQUE' })),
             })
             return
         }
 
-        if (h.scenario === 'custom-fields-and-same-value') {
+        if (h.op === 'custom-field-match') {
             try {
                 const db = createMemoryDb({ enforceReleaseUnique: false })
                 const fieldsSpec: ConsentFields = {
@@ -1384,6 +1431,106 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                     tags: { type: 'string[]', required: false },
                     meta: { type: 'json', required: false },
                     managedBy: { type: 'string', required: false, input: false },
+                }
+                if (h.kind === 'future-update-persisted') {
+                    await publishConsentRelease(
+                        db.adapter,
+                        docSet,
+                        fieldsSpec,
+                        {
+                            document: 'terms',
+                            version: 'v-fut-persisted',
+                            revision: 'draft-rev',
+                            effectiveAt: new Date(8000),
+                            enforceAt: new Date(8500),
+                            fields: { note: 'draft' },
+                        },
+                        now,
+                    )
+                    const futUpd = await publishConsentRelease(
+                        db.adapter,
+                        docSet,
+                        fieldsSpec,
+                        {
+                            document: 'terms',
+                            version: 'v-fut-persisted',
+                            revision: null,
+                            revisions: { en: 'up-en' },
+                            effectiveAt: new Date(9000),
+                            enforceAt: new Date(9500),
+                            fields: { note: 'final' },
+                        },
+                        now,
+                    )
+                    const futListed = await listConsentReleases(
+                        db.adapter,
+                        fieldsSpec,
+                        { document: 'terms', limit: 1 },
+                        false,
+                    )
+                    const relRead = futListed.releases[0]!
+                    observe('boundary', {
+                        created: futUpd.created,
+                        updated: futUpd.updated,
+                        revision: relRead.revision,
+                        revisions: relRead.revisions,
+                        effectiveAtMs: relRead.effectiveAt.getTime(),
+                        enforceAtMs: relRead.enforceAt.getTime(),
+                        note: Reflect.get(relRead, 'note'),
+                    })
+                    return
+                }
+                if (h.kind === 'seeded-null-undef') {
+                    const dbSeeded = createMemoryDb()
+                    dbSeeded.seedRow('consentRelease', {
+                        id: 's1',
+                        document: 'terms',
+                        version: 's-null-enforce',
+                        revision: 'r1',
+                        revisions: 'null',
+                        effectiveAt: new Date(1000),
+                        enforceAt: null,
+                        createdAt: new Date(100),
+                    })
+                    dbSeeded.seedRow('consentRelease', {
+                        id: 's2',
+                        document: 'terms',
+                        version: 's-undef-enforce',
+                        revision: null,
+                        revisions: { en: 'obj-en' },
+                        effectiveAt: new Date(1200),
+                        createdAt: new Date(200),
+                    })
+                    const seededListed = await listConsentReleases(dbSeeded.adapter, {}, { document: 'terms' }, false)
+                    const idemUndef = await publishConsentRelease(
+                        dbSeeded.adapter,
+                        docSet,
+                        {},
+                        {
+                            document: 'terms',
+                            version: 's-undef-enforce',
+                            revision: null,
+                            revisions: { en: 'obj-en' },
+                            effectiveAt: new Date(1200),
+                        },
+                        now,
+                    )
+                    const resolvedSeeded = (await resolveReleasesFromDb(dbSeeded.adapter, ['terms'], now)).get('terms')!
+                    const resolvedNull = (await resolveReleasesFromDb(dbSeeded.adapter, ['terms'], new Date(1100))).get(
+                        'terms',
+                    )!
+                    observe('boundary', {
+                        listNullRevs: seededListed.releases[1]!.revisions,
+                        listNullEnforceMs: seededListed.releases[1]!.enforceAt.getTime(),
+                        listUndefEnforceRevs: seededListed.releases[0]!.revisions,
+                        listUndefEnforceMs: seededListed.releases[0]!.enforceAt.getTime(),
+                        idempotentUndefEnforce: { created: idemUndef.created, updated: idemUndef.updated },
+                        resolveNullRevs: resolvedNull.active!.revisions,
+                        resolveNullEnforceMs: resolvedNull.active!.enforceAt.getTime(),
+                        resolveObjRevs: resolvedSeeded.active!.revisions,
+                        resolveObjEnforceMs: resolvedSeeded.active!.enforceAt.getTime(),
+                    })
+                    return
                 }
                 const baseFields = {
                     note: 'n1',
@@ -1413,7 +1560,6 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                         meta: Reflect.get(res.release, 'meta'),
                     }
                 })
-
                 const repub = (fields: Record<string, unknown>) =>
                     settledDetailed(async () => {
                         const res = await publishConsentRelease(
@@ -1425,200 +1571,82 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                         )
                         return { created: res.created, updated: res.updated }
                     })
-
-                const republishIdempotent = await repub({
-                    note: 'n1',
-                    count: 1,
-                    flag: true,
-                    publishedAt: new Date(2000),
-                    tags: ['a', 'b'],
-                    meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: { p: 1 } },
-                    managedBy: 'server-op',
-                })
-                const diffNote = await repub({ ...baseFields, note: 'n2' })
-                const diffDate = await repub({ ...baseFields, publishedAt: new Date(3000) })
-                const diffOmittedDate = await repub({
-                    note: 'n1',
-                    count: 1,
-                    flag: true,
-                    tags: ['a', 'b'],
-                    meta: baseFields.meta,
-                    managedBy: 'server-op',
-                })
-                const diffArrLen = await repub({ ...baseFields, tags: ['a'] })
-                const diffArrElem = await repub({ ...baseFields, tags: ['a', 'c'] })
-                const diffNullVsObj = await repub({
-                    ...baseFields,
-                    meta: { k: 1, nil: { x: 1 }, nested: { arr: [1, 2] }, obj: { p: 1 } },
-                })
-                const diffObjVsNull = await repub({
-                    ...baseFields,
-                    meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: null },
-                })
-                const diffArrVsObj = await repub({
-                    ...baseFields,
-                    meta: { k: 1, nil: null, nested: { arr: { '0': 1, '1': 2, length: 2 } }, obj: { p: 1 } },
-                })
-                const diffObjVsArr = await repub({
-                    ...baseFields,
-                    meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: [1] },
-                })
-                const diffObjVsPrim = await repub({
-                    ...baseFields,
-                    meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: 5 },
-                })
-                const diffKeyCount = await repub({
-                    ...baseFields,
-                    meta: { k: 1, nil: null, nested: { arr: [1, 2] } },
-                })
-                const diffMissingOwnKey = await repub({
-                    ...baseFields,
-                    meta: { k: 1, nil: null, nested: { arr: [1, 2] }, other: { p: 1 } },
-                })
-                const diffNestedVal = await repub({
-                    ...baseFields,
-                    meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: { p: 2 } },
-                })
-
-                await publishConsentRelease(
-                    db.adapter,
-                    docSet,
-                    fieldsSpec,
-                    {
-                        document: 'terms',
-                        version: 'v-fut-persisted',
-                        revision: 'draft-rev',
-                        effectiveAt: new Date(8000),
-                        enforceAt: new Date(8500),
-                        fields: { note: 'draft' },
+                if (h.kind === 'create-and-idempotent') {
+                    observe('boundary', {
+                        createdFields,
+                        republishIdempotent: await repub({
+                            note: 'n1',
+                            count: 1,
+                            flag: true,
+                            publishedAt: new Date(2000),
+                            tags: ['a', 'b'],
+                            meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: { p: 1 } },
+                            managedBy: 'server-op',
+                        }),
+                    })
+                    return
+                }
+                const mutFieldsMap: Record<
+                    Exclude<FieldMatchKind, 'create-and-idempotent' | 'future-update-persisted' | 'seeded-null-undef'>,
+                    Record<string, unknown>
+                > = {
+                    'diff-note': { ...baseFields, note: 'n2' },
+                    'diff-date': { ...baseFields, publishedAt: new Date(3000) },
+                    'diff-omitted-date': {
+                        note: 'n1',
+                        count: 1,
+                        flag: true,
+                        tags: ['a', 'b'],
+                        meta: baseFields.meta,
+                        managedBy: 'server-op',
                     },
-                    now,
-                )
-                const futUpd = await publishConsentRelease(
-                    db.adapter,
-                    docSet,
-                    fieldsSpec,
-                    {
-                        document: 'terms',
-                        version: 'v-fut-persisted',
-                        revision: null,
-                        revisions: { en: 'up-en' },
-                        effectiveAt: new Date(9000),
-                        enforceAt: new Date(9500),
-                        fields: { note: 'final' },
+                    'diff-arr-len': { ...baseFields, tags: ['a'] },
+                    'diff-arr-elem': { ...baseFields, tags: ['a', 'c'] },
+                    'diff-null-vs-obj': {
+                        ...baseFields,
+                        meta: { k: 1, nil: { x: 1 }, nested: { arr: [1, 2] }, obj: { p: 1 } },
                     },
-                    now,
-                )
-                const futListed = await listConsentReleases(
-                    db.adapter,
-                    fieldsSpec,
-                    { document: 'terms', limit: 1 },
-                    false,
-                )
-                const relRead = futListed.releases[0]!
-
-                const dbSeeded = createMemoryDb()
-                dbSeeded.seedRow('consentRelease', {
-                    id: 's1',
-                    document: 'terms',
-                    version: 's-null-enforce',
-                    revision: 'r1',
-                    revisions: 'null',
-                    effectiveAt: new Date(1000),
-                    enforceAt: null,
-                    createdAt: new Date(100),
-                })
-                dbSeeded.seedRow('consentRelease', {
-                    id: 's2',
-                    document: 'terms',
-                    version: 's-undef-enforce',
-                    revision: null,
-                    revisions: { en: 'obj-en' },
-                    effectiveAt: new Date(1200),
-                    createdAt: new Date(200),
-                })
-                const seededListed = await listConsentReleases(dbSeeded.adapter, {}, { document: 'terms' }, false)
-                const idemUndef = await publishConsentRelease(
-                    dbSeeded.adapter,
-                    docSet,
-                    {},
-                    {
-                        document: 'terms',
-                        version: 's-undef-enforce',
-                        revision: null,
-                        revisions: { en: 'obj-en' },
-                        effectiveAt: new Date(1200),
+                    'diff-obj-vs-null': {
+                        ...baseFields,
+                        meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: null },
                     },
-                    now,
-                )
-                const resolvedSeeded = (await resolveReleasesFromDb(dbSeeded.adapter, ['terms'], now)).get('terms')!
-                const resolvedNull = (await resolveReleasesFromDb(dbSeeded.adapter, ['terms'], new Date(1100))).get(
-                    'terms',
-                )!
-
-                observe('boundary', {
-                    createdFields,
-                    republishIdempotent,
-                    diffNote,
-                    diffDate,
-                    diffOmittedDate,
-                    diffArrLen,
-                    diffArrElem,
-                    diffNullVsObj,
-                    diffObjVsNull,
-                    diffArrVsObj,
-                    diffObjVsArr,
-                    diffObjVsPrim,
-                    diffKeyCount,
-                    diffMissingOwnKey,
-                    diffNestedVal,
-                    futureUpdatedPersisted: {
-                        created: futUpd.created,
-                        updated: futUpd.updated,
-                        revision: relRead.revision,
-                        revisions: relRead.revisions,
-                        effectiveAtMs: relRead.effectiveAt.getTime(),
-                        enforceAtMs: relRead.enforceAt.getTime(),
-                        note: Reflect.get(relRead, 'note'),
+                    'diff-arr-vs-obj': {
+                        ...baseFields,
+                        meta: { k: 1, nil: null, nested: { arr: { '0': 1, '1': 2, length: 2 } }, obj: { p: 1 } },
                     },
-                    seededVariants: {
-                        listNullRevs: seededListed.releases[1]!.revisions,
-                        listNullEnforceMs: seededListed.releases[1]!.enforceAt.getTime(),
-                        listUndefEnforceRevs: seededListed.releases[0]!.revisions,
-                        listUndefEnforceMs: seededListed.releases[0]!.enforceAt.getTime(),
-                        idempotentUndefEnforce: { created: idemUndef.created, updated: idemUndef.updated },
-                        resolveNullRevs: resolvedNull.active!.revisions,
-                        resolveNullEnforceMs: resolvedNull.active!.enforceAt.getTime(),
-                        resolveObjRevs: resolvedSeeded.active!.revisions,
-                        resolveObjEnforceMs: resolvedSeeded.active!.enforceAt.getTime(),
+                    'diff-obj-vs-arr': {
+                        ...baseFields,
+                        meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: [1] },
                     },
-                })
+                    'diff-obj-vs-prim': {
+                        ...baseFields,
+                        meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: 5 },
+                    },
+                    'diff-key-count': {
+                        ...baseFields,
+                        meta: { k: 1, nil: null, nested: { arr: [1, 2] } },
+                    },
+                    'diff-missing-own-key': {
+                        ...baseFields,
+                        meta: { k: 1, nil: null, nested: { arr: [1, 2] }, other: { p: 1 } },
+                    },
+                    'diff-nested-val': {
+                        ...baseFields,
+                        meta: { k: 1, nil: null, nested: { arr: [1, 2] }, obj: { p: 2 } },
+                    },
+                }
+                observe('boundary', { republishOutcome: await repub(mutFieldsMap[h.kind]) })
             } catch (error) {
                 observe('boundary', { unexpectedError: errorClass(error) })
             }
             return
         }
 
-        // scenario === 'pagination-and-db-batches'
+        // op === 'pagination-and-batches'
         try {
-            const dbUtf8 = createMemoryDb()
-            for (const id of ['10', 'a', '\uE000', '2', 'ab', '\u{1F600}', '\u{1F601}']) {
-                dbUtf8.seedRow('consentRelease', {
-                    id,
-                    document: 'terms',
-                    version: id,
-                    revision: null,
-                    revisions: null,
-                    effectiveAt: new Date(6000),
-                    enforceAt: new Date(6000),
-                    createdAt: new Date(100),
-                })
-            }
-            const utf8Page = await listConsentReleases(dbUtf8.adapter, {}, { document: 'terms', limit: 10 }, false)
-
             const dbPage = createMemoryDb()
-            const seedTerm = (id: string, effMs: number, doc = 'terms') =>
-                dbPage.seedRow('consentRelease', {
+            const seedTerm = (targetDb: typeof dbPage, id: string, effMs: number, doc = 'terms') =>
+                targetDb.seedRow('consentRelease', {
                     id,
                     document: doc,
                     version: id,
@@ -1629,252 +1657,303 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                     createdAt: new Date(100),
                 })
 
-            // Insert out of order + unrelated privacy doc to require DB-side filtering & sorting
-            seedTerm('priv-top', 9999, 'privacy')
-            seedTerm('t1', 6000)
-            seedTerm('t3', 6000)
-            seedTerm('t5', 6000)
-            seedTerm('t2', 6000)
-            seedTerm('t4', 6000)
-            seedTerm('m1', 3000)
-            seedTerm('n1', 4000)
-            seedTerm('b1', 2000)
-            seedTerm('n2', 4000)
-            seedTerm('b3', 2000)
-            seedTerm('b2', 2000)
-            seedTerm('old', 1000)
-
-            let allPageFetchesSpecifiedLimit = true
-            const pageAuditDb: DBAdapter = {
-                ...dbPage.adapter,
-                findMany: (async (params) => {
-                    if (params.limit === undefined) allPageFetchesSpecifiedLimit = false
-                    const rows = await dbPage.adapter.findMany(params)
-                    if (params.sortBy && params.sortBy.direction !== 'desc') {
-                        return rows.toReversed()
-                    }
-                    return rows
-                }) as DBAdapter['findMany'],
-            }
-
-            const pageA = await listConsentReleases(pageAuditDb, {}, { document: 'terms', limit: 2 }, false)
-            const pageB = await listConsentReleases(
-                pageAuditDb,
-                {},
-                { document: 'terms', limit: 1, cursor: pageA.nextCursor! },
-                false,
-            )
-            const pageC = await listConsentReleases(
-                pageAuditDb,
-                {},
-                { document: 'terms', limit: 1, cursor: pageB.nextCursor! },
-                false,
-            )
-            const pageD = await listConsentReleases(
-                pageAuditDb,
-                {},
-                { document: 'terms', limit: 5, cursor: pageC.nextCursor! },
-                false,
-            )
-            const pagePreFinal = await listConsentReleases(
-                pageAuditDb,
-                {},
-                { document: 'terms', limit: 2, cursor: pageD.nextCursor! },
-                false,
-            )
-            const pageFinal = await listConsentReleases(
-                pageAuditDb,
-                {},
-                { document: 'terms', limit: 2, cursor: pagePreFinal.nextCursor! },
-                false,
-            )
-            const tiedOnlyNoOlder = await listConsentReleases(
-                pageAuditDb,
-                {},
-                { document: 'terms', limit: 2, cursor: encodeCursor(new Date(1000), 'z') },
-                false,
-            )
-            const pageUnfiltered = await listConsentReleases(pageAuditDb, {}, {}, false)
-
-            const dbSerial = createMemoryDb()
-            for (const id of ['2', '10', '12', 'a', 'b']) {
-                dbSerial.seedRow('consentRelease', {
-                    id,
-                    document: 'terms',
-                    version: id,
-                    revision: null,
-                    revisions: null,
-                    effectiveAt: new Date(5000),
-                    enforceAt: new Date(5000),
-                    createdAt: new Date(100),
+            if (h.checkKind === 'utf8-serial-cmp') {
+                const dbCmp = createMemoryDb()
+                const ids = h.serial
+                    ? ['2', '10', '12', 'a', 'b']
+                    : ['10', 'a', '\uE000', '2', 'ab', '\u{1F600}', '\u{1F601}']
+                for (const id of ids) seedTerm(dbCmp, id, 6000)
+                const allPage = await listConsentReleases(dbCmp.adapter, {}, { document: 'terms', limit: 10 }, h.serial)
+                const tiedCursor = await listConsentReleases(
+                    dbCmp.adapter,
+                    {},
+                    { document: 'terms', limit: 2, cursor: encodeCursor(new Date(6000), h.serial ? 'a' : 'ab') },
+                    h.serial,
+                )
+                observe('boundary', {
+                    orderedIds: allPage.releases.map((r) => r.id),
+                    tiedCursorIds: tiedCursor.releases.map((r) => r.id),
+                    tiedCursorHasMore: tiedCursor.hasMore,
+                    directCmp: {
+                        utf8PrefixLt: compareUtf8('a', 'ab') < 0,
+                        utf8PrefixGt: compareUtf8('ab', 'a') > 0,
+                        utf8Eq: compareUtf8('a', 'a') === 0,
+                        idNonSerialDigits: compareId('2', '10', false) > 0,
+                        idSerialDigitsLen: compareId('2', '10', true) < 0,
+                        idSerialDigitsEqLen: compareId('10', '12', true) < 0,
+                        idSerialNumVsNonNum: compareId('2', 'a', true) < 0,
+                        idSerialNonNumVsNum: compareId('a', '2', true) > 0,
+                        idSerialNumVsPunct: compareId('2', '-a', true) < 0,
+                        idSerialPunctVsNum: compareId('-a', '2', true) > 0,
+                        idSerialBothNonNum: compareId('a', 'b', true) < 0,
+                    },
                 })
+                return
             }
-            const serialPage = await listConsentReleases(dbSerial.adapter, {}, { document: 'terms', limit: 10 }, true)
-            const serialTiedCursor = await listConsentReleases(
-                dbSerial.adapter,
-                {},
-                { document: 'terms', limit: 2, cursor: encodeCursor(new Date(5000), 'a') },
-                true,
-            )
 
-            const unsortedOlderRows = [
-                { id: 'z-3000', effectiveAt: new Date(3000) },
-                { id: 'a-4000', effectiveAt: new Date(4000) },
-                { id: 'b-2000', effectiveAt: new Date(2000) },
-            ]
-            const unsortedPage = await pageKeysetDesc<{ id: string; effectiveAt: Date }>(
-                {
+            if (h.checkKind === 'keyset-pages') {
+                seedTerm(dbPage, 'priv-top', 9999, 'privacy')
+                for (const [id, ms] of [
+                    ['t1', 6000],
+                    ['t3', 6000],
+                    ['t5', 6000],
+                    ['t2', 6000],
+                    ['t4', 6000],
+                    ['m1', 3000],
+                    ['n1', 4000],
+                    ['b1', 2000],
+                    ['n2', 4000],
+                    ['b3', 2000],
+                    ['b2', 2000],
+                    ['old', 1000],
+                ] as const) {
+                    seedTerm(dbPage, id, ms)
+                }
+                let allPageFetchesSpecifiedLimit = true
+                const pageAuditDb: DBAdapter = {
                     ...dbPage.adapter,
                     findMany: (async (params) => {
-                        const isBoundaryLookup = params.where?.some(
-                            (w) => w.field === 'effectiveAt' && w.operator === 'eq',
-                        )
-                        if (isBoundaryLookup) return [unsortedOlderRows[2]!]
-                        return unsortedOlderRows
+                        if (params.limit === undefined) allPageFetchesSpecifiedLimit = false
+                        const rows = await dbPage.adapter.findMany(params)
+                        if (params.sortBy && params.sortBy.direction !== 'desc') return rows.toReversed()
+                        return rows
                     }) as DBAdapter['findMany'],
-                },
-                'consentRelease',
-                [],
-                'effectiveAt',
-                (r) => r.effectiveAt,
-                2,
-                false,
-                undefined,
-                'CONSENT_INVALID_CURSOR',
-            )
-
-            const eqBase64Cursor = Buffer.from(JSON.stringify(['2026-01-01T00:00:00.000Z', 'x'])).toString('base64')
-            const badBase64WithEq = await settledDetailed(async () => ({
-                ids: (await listConsentReleases(dbPage.adapter, {}, { cursor: eqBase64Cursor }, false)).releases.map(
-                    (r) => r.id,
-                ),
-            }))
-            const badNonJsonCursor = await settledDetailed(async () => ({
-                ids: (await listConsentReleases(dbPage.adapter, {}, { cursor: 'YWJjZA' }, false)).releases.map(
-                    (r) => r.id,
-                ),
-            }))
-
-            // Multi-page resolveReleasesFromDb checks
-            let calls = 0
-            let usedCursorGt = false
-            let sawSortAsc = false
-            let sawLimit500 = false
-            const multiPageRows = [
-                ...Array.from({ length: 500 }, (_, i) => ({
-                    id: `a-${String(i).padStart(4, '0')}`,
-                    document: 'privacy',
-                    version: `priv-${i}`,
-                    revision: null,
-                    revisions: null,
-                    effectiveAt: new Date(9000),
-                    enforceAt: new Date(9000),
-                    createdAt: new Date(100),
-                })),
-                ...Array.from({ length: 500 }, (_, i) => ({
-                    id: `t-${String(i).padStart(4, '0')}`,
-                    document: 'terms',
-                    version: i === 0 ? 'v-p1' : `v-old-${i}`,
-                    revision: null,
-                    revisions: null,
-                    effectiveAt: new Date(i === 0 ? 2000 : 1000),
-                    enforceAt: new Date(i === 0 ? 2000 : 1000),
-                    createdAt: new Date(100),
-                })),
-                {
-                    id: 't-0500',
-                    document: 'terms',
-                    version: 'v-p2',
-                    revision: null,
-                    revisions: null,
-                    effectiveAt: new Date(3000),
-                    enforceAt: new Date(3000),
-                    createdAt: new Date(100),
-                },
-            ]
-            const multiDb: DBAdapter = {
-                ...dbPage.adapter,
-                findMany: (async (params) => {
-                    calls++
-                    const docIn = params.where?.find((w) => w.field === 'document' && w.operator === 'in')
-                    const allowedDocs = Array.isArray(docIn?.value) ? new Set(docIn.value.map(String)) : null
-                    const gtClause = params.where?.find((w) => w.field === 'id' && w.operator === 'gt')
-                    if (gtClause && typeof gtClause.value === 'string') usedCursorGt = true
-                    if (params.sortBy?.field === 'id' && params.sortBy.direction === 'asc') sawSortAsc = true
-                    if (params.limit === 500) sawLimit500 = true
-                    let filtered = allowedDocs
-                        ? multiPageRows.filter((r) => allowedDocs.has(r.document))
-                        : [...multiPageRows]
-                    if (gtClause && typeof gtClause.value === 'string') {
-                        const cursorVal = gtClause.value
-                        filtered = filtered.filter((r) => r.id > cursorVal)
-                    }
-                    if (params.sortBy?.field === 'id' && params.sortBy.direction === 'asc') {
-                        filtered.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-                    } else {
-                        filtered.reverse()
-                    }
-                    return filtered.slice(0, params.limit ?? filtered.length)
-                }) as DBAdapter['findMany'],
+                }
+                const pageA = await listConsentReleases(pageAuditDb, {}, { document: 'terms', limit: 2 }, false)
+                const pageB = await listConsentReleases(
+                    pageAuditDb,
+                    {},
+                    { document: 'terms', limit: 1, cursor: pageA.nextCursor! },
+                    false,
+                )
+                const pageC = await listConsentReleases(
+                    pageAuditDb,
+                    {},
+                    { document: 'terms', limit: 1, cursor: pageB.nextCursor! },
+                    false,
+                )
+                const pageD = await listConsentReleases(
+                    pageAuditDb,
+                    {},
+                    { document: 'terms', limit: 5, cursor: pageC.nextCursor! },
+                    false,
+                )
+                const pagePreFinal = await listConsentReleases(
+                    pageAuditDb,
+                    {},
+                    { document: 'terms', limit: 2, cursor: pageD.nextCursor! },
+                    false,
+                )
+                const pageFinal = await listConsentReleases(
+                    pageAuditDb,
+                    {},
+                    { document: 'terms', limit: 2, cursor: pagePreFinal.nextCursor! },
+                    false,
+                )
+                const tiedOnlyNoOlder = await listConsentReleases(
+                    pageAuditDb,
+                    {},
+                    { document: 'terms', limit: 2, cursor: encodeCursor(new Date(1000), 'z') },
+                    false,
+                )
+                const pageUnfiltered = await listConsentReleases(pageAuditDb, {}, {}, false)
+                const unsortedOlderRows = [
+                    { id: 'z-3000', effectiveAt: new Date(3000) },
+                    { id: 'a-4000', effectiveAt: new Date(4000) },
+                    { id: 'b-2000', effectiveAt: new Date(2000) },
+                ]
+                const unsortedPage = await pageKeysetDesc<{ id: string; effectiveAt: Date }>(
+                    {
+                        ...dbPage.adapter,
+                        findMany: (async (params) => {
+                            const isBoundaryLookup = params.where?.some(
+                                (w) => w.field === 'effectiveAt' && w.operator === 'eq',
+                            )
+                            if (isBoundaryLookup) return [unsortedOlderRows[2]!]
+                            return unsortedOlderRows
+                        }) as DBAdapter['findMany'],
+                    },
+                    'consentRelease',
+                    [],
+                    'effectiveAt',
+                    (r) => r.effectiveAt,
+                    2,
+                    false,
+                    undefined,
+                    'CONSENT_INVALID_CURSOR',
+                )
+                observe('boundary', {
+                    pageATiedIds: pageA.releases.map((r) => r.id),
+                    pageAHasMore: pageA.hasMore,
+                    pageBTiedExactIds: pageB.releases.map((r) => r.id),
+                    pageBHasMore: pageB.hasMore,
+                    pageBHasCursor: pageB.nextCursor !== null,
+                    pageCTiedLastId: pageC.releases.map((r) => r.id),
+                    pageDMixedNewerAndBoundaryIds: pageD.releases.map((r) => r.id),
+                    pageDHasMore: pageD.hasMore,
+                    pageFinalIds: pageFinal.releases.map((r) => r.id),
+                    pageFinalHasMore: pageFinal.hasMore,
+                    pageFinalNextCursor: pageFinal.nextCursor,
+                    pageUnfilteredHasPrivacy: pageUnfiltered.releases.some((r) => r.document === 'privacy'),
+                    allPageFetchesSpecifiedLimit,
+                    tiedOnlyNoOlderIds: tiedOnlyNoOlder.releases.map((r) => r.id),
+                    tiedOnlyNoOlderHasMore: tiedOnlyNoOlder.hasMore,
+                    tiedOnlyNoOlderNextCursor: tiedOnlyNoOlder.nextCursor,
+                    strictlyNewerUnsortedIds: unsortedPage.rows.map((r) => r.id),
+                })
+                return
             }
-            const multiMap = await resolveReleasesFromDb(multiDb, ['terms'], now)
 
-            const dummyTailEmpty = Array.from({ length: 500 }, (_, i) => ({
-                id: i === 499 ? '' : `d-${i}`,
-                document: 'terms',
-                version: 'v1',
-                revision: null,
-                revisions: null,
-                effectiveAt: new Date(1000),
-                enforceAt: new Date(1000),
-                createdAt: new Date(100),
-            }))
-            let emptyTailCalls = 0
-            await resolveReleasesFromDb(
-                {
-                    ...dbPage.adapter,
-                    async findMany<T>(): Promise<T[]> {
-                        emptyTailCalls++
-                        return (emptyTailCalls === 1 ? dummyTailEmpty : []) as T[]
+            if (h.checkKind === 'bad-cursors') {
+                const eqBase64Cursor = Buffer.from(JSON.stringify(['2026-01-01T00:00:00.000Z', 'x'])).toString('base64')
+                const badBase64WithEq = await settledDetailed(async () => ({
+                    ids: (
+                        await listConsentReleases(dbPage.adapter, {}, { cursor: eqBase64Cursor }, false)
+                    ).releases.map((r) => r.id),
+                }))
+                const badNonJsonCursor = await settledDetailed(async () => ({
+                    ids: (await listConsentReleases(dbPage.adapter, {}, { cursor: 'YWJjZA' }, false)).releases.map(
+                        (r) => r.id,
+                    ),
+                }))
+                observe('boundary', { badBase64WithEq, badNonJsonCursor })
+                return
+            }
+
+            if (h.checkKind === 'multi-page-500-and-stops') {
+                let calls = 0
+                let usedCursorGt = false
+                let sawSortAsc = false
+                let sawLimit500 = false
+                const multiPageRows = [
+                    ...Array.from({ length: 500 }, (_, i) => ({
+                        id: `a-${String(i).padStart(4, '0')}`,
+                        document: 'privacy',
+                        version: `priv-${i}`,
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(9000),
+                        enforceAt: new Date(9000),
+                        createdAt: new Date(100),
+                    })),
+                    ...Array.from({ length: 500 }, (_, i) => ({
+                        id: `t-${String(i).padStart(4, '0')}`,
+                        document: 'terms',
+                        version: i === 0 ? 'v-p1' : `v-old-${i}`,
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(i === 0 ? 2000 : 1000),
+                        enforceAt: new Date(i === 0 ? 2000 : 1000),
+                        createdAt: new Date(100),
+                    })),
+                    {
+                        id: 't-0500',
+                        document: 'terms',
+                        version: 'v-p2',
+                        revision: null,
+                        revisions: null,
+                        effectiveAt: new Date(3000),
+                        enforceAt: new Date(3000),
+                        createdAt: new Date(100),
                     },
-                },
-                ['terms'],
-                now,
-            )
-
-            const dummySameCursor = dummyTailEmpty.map((r, i) => (i === 499 ? { ...r, id: 'stuck' } : r))
-            let sameCursorCalls = 0
-            await resolveReleasesFromDb(
-                {
+                ]
+                const multiDb: DBAdapter = {
                     ...dbPage.adapter,
-                    async findMany<T>(): Promise<T[]> {
-                        sameCursorCalls++
-                        return dummySameCursor as T[]
-                    },
-                },
-                ['terms'],
-                now,
-            )
+                    findMany: (async (params) => {
+                        calls++
+                        const docIn = params.where?.find((w) => w.field === 'document' && w.operator === 'in')
+                        const allowedDocs = Array.isArray(docIn?.value) ? new Set(docIn.value.map(String)) : null
+                        const gtClause = params.where?.find((w) => w.field === 'id' && w.operator === 'gt')
+                        if (gtClause && typeof gtClause.value === 'string') usedCursorGt = true
+                        if (params.sortBy?.field === 'id' && params.sortBy.direction === 'asc') sawSortAsc = true
+                        if (params.limit === 500) sawLimit500 = true
+                        let filtered = allowedDocs
+                            ? multiPageRows.filter((r) => allowedDocs.has(r.document))
+                            : [...multiPageRows]
+                        if (gtClause && typeof gtClause.value === 'string') {
+                            const cursorVal = gtClause.value
+                            filtered = filtered.filter((r) => r.id > cursorVal)
+                        }
+                        if (params.sortBy?.field === 'id' && params.sortBy.direction === 'asc') {
+                            filtered.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+                        } else {
+                            filtered.reverse()
+                        }
+                        return filtered.slice(0, params.limit ?? filtered.length)
+                    }) as DBAdapter['findMany'],
+                }
+                const multiMap = await resolveReleasesFromDb(multiDb, ['terms'], now)
 
-            const capOtherRow = { ...dummyTailEmpty[0]!, document: 'other' }
-            const sharedCapPrefix = Array.from({ length: 499 }, () => capOtherRow)
-            let capCalls = 0
-            await resolveReleasesFromDb(
-                {
-                    ...dbPage.adapter,
-                    async findMany<T>(): Promise<T[]> {
-                        const idx = capCalls++
-                        return [
-                            ...sharedCapPrefix,
-                            { ...capOtherRow, id: `page-${String(idx).padStart(4, '0')}` },
-                        ] as T[]
+                const dummyTailEmpty = Array.from({ length: 500 }, (_, i) => ({
+                    id: i === 499 ? '' : `d-${i}`,
+                    document: 'terms',
+                    version: 'v1',
+                    revision: null,
+                    revisions: null,
+                    effectiveAt: new Date(1000),
+                    enforceAt: new Date(1000),
+                    createdAt: new Date(100),
+                }))
+                let emptyTailCalls = 0
+                await resolveReleasesFromDb(
+                    {
+                        ...dbPage.adapter,
+                        async findMany<T>(): Promise<T[]> {
+                            emptyTailCalls++
+                            return (emptyTailCalls === 1 ? dummyTailEmpty : []) as T[]
+                        },
                     },
-                },
-                ['terms'],
-                now,
-            )
+                    ['terms'],
+                    now,
+                )
 
-            // Active / Upcoming tie-breaking precedence: effectiveAt -> createdAt -> compareUtf8(id)
+                const dummySameCursor = dummyTailEmpty.map((r, i) => (i === 499 ? { ...r, id: 'stuck' } : r))
+                let sameCursorCalls = 0
+                await resolveReleasesFromDb(
+                    {
+                        ...dbPage.adapter,
+                        async findMany<T>(): Promise<T[]> {
+                            sameCursorCalls++
+                            return dummySameCursor as T[]
+                        },
+                    },
+                    ['terms'],
+                    now,
+                )
+
+                const capOtherRow = { ...dummyTailEmpty[0]!, document: 'other' }
+                const sharedCapPrefix = Array.from({ length: 499 }, () => capOtherRow)
+                let capCalls = 0
+                await resolveReleasesFromDb(
+                    {
+                        ...dbPage.adapter,
+                        async findMany<T>(): Promise<T[]> {
+                            const idx = capCalls++
+                            return [
+                                ...sharedCapPrefix,
+                                { ...capOtherRow, id: `page-${String(idx).padStart(4, '0')}` },
+                            ] as T[]
+                        },
+                    },
+                    ['terms'],
+                    now,
+                )
+
+                observe('boundary', {
+                    privacyExcluded: !multiMap.has('privacy'),
+                    totalRows: multiMap.get('terms')!.totalRows,
+                    activeVersion: multiMap.get('terms')!.active!.version,
+                    calls,
+                    usedCursorGt,
+                    sawSortAsc,
+                    sawLimit500,
+                    emptyTailStopCalls: emptyTailCalls,
+                    sameCursorStopCalls: sameCursorCalls,
+                    pageCapCalls: capCalls,
+                })
+                return
+            }
+
             const makeTieDb = (rows: Record<string, unknown>[]) => {
                 const dbTie = createMemoryDb()
                 for (const row of rows) dbTie.seedRow('consentRelease', row)
@@ -1994,56 +2073,7 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
                     createdAt: new Date(100),
                 },
             ])
-
             observe('boundary', {
-                utf8DescIds: utf8Page.releases.map((r) => r.id),
-                pageATiedIds: pageA.releases.map((r) => r.id),
-                pageAHasMore: pageA.hasMore,
-                pageBTiedExactIds: pageB.releases.map((r) => r.id),
-                pageBHasMore: pageB.hasMore,
-                pageBHasCursor: pageB.nextCursor !== null,
-                pageCTiedLastId: pageC.releases.map((r) => r.id),
-                pageDMixedNewerAndBoundaryIds: pageD.releases.map((r) => r.id),
-                pageDHasMore: pageD.hasMore,
-                pageFinalIds: pageFinal.releases.map((r) => r.id),
-                pageFinalHasMore: pageFinal.hasMore,
-                pageFinalNextCursor: pageFinal.nextCursor,
-                pageUnfilteredHasPrivacy: pageUnfiltered.releases.some((r) => r.document === 'privacy'),
-                allPageFetchesSpecifiedLimit,
-                serialDescIds: serialPage.releases.map((r) => r.id),
-                serialTiedCursorIds: serialTiedCursor.releases.map((r) => r.id),
-                serialTiedCursorHasMore: serialTiedCursor.hasMore,
-                strictlyNewerUnsortedIds: unsortedPage.rows.map((r) => r.id),
-                directCmp: {
-                    utf8PrefixLt: compareUtf8('a', 'ab') < 0,
-                    utf8PrefixGt: compareUtf8('ab', 'a') > 0,
-                    utf8Eq: compareUtf8('a', 'a') === 0,
-                    idNonSerialDigits: compareId('2', '10', false) > 0,
-                    idSerialDigitsLen: compareId('2', '10', true) < 0,
-                    idSerialDigitsEqLen: compareId('10', '12', true) < 0,
-                    idSerialNumVsNonNum: compareId('2', 'a', true) < 0,
-                    idSerialNonNumVsNum: compareId('a', '2', true) > 0,
-                    idSerialNumVsPunct: compareId('2', '-a', true) < 0,
-                    idSerialPunctVsNum: compareId('-a', '2', true) > 0,
-                    idSerialBothNonNum: compareId('a', 'b', true) < 0,
-                },
-                badBase64WithEq,
-                badNonJsonCursor,
-                multiPage: {
-                    privacyExcluded: !multiMap.has('privacy'),
-                    totalRows: multiMap.get('terms')!.totalRows,
-                    activeVersion: multiMap.get('terms')!.active!.version,
-                    calls,
-                    usedCursorGt,
-                    sawSortAsc,
-                    sawLimit500,
-                },
-                tiedOnlyNoOlderIds: tiedOnlyNoOlder.releases.map((r) => r.id),
-                tiedOnlyNoOlderHasMore: tiedOnlyNoOlder.hasMore,
-                tiedOnlyNoOlderNextCursor: tiedOnlyNoOlder.nextCursor,
-                emptyTailStopCalls: emptyTailCalls,
-                sameCursorStopCalls: sameCursorCalls,
-                pageCapCalls: capCalls,
                 tieOrderActiveId: tieIdMap.get('terms')!.active!.version,
                 tieOrderUpcomingId: tieIdMap.get('terms')!.upcoming!.version,
                 effOrderActiveVersion: effActMap.get('terms')!.active!.version,
@@ -2060,21 +2090,21 @@ oracleProperty<ReleaseBoundaryHistory, readonly Entry[]>({
         {
             name: 'depth-5 unique cause incorrectly accepted',
             law: 'releases/boundaries-and-pagination',
-            history: { constructed: 'unique-errors-and-validation' },
+            history: { constructed: 'unique-race-depth5' },
             corrupt: (trace) =>
                 replaceAt(trace, 'boundary', (v) => ({
                     ...(v as Record<string, unknown>),
-                    raceDepth5Rejected: { returned: { created: false, updated: false } },
+                    res: { returned: { created: false, updated: false } },
                 })),
         },
         {
             name: 'serial ID 10 sorted lexicographically before 2',
             law: 'releases/boundaries-and-pagination',
-            history: { constructed: 'pagination-and-db-batches' },
+            history: { constructed: 'pagination-serial-desc' },
             corrupt: (trace) =>
                 replaceAt(trace, 'boundary', (v) => ({
                     ...(v as Record<string, unknown>),
-                    serialDescIds: ['b', 'a', '2', '12', '10'],
+                    orderedIds: ['b', 'a', '2', '12', '10'],
                 })),
         },
     ],
@@ -2446,324 +2476,543 @@ oracleProperty<CacheHistory, readonly Entry[]>({
     ],
 })
 
-type ContextBoundaryScenario =
-    | 'resolve-user-context-variants'
-    | 'no-resolve-and-no-cache-variants'
-    | 'ttl-zero-and-singleflight-clone'
-    | 'raw-and-entry-validation-rejections'
-    | 'upcoming-validation-and-clearing'
-    | 'override-merging-db-and-when'
+type UserContextMode = 'undefined' | 'api-error' | 'generic-error'
+type CacheBoundaryMode = 'no-resolve' | 'uncached' | 'keyed-and-nokey' | 'ttl-zero' | 'singleflight'
+type RawEntryCase =
+    | 'raw-undef'
+    | 'raw-null'
+    | 'raw-non-obj'
+    | 'unknown-plus-terms'
+    | 'entry-non-obj'
+    | 'ver-non-str'
+    | 'ver-empty'
+    | 'ver-128-ok'
+    | 'ver-129-fail'
+    | 'both-rev-revs'
+    | 'null-rev-with-revs'
+    | 'rev-with-null-revs'
+    | 'rev-non-str'
+    | 'rev-empty'
+    | 'rev-512-ok'
+    | 'rev-513-fail'
+    | 'revs-bad-map'
+    | 'eff-invalid'
+    | 'enf-invalid'
+    | 'enf-before-eff'
+    | 'enf-eq-eff'
+    | 'null-eff-with-enf'
+    | 'eff-with-null-enf'
+    | 'path-non-str'
+    | 'path-no-slash'
+    | 'scopes-non-arr'
+    | 'scopes-non-str'
+    | 'scopes-empty-str'
+type UpcomingCase =
+    | 'null-clear'
+    | 'full-valid'
+    | 'default-enforce-map'
+    | 'non-obj'
+    | 'non-plain-date'
+    | 'ver-array'
+    | 'ver-num'
+    | 'ver-empty'
+    | 'bad-eff'
+    | 'bad-enf'
+    | 'rev-num'
+    | 'rev-empty'
+    | 'empty-revs'
+type MergeOverrideVariant =
+    | 'minimal-override'
+    | 'clear-nulls'
+    | 'switch-rev-to-revs'
+    | 'switch-revs-to-rev'
+    | 'eff-only'
+    | 'eff-and-enf'
+    | 'req-false-auto-rev'
+    | 'req-false-explicit-rev'
+    | 'rev-only'
+    | 'scopes-path'
+    | 'enf-before-base-eff'
+    | 'enf-eq-base-eff'
+    | 'preserve-base-revs'
+    | 'null-revs-keeps-rev'
 
-interface ContextBoundaryHistory {
-    readonly scenario: ContextBoundaryScenario
-}
+type ContextBoundaryHistory =
+    | {
+          readonly op: 'user-context'
+          readonly mode: UserContextMode
+      }
+    | {
+          readonly op: 'cache-mode'
+          readonly mode: CacheBoundaryMode
+      }
+    | {
+          readonly op: 'raw-entry'
+          readonly rawCase: RawEntryCase
+      }
+    | {
+          readonly op: 'upcoming'
+          readonly upCase: UpcomingCase
+      }
+    | {
+          readonly op: 'override-merge'
+          readonly variant: MergeOverrideVariant
+      }
+    | {
+          readonly op: 'db-and-when'
+          readonly mode:
+              | 'when-api-err'
+              | 'when-generic-err'
+              | 'db-active-fut'
+              | 'db-fut-only'
+              | 'db-with-override'
+              | 'db-clear-upcoming'
+              | 'unconfigured-503'
+      }
 
-const CONTEXT_BOUNDARY_STATES: readonly ContextBoundaryScenario[] = [
-    'resolve-user-context-variants',
-    'no-resolve-and-no-cache-variants',
-    'ttl-zero-and-singleflight-clone',
-    'raw-and-entry-validation-rejections',
-    'upcoming-validation-and-clearing',
-    'override-merging-db-and-when',
+const CONTEXT_BOUNDARY_STATES = [
+    'user-context-boundary',
+    'cache-uncached',
+    'cache-keyed',
+    'ttl-zero-clone',
+    'singleflight-clone',
+    'raw-entry-valid',
+    'raw-entry-rejected',
+    'upcoming-valid',
+    'upcoming-rejected',
+    'override-merged',
+    'when-error',
+    'db-merged',
+    'unconfigured-503',
+] as const
+
+type ContextBoundaryState = (typeof CONTEXT_BOUNDARY_STATES)[number]
+
+const RAW_ENTRY_CASES: readonly RawEntryCase[] = [
+    'raw-undef',
+    'raw-null',
+    'raw-non-obj',
+    'unknown-plus-terms',
+    'entry-non-obj',
+    'ver-non-str',
+    'ver-empty',
+    'ver-128-ok',
+    'ver-129-fail',
+    'both-rev-revs',
+    'null-rev-with-revs',
+    'rev-with-null-revs',
+    'rev-non-str',
+    'rev-empty',
+    'rev-512-ok',
+    'rev-513-fail',
+    'revs-bad-map',
+    'eff-invalid',
+    'enf-invalid',
+    'enf-before-eff',
+    'enf-eq-eff',
+    'null-eff-with-enf',
+    'eff-with-null-enf',
+    'path-non-str',
+    'path-no-slash',
+    'scopes-non-arr',
+    'scopes-non-str',
+    'scopes-empty-str',
 ]
 
-function expectedBoundaryOutcome(scenario: ContextBoundaryScenario): Record<string, unknown> {
-    switch (scenario) {
-        case 'resolve-user-context-variants':
-            return {
-                undefResolver: { returned: undefined },
-                apiErrorPassthrough: {
-                    threw: 'APIError',
-                    statusCode: 403,
-                    code: 'CTX_CUSTOM',
-                    message: 'custom forbidden',
+const UPCOMING_CASES: readonly UpcomingCase[] = [
+    'null-clear',
+    'full-valid',
+    'default-enforce-map',
+    'non-obj',
+    'non-plain-date',
+    'ver-array',
+    'ver-num',
+    'ver-empty',
+    'bad-eff',
+    'bad-enf',
+    'rev-num',
+    'rev-empty',
+    'empty-revs',
+]
+
+const MERGE_VARIANTS: readonly MergeOverrideVariant[] = [
+    'minimal-override',
+    'clear-nulls',
+    'switch-rev-to-revs',
+    'switch-revs-to-rev',
+    'eff-only',
+    'eff-and-enf',
+    'req-false-auto-rev',
+    'req-false-explicit-rev',
+    'rev-only',
+    'scopes-path',
+    'enf-before-base-eff',
+    'enf-eq-base-eff',
+    'preserve-base-revs',
+    'null-revs-keeps-rev',
+]
+
+const contextBoundaryArb: fc.Arbitrary<ContextBoundaryHistory> = weighted(
+    [
+        2,
+        fc.record({
+            op: fc.constant('user-context' as const),
+            mode: fc.constantFrom<UserContextMode>('undefined', 'api-error', 'generic-error'),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('cache-mode' as const),
+            mode: fc.constantFrom<CacheBoundaryMode>(
+                'no-resolve',
+                'uncached',
+                'keyed-and-nokey',
+                'ttl-zero',
+                'singleflight',
+            ),
+        }),
+    ],
+    [
+        4,
+        fc.record({
+            op: fc.constant('raw-entry' as const),
+            rawCase: fc.constantFrom<RawEntryCase>(...RAW_ENTRY_CASES),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('upcoming' as const),
+            upCase: fc.constantFrom<UpcomingCase>(...UPCOMING_CASES),
+        }),
+    ],
+    [
+        4,
+        fc.record({
+            op: fc.constant('override-merge' as const),
+            variant: fc.constantFrom<MergeOverrideVariant>(...MERGE_VARIANTS),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('db-and-when' as const),
+            mode: fc.constantFrom<Extract<ContextBoundaryHistory, { op: 'db-and-when' }>['mode']>(
+                'when-api-err',
+                'when-generic-err',
+                'db-active-fut',
+                'db-fut-only',
+                'db-with-override',
+                'db-clear-upcoming',
+                'unconfigured-503',
+            ),
+        }),
+    ],
+)
+
+function modelUserContextBoundary(mode: UserContextMode): unknown {
+    if (mode === 'undefined') return { returned: undefined }
+    if (mode === 'api-error') {
+        return { threw: 'APIError', statusCode: 403, code: 'CTX_CUSTOM', message: 'custom forbidden' }
+    }
+    return {
+        threw: 'APIError',
+        statusCode: 503,
+        code: 'CONSENT_CONTEXT_UNAVAILABLE',
+        message: 'Failed to resolve consent context',
+    }
+}
+
+function modelCacheMode(mode: CacheBoundaryMode): Record<string, unknown> {
+    if (mode === 'no-resolve') {
+        return {
+            noResolveFn: {
+                returned: {
+                    docs: [
+                        {
+                            id: 'terms',
+                            version: '1.0',
+                            required: true,
+                            revocable: false,
+                            applicable: true,
+                            revision: null,
+                            revisions: null,
+                            effectiveAtMs: null,
+                            enforceAtMs: null,
+                            path: null,
+                            scopes: [],
+                            upcoming: null,
+                        },
+                    ],
                 },
-                genericError: {
-                    threw: 'APIError',
-                    statusCode: 503,
-                    code: 'CONSENT_CONTEXT_UNAVAILABLE',
-                    message: 'Failed to resolve consent context',
-                },
-            }
-        case 'no-resolve-and-no-cache-variants':
-            return {
-                noResolveFn: {
-                    returned: {
-                        docs: [
-                            {
-                                id: 'terms',
-                                version: '1.0',
-                                required: true,
-                                revocable: false,
-                                applicable: true,
-                                revision: null,
-                                revisions: null,
-                                effectiveAtMs: null,
-                                enforceAtMs: null,
-                                path: null,
-                                scopes: [],
-                                upcoming: null,
-                            },
-                        ],
-                    },
-                },
-                uncachedOk: { returned: '1.1' },
-                uncachedSawDocs: ['terms'],
-                uncachedCallerHeadersClean: true,
-                uncachedApiErr: {
-                    threw: 'APIError',
-                    statusCode: 400,
-                    code: 'CUSTOM_ERR',
-                    message: 'custom resolve err',
-                },
-                uncachedGenericErr: {
-                    threw: 'APIError',
-                    statusCode: 503,
-                    code: 'CONSENT_SOURCE_UNAVAILABLE',
-                    message: 'Failed to resolve consent document definitions',
-                },
-                noKeyCacheFirst: 'v-default-1',
-                noKeyCacheSecond: 'v-default-1',
-                noKeyLoaderCalls: 1,
-                keyHeaderA: 'v-bA-1',
-                keyHeaderB: 'v-bB-2',
-                keyCallerHeadersClean: true,
-                keyApiErr: {
-                    threw: 'APIError',
-                    statusCode: 400,
-                    code: 'KEY_API',
-                    message: 'bad key api',
-                },
-                keyGenericErr: {
-                    threw: 'APIError',
-                    statusCode: 503,
-                    code: 'CONSENT_CONTEXT_UNAVAILABLE',
-                    message: 'Failed to compute consent resolveCache key',
-                },
-            }
-        case 'ttl-zero-and-singleflight-clone':
-            return {
-                ttlZeroFirstVer: 'v1',
-                ttlZeroBackdatedVer: 'v2',
-                ttlZeroLoaderCalls: 3,
-                ttlZeroLkgRevisionsIntact: { en: 'r2' },
-                ttlZeroLkgScopesIntact: ['s2'],
-                ttlZeroLkgUpcomingVerIntact: 'u2',
-                sfSameVersion: true,
-                sfLoaderCalls: 1,
-                sfSecondWaiterRevisionsIntact: { en: 'sf-en' },
-                sfSecondWaiterScopesIntact: ['sf-scope'],
-                sfSecondWaiterUpcomingIntact: 'sf-up',
-                sfCacheHitRevisionsIntact: { en: 'sf-en' },
-                sfCacheHitScopesIntact: ['sf-scope'],
-                sfCacheHitUpcomingIntact: 'sf-up',
-            }
-        case 'raw-and-entry-validation-rejections': {
-            return {
-                rawUndefined: { returned: '1.0' },
-                rawNull: { returned: '1.0' },
-                rawNonObject: failSource503('Consent resolve() returned a non-object value'),
-                unknownIgnoredAndTermsApplied: { returned: '2.0' },
-                entryNonObject: failSource503('Consent resolve() returned invalid entry for "terms"'),
-                versionNonString: failSource503('Consent resolve() returned invalid version for "terms"'),
-                versionEmpty: failSource503('Consent resolve() returned invalid version for "terms"'),
-                versionMax128Ok: { returned: 128 },
-                versionTooLong129: failSource503('Consent resolve() returned invalid version for "terms"'),
-                bothRevAndRevs: failSource503('Consent resolve() returned both revision and revisions for "terms"'),
-                nullRevWithRevsOk: { returned: { revision: null, revisions: { en: 'r1' } } },
-                revWithNullRevsOk: { returned: { revision: 'r1', revisions: null } },
-                revisionNonString: failSource503('Consent resolve() returned invalid revision for "terms"'),
-                revisionEmpty: failSource503('Consent resolve() returned invalid revision for "terms"'),
-                revisionMax512Ok: { returned: 512 },
-                revisionTooLong513: failSource503('Consent resolve() returned invalid revision for "terms"'),
-                revisionsBadMap: failSource503('Consent resolve() returned invalid revisions map for "terms"'),
-                effectiveAtInvalid: failSource503('Consent resolve() returned invalid effectiveAt for "terms"'),
-                enforceAtInvalid: failSource503('Consent resolve() returned invalid enforceAt for "terms"'),
-                enforceBeforeEffective: failSource503(
-                    'Consent resolve() returned enforceAt before effectiveAt for "terms"',
-                ),
-                enforceEqualEffectiveOk: { returned: { effectiveAtMs: 2000, enforceAtMs: 2000 } },
-                nullEffectiveWithEnforceOk: { returned: { effectiveAtMs: null, enforceAtMs: 1000 } },
-                effectiveWithNullEnforceOk: { returned: { effectiveAtMs: 1000, enforceAtMs: 1000 } },
-                pathNonString: failSource503('Consent resolve() returned invalid path for "terms"'),
-                pathMissingSlash: failSource503('Consent resolve() returned invalid path for "terms"'),
-                scopesNonArray: failSource503('Consent resolve() returned invalid scopes for "terms"'),
-                scopesNonStringItem: failSource503('Consent resolve() returned invalid scopes for "terms"'),
-                scopesEmptyStringItem: failSource503('Consent resolve() returned invalid scopes for "terms"'),
-            }
+            },
         }
-        case 'upcoming-validation-and-clearing': {
-            const badUp = {
+    }
+    if (mode === 'uncached') {
+        return {
+            uncachedOk: { returned: '1.1' },
+            uncachedSawDocs: ['terms'],
+            uncachedCallerHeadersClean: true,
+            uncachedApiErr: { threw: 'APIError', statusCode: 400, code: 'CUSTOM_ERR', message: 'custom resolve err' },
+            uncachedGenericErr: failSource503('Failed to resolve consent document definitions'),
+        }
+    }
+    if (mode === 'keyed-and-nokey') {
+        return {
+            noKeyCacheFirst: 'v-default-1',
+            noKeyCacheSecond: 'v-default-1',
+            noKeyLoaderCalls: 1,
+            keyHeaderA: 'v-bA-1',
+            keyHeaderB: 'v-bB-2',
+            keyCallerHeadersClean: true,
+            keyApiErr: { threw: 'APIError', statusCode: 400, code: 'KEY_API', message: 'bad key api' },
+            keyGenericErr: {
                 threw: 'APIError',
                 statusCode: 503,
-                code: 'CONSENT_SOURCE_UNAVAILABLE',
-                message: 'Consent resolve() returned invalid upcoming release for "terms"',
-            }
-            return {
-                clearedNull: { returned: null },
-                fullValid: {
-                    returned: {
-                        version: '3.0',
-                        revision: 'up-rev',
-                        revisions: null,
-                        effectiveAtMs: 5000,
-                        enforceAtMs: 6000,
-                    },
-                },
-                defaultEnforceAndMapValid: {
-                    returned: {
-                        version: '3.1',
-                        revision: null,
-                        revisions: { en: 'up-en' },
-                        effectiveAtMs: 5000,
-                        enforceAtMs: 5000,
-                    },
-                },
-                badNonObj: badUp,
-                badNonPlainWithStringVersion: badUp,
-                badVersionArray: badUp,
-                badVersionType: badUp,
-                badVersionEmpty: badUp,
-                badEffectiveAt: badUp,
-                badEnforceAt: badUp,
-                badRevisionType: badUp,
-                badRevisionEmpty: badUp,
-                badRevisions: badUp,
-            }
+                code: 'CONSENT_CONTEXT_UNAVAILABLE',
+                message: 'Failed to compute consent resolveCache key',
+            },
         }
-        case 'override-merging-db-and-when':
-            return {
-                preserveBaseOnMinimalOverride: {
-                    returned: {
-                        id: 'terms',
-                        version: '1.5',
-                        required: true,
-                        revocable: false,
-                        applicable: true,
-                        revision: 'base-r',
-                        revisions: null,
-                        effectiveAtMs: 1000,
-                        enforceAtMs: 2000,
-                        path: '/base',
-                        scopes: ['base'],
-                        upcoming: null,
-                    },
-                },
-                explicitNullClears: {
-                    returned: {
-                        id: 'terms',
-                        version: '1.6',
-                        required: true,
-                        revocable: false,
-                        applicable: true,
-                        revision: null,
-                        revisions: null,
-                        effectiveAtMs: null,
-                        enforceAtMs: null,
-                        path: null,
-                        scopes: ['base'],
-                        upcoming: null,
-                    },
-                },
-                switchRevisionToRevsClearsRev: { revision: null, revisions: { en: 'new-en' } },
-                switchRevsToRevisionClearsRevs: { revision: 'new-r', revisions: null },
-                effectiveOverrideSetsEnforce: { effectiveAtMs: 3000, enforceAtMs: 3000 },
-                effectiveAndEnforceOverride: { effectiveAtMs: 3000, enforceAtMs: 4000 },
-                requiredFalseFlipsRevocable: { required: false, revocable: true },
-                requiredFalseExplicitRevocable: { required: false, revocable: false },
-                revocableOnlyOverride: { required: true, revocable: true },
-                scopesPathOverride: { path: '/override', scopes: ['s1', 's2'] },
-                mergedEnforceBeforeBaseEffective: {
-                    threw: 'APIError',
-                    statusCode: 503,
-                    code: 'CONSENT_SOURCE_UNAVAILABLE',
-                    message: 'Resolved enforceAt precedes effectiveAt for document "terms"',
-                },
-                mergedEnforceEqualsBaseEffectiveOk: { returned: { effectiveAtMs: 5000, enforceAtMs: 5000 } },
-                whenApiErrorPassthrough: {
-                    threw: 'APIError',
-                    statusCode: 403,
-                    code: 'WHEN_FORBIDDEN',
-                    message: 'blocked in when',
-                },
-                whenGenericError: {
-                    threw: 'APIError',
-                    statusCode: 503,
-                    code: 'CONSENT_CONTEXT_UNAVAILABLE',
-                    message: 'Failed to evaluate applicability for document "terms"',
-                },
-                dbActiveReleaseApplied: {
-                    id: 'terms',
-                    version: 'db-1.0',
-                    required: true,
-                    revocable: false,
-                    applicable: true,
-                    revision: 'db-r1',
-                    revisions: null,
-                    effectiveAtMs: 500,
-                    enforceAtMs: 600,
-                    path: '/base',
-                    scopes: ['base'],
-                    upcoming: {
-                        version: 'db-2.0',
-                        revision: null,
-                        revisions: { en: 'db-u-en' },
-                        effectiveAtMs: 9000,
-                        enforceAtMs: 9500,
-                    },
-                },
-                dbUpcomingOnlyWhenNoInitialVersion: {
-                    id: 'terms',
+    }
+    if (mode === 'ttl-zero') {
+        return {
+            ttlZeroFirstVer: 'v1',
+            ttlZeroBackdatedVer: 'v2',
+            ttlZeroLoaderCalls: 3,
+            ttlZeroLkgRevisionsIntact: { en: 'r2' },
+            ttlZeroLkgScopesIntact: ['s2'],
+            ttlZeroLkgUpcomingVerIntact: 'u2',
+        }
+    }
+    return {
+        sfSameVersion: true,
+        sfLoaderCalls: 1,
+        sfSecondWaiterRevisionsIntact: { en: 'sf-en' },
+        sfSecondWaiterScopesIntact: ['sf-scope'],
+        sfSecondWaiterUpcomingIntact: 'sf-up',
+        sfCacheHitRevisionsIntact: { en: 'sf-en' },
+        sfCacheHitScopesIntact: ['sf-scope'],
+        sfCacheHitUpcomingIntact: 'sf-up',
+    }
+}
+
+function modelRawEntry(rawCase: RawEntryCase): unknown {
+    if (rawCase === 'raw-undef' || rawCase === 'raw-null') return { returned: '1.0' }
+    if (rawCase === 'raw-non-obj') return failSource503('Consent resolve() returned a non-object value')
+    if (rawCase === 'unknown-plus-terms') return { returned: '2.0' }
+    if (rawCase === 'entry-non-obj') return failSource503('Consent resolve() returned invalid entry for "terms"')
+    if (rawCase === 'ver-128-ok') return { returned: { versionLen: 128 } }
+    if (rawCase === 'ver-non-str' || rawCase === 'ver-empty' || rawCase === 'ver-129-fail') {
+        return failSource503('Consent resolve() returned invalid version for "terms"')
+    }
+    if (rawCase === 'both-rev-revs') {
+        return failSource503('Consent resolve() returned both revision and revisions for "terms"')
+    }
+    if (rawCase === 'null-rev-with-revs') return { returned: { revision: null, revisions: { en: 'r1' } } }
+    if (rawCase === 'rev-with-null-revs') return { returned: { revision: 'r1', revisions: null } }
+    if (rawCase === 'rev-512-ok') return { returned: { revisionLen: 512 } }
+    if (rawCase === 'rev-non-str' || rawCase === 'rev-empty' || rawCase === 'rev-513-fail') {
+        return failSource503('Consent resolve() returned invalid revision for "terms"')
+    }
+    if (rawCase === 'revs-bad-map') return failSource503('Consent resolve() returned invalid revisions map for "terms"')
+    if (rawCase === 'eff-invalid') return failSource503('Consent resolve() returned invalid effectiveAt for "terms"')
+    if (rawCase === 'enf-invalid') return failSource503('Consent resolve() returned invalid enforceAt for "terms"')
+    if (rawCase === 'enf-before-eff') {
+        return failSource503('Consent resolve() returned enforceAt before effectiveAt for "terms"')
+    }
+    if (rawCase === 'enf-eq-eff') return { returned: { effectiveAtMs: 2000, enforceAtMs: 2000 } }
+    if (rawCase === 'null-eff-with-enf') return { returned: { effectiveAtMs: null, enforceAtMs: 1000 } }
+    if (rawCase === 'eff-with-null-enf') return { returned: { effectiveAtMs: 1000, enforceAtMs: 1000 } }
+    if (rawCase === 'path-non-str' || rawCase === 'path-no-slash') {
+        return failSource503('Consent resolve() returned invalid path for "terms"')
+    }
+    return failSource503('Consent resolve() returned invalid scopes for "terms"')
+}
+
+function modelUpcomingCase(upCase: UpcomingCase): unknown {
+    if (upCase === 'null-clear') return { returned: null }
+    if (upCase === 'full-valid') {
+        return {
+            returned: {
+                version: '3.0',
+                revision: 'up-rev',
+                revisions: null,
+                effectiveAtMs: 5000,
+                enforceAtMs: 6000,
+            },
+        }
+    }
+    if (upCase === 'default-enforce-map') {
+        return {
+            returned: {
+                version: '3.1',
+                revision: null,
+                revisions: { en: 'up-en' },
+                effectiveAtMs: 5000,
+                enforceAtMs: 5000,
+            },
+        }
+    }
+    return failSource503('Consent resolve() returned invalid upcoming release for "terms"')
+}
+
+function modelOverrideMerge(variant: MergeOverrideVariant): unknown {
+    const richBase = {
+        id: 'terms',
+        version: '1.0',
+        required: true,
+        revocable: false,
+        applicable: true,
+        revision: 'base-r' as string | null,
+        revisions: null as Record<string, string> | null,
+        effectiveAtMs: 1000 as number | null,
+        enforceAtMs: 2000 as number | null,
+        path: '/base' as string | null,
+        scopes: ['base'] as string[],
+        upcoming: null,
+    }
+    if (variant === 'minimal-override') return { returned: { ...richBase, version: '1.5' } }
+    if (variant === 'clear-nulls') {
+        return {
+            returned: {
+                ...richBase,
+                version: '1.6',
+                revision: null,
+                revisions: null,
+                effectiveAtMs: null,
+                enforceAtMs: null,
+                path: null,
+            },
+        }
+    }
+    if (variant === 'switch-rev-to-revs')
+        return { returned: { ...richBase, version: '1.7', revision: null, revisions: { en: 'new-en' } } }
+    if (variant === 'switch-revs-to-rev')
+        return { returned: { ...richBase, version: '1.7', revision: 'new-r', revisions: null } }
+    if (variant === 'eff-only')
+        return { returned: { ...richBase, version: '1.8', effectiveAtMs: 3000, enforceAtMs: 3000 } }
+    if (variant === 'eff-and-enf')
+        return { returned: { ...richBase, version: '1.8', effectiveAtMs: 3000, enforceAtMs: 4000 } }
+    if (variant === 'req-false-auto-rev')
+        return { returned: { ...richBase, version: '1.9', required: false, revocable: true } }
+    if (variant === 'req-false-explicit-rev')
+        return { returned: { ...richBase, version: '1.9', required: false, revocable: false } }
+    if (variant === 'rev-only') return { returned: { ...richBase, version: '1.9', required: true, revocable: true } }
+    if (variant === 'scopes-path')
+        return { returned: { ...richBase, version: '1.9', path: '/override', scopes: ['s1', 's2'] } }
+    if (variant === 'enf-before-base-eff') {
+        return failSource503('Resolved enforceAt precedes effectiveAt for document "terms"')
+    }
+    if (variant === 'enf-eq-base-eff') {
+        return { returned: { ...richBase, version: '2.0', effectiveAtMs: 5000, enforceAtMs: 5000 } }
+    }
+    if (variant === 'preserve-base-revs')
+        return { returned: { ...richBase, version: '1.5', revision: null, revisions: { en: 'base-en' } } }
+    return { returned: { ...richBase, version: '1.6', revision: 'base-r', revisions: null } }
+}
+
+function modelDbAndWhen(mode: Extract<ContextBoundaryHistory, { op: 'db-and-when' }>['mode']): unknown {
+    if (mode === 'when-api-err')
+        return { threw: 'APIError', statusCode: 403, code: 'WHEN_FORBIDDEN', message: 'blocked in when' }
+    if (mode === 'when-generic-err') {
+        return {
+            threw: 'APIError',
+            statusCode: 503,
+            code: 'CONSENT_CONTEXT_UNAVAILABLE',
+            message: 'Failed to evaluate applicability for document "terms"',
+        }
+    }
+    if (mode === 'unconfigured-503') {
+        return {
+            threw: 'APIError',
+            statusCode: 503,
+            code: 'CONSENT_POLICY_UNCONFIGURED',
+            message: 'No active or initial consent policy configured for document "terms"',
+        }
+    }
+    const dbUpcoming = {
+        version: 'db-2.0',
+        revision: null,
+        revisions: { en: 'db-u-en' },
+        effectiveAtMs: 9000,
+        enforceAtMs: 9500,
+    }
+    if (mode === 'db-active-fut') {
+        return {
+            returned: {
+                id: 'terms',
+                version: 'db-1.0',
+                required: true,
+                revocable: false,
+                applicable: true,
+                revision: 'db-r1',
+                revisions: null,
+                effectiveAtMs: 500,
+                enforceAtMs: 600,
+                path: '/base',
+                scopes: ['base'],
+                upcoming: dbUpcoming,
+            },
+        }
+    }
+    if (mode === 'db-fut-only') {
+        return {
+            returned: {
+                id: 'terms',
+                version: 'db-future-1.0',
+                required: true,
+                revocable: false,
+                applicable: true,
+                revision: 'fut-r1',
+                revisions: null,
+                effectiveAtMs: 9000,
+                enforceAtMs: 9500,
+                path: null,
+                scopes: [],
+                upcoming: {
                     version: 'db-future-1.0',
-                    required: true,
-                    revocable: false,
-                    applicable: true,
                     revision: 'fut-r1',
                     revisions: null,
                     effectiveAtMs: 9000,
                     enforceAtMs: 9500,
-                    path: null,
-                    scopes: [],
-                    upcoming: {
-                        version: 'db-future-1.0',
-                        revision: 'fut-r1',
-                        revisions: null,
-                        effectiveAtMs: 9000,
-                        enforceAtMs: 9500,
-                    },
                 },
-                preserveBaseRevsOnMinimalOverride: {
-                    returned: { revision: null, revisions: { en: 'base-en' } },
-                },
-                nullRevisionsOnlyPreservesRevision: {
-                    returned: { revision: 'base-r', revisions: null },
-                },
-                dbUpcomingPreservedWithOverride: {
-                    version: 'ovr-1.0',
-                    upcoming: {
-                        version: 'db-2.0',
-                        revision: null,
-                        revisions: { en: 'db-u-en' },
-                        effectiveAtMs: 9000,
-                        enforceAtMs: 9500,
-                    },
-                },
-                dbUpcomingClearedByNullOverride: {
-                    version: 'ovr-clear',
-                    upcoming: null,
-                },
-                unconfiguredPolicyError: {
-                    threw: 'APIError',
-                    statusCode: 503,
-                    code: 'CONSENT_POLICY_UNCONFIGURED',
-                    message: 'No active or initial consent policy configured for document "terms"',
-                },
-            }
-        default: {
-            const impossible: never = scenario
-            throw new Error(`Unhandled scenario: ${String(impossible)}`)
+            },
         }
     }
+    if (mode === 'db-with-override') return { returned: { version: 'ovr-1.0', upcoming: dbUpcoming } }
+    return { returned: { version: 'ovr-clear', upcoming: null } }
+}
+
+function modelContextBoundary(h: ContextBoundaryHistory): readonly Entry[] {
+    if (h.op === 'user-context') return [['boundary', modelUserContextBoundary(h.mode)]]
+    if (h.op === 'cache-mode') return [['boundary', modelCacheMode(h.mode)]]
+    if (h.op === 'raw-entry') return [['boundary', modelRawEntry(h.rawCase)]]
+    if (h.op === 'upcoming') return [['boundary', modelUpcomingCase(h.upCase)]]
+    if (h.op === 'override-merge') return [['boundary', modelOverrideMerge(h.variant)]]
+    return [['boundary', modelDbAndWhen(h.mode)]]
+}
+
+function reachContextBoundary(h: ContextBoundaryHistory): readonly ContextBoundaryState[] {
+    if (h.op === 'user-context') return ['user-context-boundary']
+    if (h.op === 'cache-mode') {
+        if (h.mode === 'no-resolve' || h.mode === 'uncached') return ['cache-uncached']
+        if (h.mode === 'keyed-and-nokey') return ['cache-keyed']
+        if (h.mode === 'ttl-zero') return ['ttl-zero-clone']
+        return ['singleflight-clone']
+    }
+    if (h.op === 'raw-entry') {
+        const res = modelRawEntry(h.rawCase) as { threw?: string }
+        return [res.threw ? 'raw-entry-rejected' : 'raw-entry-valid']
+    }
+    if (h.op === 'upcoming') {
+        const res = modelUpcomingCase(h.upCase) as { threw?: string }
+        return [res.threw ? 'upcoming-rejected' : 'upcoming-valid']
+    }
+    if (h.op === 'override-merge') return ['override-merged']
+    if (h.mode === 'when-api-err' || h.mode === 'when-generic-err') return ['when-error']
+    if (h.mode === 'unconfigured-503') return ['unconfigured-503']
+    return ['db-merged']
 }
 
 oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
@@ -2777,267 +3026,349 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
         limits: 'Drives resolveUserContext and createDocumentResolver directly against the in-memory DB adapter.',
     },
     histories: {
-        arbitrary: fc.record({
-            scenario: fc.constantFrom<ContextBoundaryScenario>(...CONTEXT_BOUNDARY_STATES),
-        }),
-        runs: 8,
+        arbitrary: contextBoundaryArb,
+        runs: 180,
         fixedSeeds: SEEDS,
         states: CONTEXT_BOUNDARY_STATES,
-        constructed: CONTEXT_BOUNDARY_STATES.map((scenario) => ({
-            name: scenario,
-            enters: [scenario],
-            build: () => ({ scenario }),
-        })),
+        constructed: [
+            {
+                name: 'user-context-api-error',
+                enters: ['user-context-boundary'],
+                build: (): ContextBoundaryHistory => ({ op: 'user-context', mode: 'api-error' }),
+            },
+            {
+                name: 'cache-uncached',
+                enters: ['cache-uncached'],
+                build: (): ContextBoundaryHistory => ({ op: 'cache-mode', mode: 'uncached' }),
+            },
+            {
+                name: 'cache-keyed',
+                enters: ['cache-keyed'],
+                build: (): ContextBoundaryHistory => ({ op: 'cache-mode', mode: 'keyed-and-nokey' }),
+            },
+            {
+                name: 'ttl-zero-clone',
+                enters: ['ttl-zero-clone'],
+                build: (): ContextBoundaryHistory => ({ op: 'cache-mode', mode: 'ttl-zero' }),
+            },
+            {
+                name: 'singleflight-clone',
+                enters: ['singleflight-clone'],
+                build: (): ContextBoundaryHistory => ({ op: 'cache-mode', mode: 'singleflight' }),
+            },
+            {
+                name: 'raw-entry-valid',
+                enters: ['raw-entry-valid'],
+                build: (): ContextBoundaryHistory => ({ op: 'raw-entry', rawCase: 'ver-128-ok' }),
+            },
+            {
+                name: 'raw-entry-rejected',
+                enters: ['raw-entry-rejected'],
+                build: (): ContextBoundaryHistory => ({ op: 'raw-entry', rawCase: 'both-rev-revs' }),
+            },
+            {
+                name: 'upcoming-valid',
+                enters: ['upcoming-valid'],
+                build: (): ContextBoundaryHistory => ({ op: 'upcoming', upCase: 'full-valid' }),
+            },
+            {
+                name: 'upcoming-rejected',
+                enters: ['upcoming-rejected'],
+                build: (): ContextBoundaryHistory => ({ op: 'upcoming', upCase: 'bad-eff' }),
+            },
+            {
+                name: 'override-merged',
+                enters: ['override-merged'],
+                build: (): ContextBoundaryHistory => ({ op: 'override-merge', variant: 'minimal-override' }),
+            },
+            {
+                name: 'when-error',
+                enters: ['when-error'],
+                build: (): ContextBoundaryHistory => ({ op: 'db-and-when', mode: 'when-api-err' }),
+            },
+            {
+                name: 'db-merged',
+                enters: ['db-merged'],
+                build: (): ContextBoundaryHistory => ({ op: 'db-and-when', mode: 'db-active-fut' }),
+            },
+            {
+                name: 'unconfigured-503',
+                enters: ['unconfigured-503'],
+                build: (): ContextBoundaryHistory => ({ op: 'db-and-when', mode: 'unconfigured-503' }),
+            },
+        ],
     },
-    reached: (h) => [h.scenario],
-    model: (h) => [['boundary', expectedBoundaryOutcome(h.scenario)]],
+    reached: reachContextBoundary,
+    model: modelContextBoundary,
     driver: async (h, observe) => {
         const mods = await loadContextAndReleases(observe)
         if (!mods) return
 
         try {
-            if (h.scenario === 'resolve-user-context-variants') {
+            if (h.op === 'user-context') {
                 const input = { user: null, session: null, headers: new Headers() }
-                observe('boundary', {
-                    undefResolver: await settledDetailed(() => mods.context.resolveUserContext(undefined, input)),
-                    apiErrorPassthrough: await settledDetailed(() =>
-                        mods.context.resolveUserContext(() => {
-                            throw new APIError('FORBIDDEN', { code: 'CTX_CUSTOM', message: 'custom forbidden' })
-                        }, input),
-                    ),
-                    genericError: await settledDetailed(() =>
+                if (h.mode === 'undefined') {
+                    observe('boundary', await settledDetailed(() => mods.context.resolveUserContext(undefined, input)))
+                    return
+                }
+                if (h.mode === 'api-error') {
+                    observe(
+                        'boundary',
+                        await settledDetailed(() =>
+                            mods.context.resolveUserContext(() => {
+                                throw new APIError('FORBIDDEN', { code: 'CTX_CUSTOM', message: 'custom forbidden' })
+                            }, input),
+                        ),
+                    )
+                    return
+                }
+                observe(
+                    'boundary',
+                    await settledDetailed(() =>
                         mods.context.resolveUserContext(() => {
                             throw new Error('boom')
                         }, input),
                     ),
-                })
+                )
                 return
             }
 
-            if (h.scenario === 'no-resolve-and-no-cache-variants') {
-                const docs = [baseContextDoc()]
-                const docMap = new Map(docs.map((d) => [d.id, d]))
-                const db = createMemoryDb()
-                const resolverNoFn = mods.context.createDocumentResolver(docs, docMap, false, undefined, undefined)
-                const noResolveFn = await settledDetailed(async () => ({
-                    docs: (
-                        await resolverNoFn({
+            const docs = [baseContextDoc()]
+            const docMap = new Map(docs.map((d) => [d.id, d]))
+            const db = createMemoryDb()
+
+            if (h.op === 'cache-mode') {
+                if (h.mode === 'no-resolve') {
+                    const resolverNoFn = mods.context.createDocumentResolver(docs, docMap, false, undefined, undefined)
+                    observe('boundary', {
+                        noResolveFn: await settledDetailed(async () => ({
+                            docs: (
+                                await resolverNoFn({
+                                    adapter: db.adapter,
+                                    context: undefined,
+                                    headers: new Headers(),
+                                    now: new Date(1000),
+                                })
+                            ).map(serializeEvaluatedDoc),
+                        })),
+                    })
+                    return
+                }
+                if (h.mode === 'uncached') {
+                    let mode: 'ok' | 'api-err' | 'generic-err' = 'ok'
+                    let seenDocs: string[] = []
+                    const uncachedResolver = mods.context.createDocumentResolver(
+                        docs,
+                        docMap,
+                        false,
+                        ({ headers, documents }) => {
+                            seenDocs = [...documents]
+                            ;(documents as string[]).push('injected')
+                            headers.set('x-resolve-mut', '1')
+                            if (mode === 'api-err') {
+                                throw new APIError('BAD_REQUEST', { code: 'CUSTOM_ERR', message: 'custom resolve err' })
+                            }
+                            if (mode === 'generic-err') throw new Error('uncached boom')
+                            return { terms: { version: '1.1' } }
+                        },
+                        undefined,
+                    )
+                    const callerHeaders = new Headers({ 'x-orig': '1' })
+                    const uncachedOk = await settledDetailed(async () => {
+                        const out = await uncachedResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: callerHeaders,
+                            now: new Date(1000),
+                        })
+                        return out[0]!.version
+                    })
+                    const uncachedCallerHeadersClean = !callerHeaders.has('x-resolve-mut')
+                    mode = 'api-err'
+                    const uncachedApiErr = await settledDetailed(() =>
+                        uncachedResolver({
                             adapter: db.adapter,
                             context: undefined,
                             headers: new Headers(),
                             now: new Date(1000),
-                        })
-                    ).map(serializeEvaluatedDoc),
-                }))
-
-                let mode: 'ok' | 'api-err' | 'generic-err' = 'ok'
-                let seenDocs: string[] = []
-                const uncachedResolver = mods.context.createDocumentResolver(
-                    docs,
-                    docMap,
-                    false,
-                    ({ headers, documents }) => {
-                        seenDocs = [...documents]
-                        ;(documents as string[]).push('injected')
-                        headers.set('x-resolve-mut', '1')
-                        if (mode === 'api-err') {
-                            throw new APIError('BAD_REQUEST', { code: 'CUSTOM_ERR', message: 'custom resolve err' })
-                        }
-                        if (mode === 'generic-err') throw new Error('uncached boom')
-                        return { terms: { version: '1.1' } }
-                    },
-                    undefined,
-                )
-                const callerHeaders = new Headers({ 'x-orig': '1' })
-                const uncachedOk = await settledDetailed(async () => {
-                    const out = await uncachedResolver({
-                        adapter: db.adapter,
-                        context: undefined,
-                        headers: callerHeaders,
-                        now: new Date(1000),
+                        }),
+                    )
+                    mode = 'generic-err'
+                    const uncachedGenericErr = await settledDetailed(() =>
+                        uncachedResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1000),
+                        }),
+                    )
+                    observe('boundary', {
+                        uncachedOk,
+                        uncachedSawDocs: seenDocs,
+                        uncachedCallerHeadersClean,
+                        uncachedApiErr,
+                        uncachedGenericErr,
                     })
-                    return out[0]!.version
-                })
-                const uncachedCallerHeadersClean = !callerHeaders.has('x-resolve-mut')
-                mode = 'api-err'
-                const uncachedApiErr = await settledDetailed(() =>
-                    uncachedResolver({
-                        adapter: db.adapter,
-                        context: undefined,
-                        headers: new Headers(),
-                        now: new Date(1000),
-                    }),
-                )
-                mode = 'generic-err'
-                const uncachedGenericErr = await settledDetailed(() =>
-                    uncachedResolver({
-                        adapter: db.adapter,
-                        context: undefined,
-                        headers: new Headers(),
-                        now: new Date(1000),
-                    }),
-                )
-
-                let noKeyCalls = 0
-                const noKeyResolver = mods.context.createDocumentResolver(
-                    docs,
-                    docMap,
-                    false,
-                    () => {
-                        noKeyCalls++
-                        return { terms: { version: `v-default-${noKeyCalls}` } }
-                    },
-                    { ttlMs: 1000 },
-                )
-                const noKeyFirst = (
-                    await noKeyResolver({
-                        adapter: db.adapter,
-                        context: { region: 'EU' },
-                        headers: new Headers(),
-                        now: new Date(1000),
-                    })
-                )[0]!.version
-                const noKeySecond = (
-                    await noKeyResolver({
-                        adapter: db.adapter,
-                        context: { region: 'US' },
-                        headers: new Headers(),
-                        now: new Date(1050),
-                    })
-                )[0]!.version
-
-                let keyMode: 'ok' | 'api-err' | 'generic-err' = 'ok'
-                let keyCalls = 0
-                const keyedResolver = mods.context.createDocumentResolver(
-                    docs,
-                    docMap,
-                    false,
-                    ({ headers }) => {
-                        keyCalls++
-                        return { terms: { version: `v-${headers.get('x-bucket')}-${keyCalls}` } }
-                    },
-                    {
-                        ttlMs: 1000,
-                        key: ({ headers }) => {
-                            headers.set('x-key-mut', '1')
-                            if (keyMode === 'api-err') {
-                                throw new APIError('BAD_REQUEST', { code: 'KEY_API', message: 'bad key api' })
-                            }
-                            if (keyMode === 'generic-err') throw new Error('key boom')
-                            return headers.get('x-bucket') ?? 'missing'
+                    return
+                }
+                if (h.mode === 'keyed-and-nokey') {
+                    let noKeyCalls = 0
+                    const noKeyResolver = mods.context.createDocumentResolver(
+                        docs,
+                        docMap,
+                        false,
+                        () => {
+                            noKeyCalls++
+                            return { terms: { version: `v-default-${noKeyCalls}` } }
                         },
-                    },
-                )
-                const keyHeaders = new Headers({ 'x-bucket': 'bA' })
-                const keyHeaderA = (
-                    await keyedResolver({
-                        adapter: db.adapter,
-                        context: undefined,
-                        headers: keyHeaders,
-                        now: new Date(1000),
-                    })
-                )[0]!.version
-                const keyCallerHeadersClean = !keyHeaders.has('x-key-mut')
-                const keyHeaderB = (
-                    await keyedResolver({
-                        adapter: db.adapter,
-                        context: undefined,
-                        headers: new Headers({ 'x-bucket': 'bB' }),
-                        now: new Date(1000),
-                    })
-                )[0]!.version
-                keyMode = 'api-err'
-                const keyApiErr = await settledDetailed(() =>
-                    keyedResolver({
-                        adapter: db.adapter,
-                        context: undefined,
-                        headers: new Headers(),
-                        now: new Date(1000),
-                    }),
-                )
-                keyMode = 'generic-err'
-                const keyGenericErr = await settledDetailed(() =>
-                    keyedResolver({
-                        adapter: db.adapter,
-                        context: undefined,
-                        headers: new Headers(),
-                        now: new Date(1000),
-                    }),
-                )
+                        { ttlMs: 1000 },
+                    )
+                    const noKeyFirst = (
+                        await noKeyResolver({
+                            adapter: db.adapter,
+                            context: { region: 'EU' },
+                            headers: new Headers(),
+                            now: new Date(1000),
+                        })
+                    )[0]!.version
+                    const noKeySecond = (
+                        await noKeyResolver({
+                            adapter: db.adapter,
+                            context: { region: 'US' },
+                            headers: new Headers(),
+                            now: new Date(1050),
+                        })
+                    )[0]!.version
 
-                observe('boundary', {
-                    noResolveFn,
-                    uncachedOk,
-                    uncachedSawDocs: seenDocs,
-                    uncachedCallerHeadersClean,
-                    uncachedApiErr,
-                    uncachedGenericErr,
-                    noKeyCacheFirst: noKeyFirst,
-                    noKeyCacheSecond: noKeySecond,
-                    noKeyLoaderCalls: noKeyCalls,
-                    keyHeaderA,
-                    keyHeaderB,
-                    keyCallerHeadersClean,
-                    keyApiErr,
-                    keyGenericErr,
-                })
-                return
-            }
-
-            if (h.scenario === 'ttl-zero-and-singleflight-clone') {
-                const docs = [baseContextDoc()]
-                const docMap = new Map(docs.map((d) => [d.id, d]))
-                const db = createMemoryDb()
-
-                let ttlCalls = 0
-                let ttlFail = false
-                const ttlZeroResolver = mods.context.createDocumentResolver(
-                    docs,
-                    docMap,
-                    false,
-                    () => {
-                        ttlCalls++
-                        if (ttlFail) throw new Error('down')
-                        return {
-                            terms: {
-                                version: `v${ttlCalls}`,
-                                revisions: { en: `r${ttlCalls}` },
-                                scopes: [`s${ttlCalls}`],
-                                upcoming: {
-                                    version: `u${ttlCalls}`,
-                                    revision: null,
-                                    revisions: null,
-                                    effectiveAt: new Date(9000),
-                                    enforceAt: new Date(9000),
-                                },
+                    let keyMode: 'ok' | 'api-err' | 'generic-err' = 'ok'
+                    let keyCalls = 0
+                    const keyedResolver = mods.context.createDocumentResolver(
+                        docs,
+                        docMap,
+                        false,
+                        ({ headers }) => {
+                            keyCalls++
+                            return { terms: { version: `v-${headers.get('x-bucket')}-${keyCalls}` } }
+                        },
+                        {
+                            ttlMs: 1000,
+                            key: ({ headers }) => {
+                                headers.set('x-key-mut', '1')
+                                if (keyMode === 'api-err') {
+                                    throw new APIError('BAD_REQUEST', { code: 'KEY_API', message: 'bad key api' })
+                                }
+                                if (keyMode === 'generic-err') throw new Error('key boom')
+                                return headers.get('x-bucket') ?? 'missing'
                             },
-                        }
-                    },
-                    { ttlMs: 0, staleIfError: true },
-                )
-                const t1 = await ttlZeroResolver({
-                    adapter: db.adapter,
-                    context: undefined,
-                    headers: new Headers(),
-                    now: new Date(1000),
-                })
-                const t2 = await ttlZeroResolver({
-                    adapter: db.adapter,
-                    context: undefined,
-                    headers: new Headers(),
-                    now: new Date(500),
-                })
-                ;(t2[0]!.revisions as Record<string, string>).en = 'MUTATED'
-                ;(t2[0]!.scopes as string[]).push('MUTATED')
-                t2[0]!.upcoming!.version = 'MUTATED'
-                ttlFail = true
-                const t3 = await ttlZeroResolver({
-                    adapter: db.adapter,
-                    context: undefined,
-                    headers: new Headers(),
-                    now: new Date(1500),
-                })
-
+                        },
+                    )
+                    const keyHeaders = new Headers({ 'x-bucket': 'bA' })
+                    const keyHeaderA = (
+                        await keyedResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: keyHeaders,
+                            now: new Date(1000),
+                        })
+                    )[0]!.version
+                    const keyCallerHeadersClean = !keyHeaders.has('x-key-mut')
+                    const keyHeaderB = (
+                        await keyedResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers({ 'x-bucket': 'bB' }),
+                            now: new Date(1000),
+                        })
+                    )[0]!.version
+                    keyMode = 'api-err'
+                    const keyApiErr = await settledDetailed(() =>
+                        keyedResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1000),
+                        }),
+                    )
+                    keyMode = 'generic-err'
+                    const keyGenericErr = await settledDetailed(() =>
+                        keyedResolver({
+                            adapter: db.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1000),
+                        }),
+                    )
+                    observe('boundary', {
+                        noKeyCacheFirst: noKeyFirst,
+                        noKeyCacheSecond: noKeySecond,
+                        noKeyLoaderCalls: noKeyCalls,
+                        keyHeaderA,
+                        keyHeaderB,
+                        keyCallerHeadersClean,
+                        keyApiErr,
+                        keyGenericErr,
+                    })
+                    return
+                }
+                if (h.mode === 'ttl-zero') {
+                    let ttlCalls = 0
+                    let ttlFail = false
+                    const ttlZeroResolver = mods.context.createDocumentResolver(
+                        docs,
+                        docMap,
+                        false,
+                        () => {
+                            ttlCalls++
+                            if (ttlFail) throw new Error('down')
+                            return {
+                                terms: {
+                                    version: `v${ttlCalls}`,
+                                    revisions: { en: `r${ttlCalls}` },
+                                    scopes: [`s${ttlCalls}`],
+                                    upcoming: {
+                                        version: `u${ttlCalls}`,
+                                        revision: null,
+                                        revisions: null,
+                                        effectiveAt: new Date(9000),
+                                        enforceAt: new Date(9000),
+                                    },
+                                },
+                            }
+                        },
+                        { ttlMs: 0, staleIfError: true },
+                    )
+                    const t1 = await ttlZeroResolver({
+                        adapter: db.adapter,
+                        context: undefined,
+                        headers: new Headers(),
+                        now: new Date(1000),
+                    })
+                    const t2 = await ttlZeroResolver({
+                        adapter: db.adapter,
+                        context: undefined,
+                        headers: new Headers(),
+                        now: new Date(500),
+                    })
+                    ;(t2[0]!.revisions as Record<string, string>).en = 'MUTATED'
+                    ;(t2[0]!.scopes as string[]).push('MUTATED')
+                    t2[0]!.upcoming!.version = 'MUTATED'
+                    ttlFail = true
+                    const t3 = await ttlZeroResolver({
+                        adapter: db.adapter,
+                        context: undefined,
+                        headers: new Headers(),
+                        now: new Date(1500),
+                    })
+                    observe('boundary', {
+                        ttlZeroFirstVer: t1[0]!.version,
+                        ttlZeroBackdatedVer: t2[0]!.version,
+                        ttlZeroLoaderCalls: ttlCalls,
+                        ttlZeroLkgRevisionsIntact: t3[0]!.revisions,
+                        ttlZeroLkgScopesIntact: t3[0]!.scopes,
+                        ttlZeroLkgUpcomingVerIntact: t3[0]!.upcoming?.version ?? null,
+                    })
+                    return
+                }
                 let releaseFlight!: () => void
                 const gate = new Promise<void>((resolve) => {
                     releaseFlight = resolve
@@ -3097,14 +3428,7 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     headers: new Headers(),
                     now: new Date(1100),
                 })
-
                 observe('boundary', {
-                    ttlZeroFirstVer: t1[0]!.version,
-                    ttlZeroBackdatedVer: t2[0]!.version,
-                    ttlZeroLoaderCalls: ttlCalls,
-                    ttlZeroLkgRevisionsIntact: t3[0]!.revisions,
-                    ttlZeroLkgScopesIntact: t3[0]!.scopes,
-                    ttlZeroLkgUpcomingVerIntact: t3[0]!.upcoming?.version ?? null,
                     sfSameVersion: r1[0]!.version === r2[0]!.version && r1[0]!.version === 'sf-1',
                     sfLoaderCalls: sfCalls,
                     sfSecondWaiterRevisionsIntact: r2RevsSnapshot,
@@ -3117,226 +3441,144 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                 return
             }
 
-            if (h.scenario === 'raw-and-entry-validation-rejections') {
-                const docs = [baseContextDoc()]
-                const docMap = new Map(docs.map((d) => [d.id, d]))
-                const db = createMemoryDb()
-                let nextRaw: unknown = {}
-                const runPayload = async (raw: unknown) => {
-                    nextRaw = raw
-                    const resolver = mods.context.createDocumentResolver(
-                        docs,
-                        docMap,
-                        false,
-                        () => nextRaw as never,
-                        undefined,
-                    )
-                    return settledDetailed(() =>
-                        resolver({
-                            adapter: db.adapter,
-                            context: undefined,
-                            headers: new Headers(),
-                            now: new Date(1000),
-                        }),
-                    )
-                }
-
-                const rawUndefined = await settledDetailed(
-                    async () =>
-                        (
-                            await mods.context.createDocumentResolver(
-                                docs,
-                                docMap,
-                                false,
-                                () => undefined as never,
-                                undefined,
-                            )({ adapter: db.adapter, context: undefined, headers: new Headers(), now: new Date(1000) })
-                        )[0]!.version,
-                )
-                const rawNull = await settledDetailed(
-                    async () =>
-                        (
-                            await mods.context.createDocumentResolver(
-                                docs,
-                                docMap,
-                                false,
-                                () => null as never,
-                                undefined,
-                            )({ adapter: db.adapter, context: undefined, headers: new Headers(), now: new Date(1000) })
-                        )[0]!.version,
-                )
-                const rawNonObject = await runPayload('bad-raw')
-                const unknownRes = await runPayload({ unknownDoc: 'bad-entry', terms: { version: '2.0' } })
-                const maxVerRes = await runPayload({ terms: { version: 'v'.repeat(128) } })
-                const nullRevWithRevs = await runPayload({
-                    terms: { version: '2.0', revision: null, revisions: { en: 'r1' } },
-                })
-                const revWithNullRevs = await runPayload({ terms: { version: '2.0', revision: 'r1', revisions: null } })
-                const maxRevRes = await runPayload({ terms: { version: '2.0', revision: 'r'.repeat(512) } })
-                const enforceEqRes = await runPayload({
-                    terms: { version: '2.0', effectiveAt: new Date(2000), enforceAt: new Date(2000) },
-                })
-                const nullEffRes = await runPayload({
-                    terms: { version: '2.0', effectiveAt: null, enforceAt: new Date(1000) },
-                })
-                const effNullEnfRes = await runPayload({
-                    terms: { version: '2.0', effectiveAt: new Date(1000), enforceAt: null },
-                })
-
-                observe('boundary', {
-                    rawUndefined,
-                    rawNull,
-                    rawNonObject,
-                    unknownIgnoredAndTermsApplied:
-                        'returned' in unknownRes ? { returned: unknownRes.returned[0]!.version } : unknownRes,
-                    entryNonObject: await runPayload({ terms: 'bad-entry' }),
-                    versionNonString: await runPayload({ terms: { version: 123 } }),
-                    versionEmpty: await runPayload({ terms: { version: '' } }),
-                    versionMax128Ok:
-                        'returned' in maxVerRes ? { returned: maxVerRes.returned[0]!.version.length } : maxVerRes,
-                    versionTooLong129: await runPayload({ terms: { version: 'v'.repeat(129) } }),
-                    bothRevAndRevs: await runPayload({
-                        terms: { version: '2.0', revision: 'r1', revisions: { en: 'r1' } },
-                    }),
-                    nullRevWithRevsOk:
-                        'returned' in nullRevWithRevs
-                            ? {
-                                  returned: {
-                                      revision: nullRevWithRevs.returned[0]!.revision,
-                                      revisions: nullRevWithRevs.returned[0]!.revisions,
-                                  },
-                              }
-                            : nullRevWithRevs,
-                    revWithNullRevsOk:
-                        'returned' in revWithNullRevs
-                            ? {
-                                  returned: {
-                                      revision: revWithNullRevs.returned[0]!.revision,
-                                      revisions: revWithNullRevs.returned[0]!.revisions,
-                                  },
-                              }
-                            : revWithNullRevs,
-                    revisionNonString: await runPayload({ terms: { version: '2.0', revision: 123 } }),
-                    revisionEmpty: await runPayload({ terms: { version: '2.0', revision: '' } }),
-                    revisionMax512Ok:
-                        'returned' in maxRevRes
-                            ? { returned: maxRevRes.returned[0]!.revision?.length ?? -1 }
-                            : maxRevRes,
-                    revisionTooLong513: await runPayload({ terms: { version: '2.0', revision: 'r'.repeat(513) } }),
-                    revisionsBadMap: await runPayload({ terms: { version: '2.0', revisions: {} } }),
-                    effectiveAtInvalid: await runPayload({ terms: { version: '2.0', effectiveAt: 'bad-date' } }),
-                    enforceAtInvalid: await runPayload({ terms: { version: '2.0', enforceAt: 'bad-date' } }),
-                    enforceBeforeEffective: await runPayload({
+            if (h.op === 'raw-entry') {
+                const rawMap: Record<RawEntryCase, unknown> = {
+                    'raw-undef': undefined,
+                    'raw-null': null,
+                    'raw-non-obj': 'bad-raw',
+                    'unknown-plus-terms': { unknownDoc: 'bad-entry', terms: { version: '2.0' } },
+                    'entry-non-obj': { terms: 'bad-entry' },
+                    'ver-non-str': { terms: { version: 123 } },
+                    'ver-empty': { terms: { version: '' } },
+                    'ver-128-ok': { terms: { version: 'v'.repeat(128) } },
+                    'ver-129-fail': { terms: { version: 'v'.repeat(129) } },
+                    'both-rev-revs': { terms: { version: '2.0', revision: 'r1', revisions: { en: 'r1' } } },
+                    'null-rev-with-revs': { terms: { version: '2.0', revision: null, revisions: { en: 'r1' } } },
+                    'rev-with-null-revs': { terms: { version: '2.0', revision: 'r1', revisions: null } },
+                    'rev-non-str': { terms: { version: '2.0', revision: 123 } },
+                    'rev-empty': { terms: { version: '2.0', revision: '' } },
+                    'rev-512-ok': { terms: { version: '2.0', revision: 'r'.repeat(512) } },
+                    'rev-513-fail': { terms: { version: '2.0', revision: 'r'.repeat(513) } },
+                    'revs-bad-map': { terms: { version: '2.0', revisions: {} } },
+                    'eff-invalid': { terms: { version: '2.0', effectiveAt: 'bad-date' } },
+                    'enf-invalid': { terms: { version: '2.0', enforceAt: 'bad-date' } },
+                    'enf-before-eff': {
                         terms: { version: '2.0', effectiveAt: new Date(2000), enforceAt: new Date(1999) },
-                    }),
-                    enforceEqualEffectiveOk:
-                        'returned' in enforceEqRes
-                            ? {
-                                  returned: {
-                                      effectiveAtMs: enforceEqRes.returned[0]!.effectiveAt?.getTime() ?? null,
-                                      enforceAtMs: enforceEqRes.returned[0]!.enforceAt?.getTime() ?? null,
-                                  },
-                              }
-                            : enforceEqRes,
-                    nullEffectiveWithEnforceOk:
-                        'returned' in nullEffRes
-                            ? {
-                                  returned: {
-                                      effectiveAtMs: nullEffRes.returned[0]!.effectiveAt?.getTime() ?? null,
-                                      enforceAtMs: nullEffRes.returned[0]!.enforceAt?.getTime() ?? null,
-                                  },
-                              }
-                            : nullEffRes,
-                    effectiveWithNullEnforceOk:
-                        'returned' in effNullEnfRes
-                            ? {
-                                  returned: {
-                                      effectiveAtMs: effNullEnfRes.returned[0]!.effectiveAt?.getTime() ?? null,
-                                      enforceAtMs: effNullEnfRes.returned[0]!.enforceAt?.getTime() ?? null,
-                                  },
-                              }
-                            : effNullEnfRes,
-                    pathNonString: await runPayload({ terms: { version: '2.0', path: 123 } }),
-                    pathMissingSlash: await runPayload({ terms: { version: '2.0', path: 'no-leading-slash' } }),
-                    scopesNonArray: await runPayload({ terms: { version: '2.0', scopes: 'not-array' } }),
-                    scopesNonStringItem: await runPayload({ terms: { version: '2.0', scopes: [123] } }),
-                    scopesEmptyStringItem: await runPayload({ terms: { version: '2.0', scopes: [''] } }),
-                })
+                    },
+                    'enf-eq-eff': { terms: { version: '2.0', effectiveAt: new Date(2000), enforceAt: new Date(2000) } },
+                    'null-eff-with-enf': { terms: { version: '2.0', effectiveAt: null, enforceAt: new Date(1000) } },
+                    'eff-with-null-enf': { terms: { version: '2.0', effectiveAt: new Date(1000), enforceAt: null } },
+                    'path-non-str': { terms: { version: '2.0', path: 123 } },
+                    'path-no-slash': { terms: { version: '2.0', path: 'no-leading-slash' } },
+                    'scopes-non-arr': { terms: { version: '2.0', scopes: 'not-array' } },
+                    'scopes-non-str': { terms: { version: '2.0', scopes: [123] } },
+                    'scopes-empty-str': { terms: { version: '2.0', scopes: [''] } },
+                }
+                const payload = rawMap[h.rawCase]
+                const resolver = mods.context.createDocumentResolver(
+                    docs,
+                    docMap,
+                    false,
+                    () => payload as never,
+                    undefined,
+                )
+                const out = await settledDetailed(() =>
+                    resolver({ adapter: db.adapter, context: undefined, headers: new Headers(), now: new Date(1000) }),
+                )
+                if (!('returned' in out)) {
+                    observe('boundary', out)
+                    return
+                }
+                const first = out.returned[0]!
+                if (h.rawCase === 'ver-128-ok') {
+                    observe('boundary', { returned: { versionLen: first.version.length } })
+                    return
+                }
+                if (h.rawCase === 'rev-512-ok') {
+                    observe('boundary', { returned: { revisionLen: first.revision?.length ?? -1 } })
+                    return
+                }
+                if (h.rawCase === 'null-rev-with-revs' || h.rawCase === 'rev-with-null-revs') {
+                    observe('boundary', { returned: { revision: first.revision, revisions: first.revisions } })
+                    return
+                }
+                if (
+                    h.rawCase === 'enf-eq-eff' ||
+                    h.rawCase === 'null-eff-with-enf' ||
+                    h.rawCase === 'eff-with-null-enf'
+                ) {
+                    observe('boundary', {
+                        returned: {
+                            effectiveAtMs: first.effectiveAt?.getTime() ?? null,
+                            enforceAtMs: first.enforceAt?.getTime() ?? null,
+                        },
+                    })
+                    return
+                }
+                observe('boundary', { returned: first.version })
                 return
             }
 
-            if (h.scenario === 'upcoming-validation-and-clearing') {
-                const docs = [baseContextDoc()]
-                const docMap = new Map(docs.map((d) => [d.id, d]))
-                const db = createMemoryDb()
-                const runUpcoming = async (upcoming: unknown) => {
-                    const resolver = mods.context.createDocumentResolver(
-                        docs,
-                        docMap,
-                        false,
-                        () => ({ terms: { version: '2.0', upcoming } }) as never,
-                        undefined,
-                    )
-                    const out = await settledDetailed(() =>
-                        resolver({
-                            adapter: db.adapter,
-                            context: undefined,
-                            headers: new Headers(),
-                            now: new Date(1000),
-                        }),
-                    )
-                    if ('returned' in out) {
-                        const up = out.returned[0]!.upcoming
-                        return {
-                            returned:
-                                up === undefined
-                                    ? 'UNDEFINED'
-                                    : up === null
-                                      ? null
-                                      : {
-                                            version: up.version,
-                                            revision: up.revision,
-                                            revisions: up.revisions,
-                                            effectiveAtMs: up.effectiveAt.getTime(),
-                                            enforceAtMs: up.enforceAt.getTime(),
-                                        },
-                        }
-                    }
-                    return out
-                }
-
-                observe('boundary', {
-                    clearedNull: await runUpcoming(null),
-                    fullValid: await runUpcoming({
+            if (h.op === 'upcoming') {
+                const upMap: Record<UpcomingCase, unknown> = {
+                    'null-clear': null,
+                    'full-valid': {
                         version: '3.0',
                         revision: 'up-rev',
                         revisions: null,
                         effectiveAt: new Date(5000),
                         enforceAt: new Date(6000),
-                    }),
-                    defaultEnforceAndMapValid: await runUpcoming({
+                    },
+                    'default-enforce-map': {
                         version: '3.1',
                         revision: null,
                         revisions: { en: 'up-en' },
                         effectiveAt: new Date(5000),
-                    }),
-                    badNonObj: await runUpcoming(123),
-                    badNonPlainWithStringVersion: await runUpcoming(
-                        Object.assign(new Date(), { version: '3.0', effectiveAt: new Date(5000) }),
-                    ),
-                    badVersionArray: await runUpcoming({ version: ['3.0'], effectiveAt: new Date(5000) }),
-                    badVersionType: await runUpcoming({ version: 123, effectiveAt: new Date(5000) }),
-                    badVersionEmpty: await runUpcoming({ version: '', effectiveAt: new Date(5000) }),
-                    badEffectiveAt: await runUpcoming({ version: '3.0', effectiveAt: 'bad' }),
-                    badEnforceAt: await runUpcoming({ version: '3.0', effectiveAt: new Date(5000), enforceAt: 'bad' }),
-                    badRevisionType: await runUpcoming({ version: '3.0', effectiveAt: new Date(5000), revision: 123 }),
-                    badRevisionEmpty: await runUpcoming({ version: '3.0', effectiveAt: new Date(5000), revision: '' }),
-                    badRevisions: await runUpcoming({ version: '3.0', effectiveAt: new Date(5000), revisions: {} }),
+                    },
+                    'non-obj': 123,
+                    'non-plain-date': Object.assign(new Date(), { version: '3.0', effectiveAt: new Date(5000) }),
+                    'ver-array': { version: ['3.0'], effectiveAt: new Date(5000) },
+                    'ver-num': { version: 123, effectiveAt: new Date(5000) },
+                    'ver-empty': { version: '', effectiveAt: new Date(5000) },
+                    'bad-eff': { version: '3.0', effectiveAt: 'bad' },
+                    'bad-enf': { version: '3.0', effectiveAt: new Date(5000), enforceAt: 'bad' },
+                    'rev-num': { version: '3.0', effectiveAt: new Date(5000), revision: 123 },
+                    'rev-empty': { version: '3.0', effectiveAt: new Date(5000), revision: '' },
+                    'empty-revs': { version: '3.0', effectiveAt: new Date(5000), revisions: {} },
+                }
+                const upPayload = upMap[h.upCase]
+                const resolver = mods.context.createDocumentResolver(
+                    docs,
+                    docMap,
+                    false,
+                    () => ({ terms: { version: '2.0', upcoming: upPayload } }) as never,
+                    undefined,
+                )
+                const out = await settledDetailed(() =>
+                    resolver({ adapter: db.adapter, context: undefined, headers: new Headers(), now: new Date(1000) }),
+                )
+                if (!('returned' in out)) {
+                    observe('boundary', out)
+                    return
+                }
+                const up = out.returned[0]!.upcoming
+                observe('boundary', {
+                    returned:
+                        up === undefined
+                            ? 'UNDEFINED'
+                            : up === null
+                              ? null
+                              : {
+                                    version: up.version,
+                                    revision: up.revision,
+                                    revisions: up.revisions,
+                                    effectiveAtMs: up.effectiveAt.getTime(),
+                                    enforceAtMs: up.enforceAt.getTime(),
+                                },
                 })
                 return
             }
 
-            // scenario === 'override-merging-db-and-when'
             const richDocs = [
                 baseContextDoc({
                     revision: 'base-r',
@@ -3348,17 +3590,70 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
             ]
             const richMap = new Map(richDocs.map((d) => [d.id, d]))
             const dbEmpty = createMemoryDb()
-            const runRichOverride = async (
-                override: Record<string, unknown>,
-                docOverride?: Partial<NormalizedConsentDocument<unknown>>,
-            ) => {
-                const docs = docOverride ? [baseContextDoc(docOverride)] : richDocs
-                const map = new Map(docs.map((d) => [d.id, d]))
+
+            if (h.op === 'override-merge') {
+                const specs: Record<
+                    MergeOverrideVariant,
+                    { override: Record<string, unknown>; docOverride?: Partial<NormalizedConsentDocument<unknown>> }
+                > = {
+                    'minimal-override': { override: { version: '1.5' } },
+                    'clear-nulls': {
+                        override: {
+                            version: '1.6',
+                            revision: null,
+                            revisions: null,
+                            effectiveAt: null,
+                            enforceAt: null,
+                            path: null,
+                            upcoming: null,
+                        },
+                    },
+                    'switch-rev-to-revs': { override: { version: '1.7', revisions: { en: 'new-en' } } },
+                    'switch-revs-to-rev': {
+                        override: { version: '1.7', revision: 'new-r' },
+                        docOverride: { revisions: { en: 'base-en' }, revision: null },
+                    },
+                    'eff-only': { override: { version: '1.8', effectiveAt: new Date(3000) } },
+                    'eff-and-enf': {
+                        override: { version: '1.8', effectiveAt: new Date(3000), enforceAt: new Date(4000) },
+                    },
+                    'req-false-auto-rev': { override: { version: '1.9', required: false } },
+                    'req-false-explicit-rev': { override: { version: '1.9', required: false, revocable: false } },
+                    'rev-only': { override: { version: '1.9', revocable: true } },
+                    'scopes-path': { override: { version: '1.9', path: '/override', scopes: ['s1', 's2'] } },
+                    'enf-before-base-eff': {
+                        override: { version: '2.0', enforceAt: new Date(4999) },
+                        docOverride: { effectiveAt: new Date(5000), enforceAt: null },
+                    },
+                    'enf-eq-base-eff': {
+                        override: { version: '2.0', enforceAt: new Date(5000) },
+                        docOverride: { effectiveAt: new Date(5000), enforceAt: null },
+                    },
+                    'preserve-base-revs': {
+                        override: { version: '1.5' },
+                        docOverride: { revisions: { en: 'base-en' }, revision: null },
+                    },
+                    'null-revs-keeps-rev': { override: { version: '1.6', revisions: null } },
+                }
+                const spec = specs[h.variant]
+                const targetDocs = spec.docOverride
+                    ? [
+                          baseContextDoc({
+                              revision: 'base-r',
+                              effectiveAt: new Date(1000),
+                              enforceAt: new Date(2000),
+                              path: '/base',
+                              scopes: ['base'],
+                              ...spec.docOverride,
+                          }),
+                      ]
+                    : richDocs
+                const targetMap = new Map(targetDocs.map((d) => [d.id, d]))
                 const resolver = mods.context.createDocumentResolver(
-                    docs,
-                    map,
+                    targetDocs,
+                    targetMap,
                     false,
-                    () => ({ terms: override }) as never,
+                    () => ({ terms: spec.override }) as never,
                     undefined,
                 )
                 const out = await settledDetailed(() =>
@@ -3369,65 +3664,37 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                         now: new Date(1000),
                     }),
                 )
-                if ('returned' in out) {
-                    return { returned: serializeEvaluatedDoc(out.returned[0]!) }
-                }
-                return out
+                observe('boundary', 'returned' in out ? { returned: serializeEvaluatedDoc(out.returned[0]!) } : out)
+                return
             }
 
-            const preserveBaseOnMinimalOverride = await runRichOverride({ version: '1.5' })
-            const explicitNullClears = await runRichOverride({
-                version: '1.6',
-                revision: null,
-                revisions: null,
-                effectiveAt: null,
-                enforceAt: null,
-                path: null,
-                upcoming: null,
-            })
-            const sw1 = await runRichOverride({ version: '1.7', revisions: { en: 'new-en' } })
-            const sw2 = await runRichOverride(
-                { version: '1.7', revision: 'new-r' },
-                { revisions: { en: 'base-en' }, revision: null },
-            )
-            const effOnly = await runRichOverride({ version: '1.8', effectiveAt: new Date(3000) })
-            const effAndEnf = await runRichOverride({
-                version: '1.8',
-                effectiveAt: new Date(3000),
-                enforceAt: new Date(4000),
-            })
-            const reqFalseAutoRev = await runRichOverride({ version: '1.9', required: false })
-            const reqFalseExplicit = await runRichOverride({ version: '1.9', required: false, revocable: false })
-            const revOnly = await runRichOverride({ version: '1.9', revocable: true })
-            const scopesPath = await runRichOverride({ version: '1.9', path: '/override', scopes: ['s1', 's2'] })
-            const mergedEnforceBeforeBaseEffective = await runRichOverride(
-                { version: '2.0', enforceAt: new Date(4999) },
-                { effectiveAt: new Date(5000), enforceAt: null },
-            )
-            const mergedEqBase = await runRichOverride(
-                { version: '2.0', enforceAt: new Date(5000) },
-                { effectiveAt: new Date(5000), enforceAt: null },
-            )
-
-            const runWhenError = (whenFn: () => never) => {
-                const docs = [baseContextDoc({ when: whenFn })]
-                const map = new Map(docs.map((d) => [d.id, d]))
-                const resolver = mods.context.createDocumentResolver(docs, map, false, undefined, undefined)
-                return settledDetailed(() =>
-                    resolver({
-                        adapter: dbEmpty.adapter,
-                        context: undefined,
-                        headers: new Headers(),
-                        now: new Date(1000),
+            // op === 'db-and-when'
+            if (h.mode === 'when-api-err' || h.mode === 'when-generic-err') {
+                const errDocs = [
+                    baseContextDoc({
+                        when: () => {
+                            if (h.mode === 'when-api-err') {
+                                throw new APIError('FORBIDDEN', { code: 'WHEN_FORBIDDEN', message: 'blocked in when' })
+                            }
+                            throw new Error('when boom')
+                        },
                     }),
+                ]
+                const errMap = new Map(errDocs.map((d) => [d.id, d]))
+                const resolver = mods.context.createDocumentResolver(errDocs, errMap, false, undefined, undefined)
+                observe(
+                    'boundary',
+                    await settledDetailed(() =>
+                        resolver({
+                            adapter: dbEmpty.adapter,
+                            context: undefined,
+                            headers: new Headers(),
+                            now: new Date(1000),
+                        }),
+                    ),
                 )
+                return
             }
-            const whenApiErrorPassthrough = await runWhenError(() => {
-                throw new APIError('FORBIDDEN', { code: 'WHEN_FORBIDDEN', message: 'blocked in when' })
-            })
-            const whenGenericError = await runWhenError(() => {
-                throw new Error('when boom')
-            })
 
             const dbWithActive = createMemoryDb()
             await dbWithActive.adapter.create({
@@ -3456,171 +3723,84 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
                     createdAt: new Date(200),
                 },
             })
-            const dbActiveResolver = mods.context.createDocumentResolver(richDocs, richMap, true, undefined, undefined)
-            const dbActiveEval = await dbActiveResolver({
-                adapter: dbWithActive.adapter,
-                context: undefined,
-                headers: new Headers(),
-                now: new Date(1000),
-            })
 
-            const dbFutureOnly = createMemoryDb()
-            await dbFutureOnly.adapter.create({
-                model: 'consentRelease',
-                data: {
-                    id: 'rel-only-fut',
-                    document: 'terms',
-                    version: 'db-future-1.0',
-                    revision: 'fut-r1',
-                    revisions: null,
-                    effectiveAt: new Date(9000),
-                    enforceAt: new Date(9500),
-                    createdAt: new Date(200),
-                },
-            })
-            const nullVerDocs = [baseContextDoc({ version: null })]
-            const nullVerMap = new Map(nullVerDocs.map((d) => [d.id, d]))
-            const dbFutureResolver = mods.context.createDocumentResolver(
-                nullVerDocs,
-                nullVerMap,
-                true,
-                undefined,
-                undefined,
-            )
-            const dbFutureEval = await dbFutureResolver({
-                adapter: dbFutureOnly.adapter,
-                context: undefined,
-                headers: new Headers(),
-                now: new Date(1000),
-            })
-
-            const preserveRevsRes = await runRichOverride(
-                { version: '1.5' },
-                { revisions: { en: 'base-en' }, revision: null },
-            )
-            const nullRevsPreservesRevRes = await runRichOverride({ version: '1.6', revisions: null })
-            const dbPlusOverrideResolver = mods.context.createDocumentResolver(
+            if (h.mode === 'db-active-fut') {
+                const resolver = mods.context.createDocumentResolver(richDocs, richMap, true, undefined, undefined)
+                const out = await settledDetailed(() =>
+                    resolver({
+                        adapter: dbWithActive.adapter,
+                        context: undefined,
+                        headers: new Headers(),
+                        now: new Date(1000),
+                    }),
+                )
+                observe('boundary', 'returned' in out ? { returned: serializeEvaluatedDoc(out.returned[0]!) } : out)
+                return
+            }
+            if (h.mode === 'db-fut-only' || h.mode === 'unconfigured-503') {
+                const dbTarget = createMemoryDb()
+                if (h.mode === 'db-fut-only') {
+                    await dbTarget.adapter.create({
+                        model: 'consentRelease',
+                        data: {
+                            id: 'rel-only-fut',
+                            document: 'terms',
+                            version: 'db-future-1.0',
+                            revision: 'fut-r1',
+                            revisions: null,
+                            effectiveAt: new Date(9000),
+                            enforceAt: new Date(9500),
+                            createdAt: new Date(200),
+                        },
+                    })
+                }
+                const nullVerDocs = [baseContextDoc({ version: null })]
+                const nullVerMap = new Map(nullVerDocs.map((d) => [d.id, d]))
+                const resolver = mods.context.createDocumentResolver(
+                    nullVerDocs,
+                    nullVerMap,
+                    true,
+                    undefined,
+                    undefined,
+                )
+                const out = await settledDetailed(() =>
+                    resolver({
+                        adapter: dbTarget.adapter,
+                        context: undefined,
+                        headers: new Headers(),
+                        now: new Date(1000),
+                    }),
+                )
+                observe('boundary', 'returned' in out ? { returned: serializeEvaluatedDoc(out.returned[0]!) } : out)
+                return
+            }
+            const clearUp = h.mode === 'db-clear-upcoming'
+            const resolver = mods.context.createDocumentResolver(
                 richDocs,
                 richMap,
                 true,
-                () => ({ terms: { version: 'ovr-1.0' } }),
+                () => ({ terms: clearUp ? { version: 'ovr-clear', upcoming: null } : { version: 'ovr-1.0' } }),
                 undefined,
             )
-            const dbPlusOverrideEval = await dbPlusOverrideResolver({
-                adapter: dbWithActive.adapter,
-                context: undefined,
-                headers: new Headers(),
-                now: new Date(1000),
-            })
-            const dbClearUpcomingResolver = mods.context.createDocumentResolver(
-                richDocs,
-                richMap,
-                true,
-                () => ({ terms: { version: 'ovr-clear', upcoming: null } }),
-                undefined,
-            )
-            const dbClearUpcomingEval = await dbClearUpcomingResolver({
-                adapter: dbWithActive.adapter,
-                context: undefined,
-                headers: new Headers(),
-                now: new Date(1000),
-            })
-
-            const unconfiguredResolver = mods.context.createDocumentResolver(
-                nullVerDocs,
-                nullVerMap,
-                true,
-                undefined,
-                undefined,
-            )
-            const unconfiguredPolicyError = await settledDetailed(() =>
-                unconfiguredResolver({
-                    adapter: dbEmpty.adapter,
+            const out = await settledDetailed(() =>
+                resolver({
+                    adapter: dbWithActive.adapter,
                     context: undefined,
                     headers: new Headers(),
                     now: new Date(1000),
                 }),
             )
-
-            observe('boundary', {
-                preserveBaseOnMinimalOverride,
-                explicitNullClears,
-                switchRevisionToRevsClearsRev:
-                    'returned' in sw1 ? { revision: sw1.returned.revision, revisions: sw1.returned.revisions } : sw1,
-                switchRevsToRevisionClearsRevs:
-                    'returned' in sw2 ? { revision: sw2.returned.revision, revisions: sw2.returned.revisions } : sw2,
-                effectiveOverrideSetsEnforce:
-                    'returned' in effOnly
-                        ? { effectiveAtMs: effOnly.returned.effectiveAtMs, enforceAtMs: effOnly.returned.enforceAtMs }
-                        : effOnly,
-                effectiveAndEnforceOverride:
-                    'returned' in effAndEnf
-                        ? {
-                              effectiveAtMs: effAndEnf.returned.effectiveAtMs,
-                              enforceAtMs: effAndEnf.returned.enforceAtMs,
-                          }
-                        : effAndEnf,
-                requiredFalseFlipsRevocable:
-                    'returned' in reqFalseAutoRev
-                        ? { required: reqFalseAutoRev.returned.required, revocable: reqFalseAutoRev.returned.revocable }
-                        : reqFalseAutoRev,
-                requiredFalseExplicitRevocable:
-                    'returned' in reqFalseExplicit
-                        ? {
-                              required: reqFalseExplicit.returned.required,
-                              revocable: reqFalseExplicit.returned.revocable,
-                          }
-                        : reqFalseExplicit,
-                revocableOnlyOverride:
-                    'returned' in revOnly
-                        ? { required: revOnly.returned.required, revocable: revOnly.returned.revocable }
-                        : revOnly,
-                scopesPathOverride:
-                    'returned' in scopesPath
-                        ? { path: scopesPath.returned.path, scopes: scopesPath.returned.scopes }
-                        : scopesPath,
-                mergedEnforceBeforeBaseEffective,
-                mergedEnforceEqualsBaseEffectiveOk:
-                    'returned' in mergedEqBase
-                        ? {
-                              returned: {
-                                  effectiveAtMs: mergedEqBase.returned.effectiveAtMs,
-                                  enforceAtMs: mergedEqBase.returned.enforceAtMs,
-                              },
-                          }
-                        : mergedEqBase,
-                whenApiErrorPassthrough,
-                whenGenericError,
-                dbActiveReleaseApplied: serializeEvaluatedDoc(dbActiveEval[0]!),
-                dbUpcomingOnlyWhenNoInitialVersion: serializeEvaluatedDoc(dbFutureEval[0]!),
-                preserveBaseRevsOnMinimalOverride:
-                    'returned' in preserveRevsRes
-                        ? {
-                              returned: {
-                                  revision: preserveRevsRes.returned.revision,
-                                  revisions: preserveRevsRes.returned.revisions,
-                              },
-                          }
-                        : preserveRevsRes,
-                nullRevisionsOnlyPreservesRevision:
-                    'returned' in nullRevsPreservesRevRes
-                        ? {
-                              returned: {
-                                  revision: nullRevsPreservesRevRes.returned.revision,
-                                  revisions: nullRevsPreservesRevRes.returned.revisions,
-                              },
-                          }
-                        : nullRevsPreservesRevRes,
-                dbUpcomingPreservedWithOverride: {
-                    version: dbPlusOverrideEval[0]!.version,
-                    upcoming: serializeEvaluatedDoc(dbPlusOverrideEval[0]!).upcoming,
-                },
-                dbUpcomingClearedByNullOverride: {
-                    version: dbClearUpcomingEval[0]!.version,
-                    upcoming: serializeEvaluatedDoc(dbClearUpcomingEval[0]!).upcoming,
-                },
-                unconfiguredPolicyError,
-            })
+            observe(
+                'boundary',
+                'returned' in out
+                    ? {
+                          returned: {
+                              version: out.returned[0]!.version,
+                              upcoming: serializeEvaluatedDoc(out.returned[0]!).upcoming,
+                          },
+                      }
+                    : out,
+            )
         } catch (error) {
             observe('boundary', { unexpectedError: errorClass(error) })
         }
@@ -3630,19 +3810,15 @@ oracleProperty<ContextBoundaryHistory, readonly Entry[]>({
         {
             name: 'singleflight invokes resolveFn twice concurrently',
             law: 'context/validation-merging-and-singleflight',
-            history: { constructed: 'ttl-zero-and-singleflight-clone' },
+            history: { constructed: 'singleflight-clone' },
             corrupt: (trace) =>
                 replaceAt(trace, 'boundary', (v) => ({ ...(v as Record<string, unknown>), sfLoaderCalls: 2 })),
         },
         {
             name: 'unconfigured policy falls back silently instead of 503',
             law: 'context/validation-merging-and-singleflight',
-            history: { constructed: 'override-merging-db-and-when' },
-            corrupt: (trace) =>
-                replaceAt(trace, 'boundary', (v) => ({
-                    ...(v as Record<string, unknown>),
-                    unconfiguredPolicyError: { returned: 'fallback' },
-                })),
+            history: { constructed: 'unconfigured-503' },
+            corrupt: (trace) => replaceAt(trace, 'boundary', () => ({ returned: 'fallback' })),
         },
     ],
 })

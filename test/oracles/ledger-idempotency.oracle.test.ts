@@ -1812,20 +1812,106 @@ oracleProperty<LedgerHistory, readonly Entry[]>({
     ],
 })
 
+type LimitsHooksKind =
+    | 'default-batch-50'
+    | 'custom-batch-2-and-null-session'
+    | 'empty-sub-hooks'
+    | 'max-bytes-65500'
+    | 'transfer-limits'
+type ActorLegacyKind = 'explicit-ctx-and-direct' | 'implicit-ctx-and-forward' | 'legacy-cutoffs-and-errors'
+type UpgradeRevisionKind =
+    | 'legacy-accept-flow'
+    | 'stale-upgrade-and-monotonic'
+    | 'revoke-fallbacks-and-variant'
+    | 'resolve-revision-direct'
+type AssertListKind = 'assert-scopes-grace' | 'list-pages-filters'
+type TransferEdgeKind = 'fast-paths' | 'partial-dedupe'
+type LoadRowsKind = 'two-pages-501' | 'tail-empty' | 'stuck-cursor' | 'cap-200' | 'utf8-tiebreak'
+
+type ServiceBoundaryHistory =
+    | { readonly op: 'limits-hooks'; readonly kind: LimitsHooksKind }
+    | { readonly op: 'actor-legacy'; readonly kind: ActorLegacyKind }
+    | { readonly op: 'upgrade-revision'; readonly kind: UpgradeRevisionKind }
+    | { readonly op: 'assert-list'; readonly kind: AssertListKind }
+    | { readonly op: 'transfer-edges'; readonly kind: TransferEdgeKind }
+    | { readonly op: 'load-rows'; readonly kind: LoadRowsKind }
+
 const SERVICE_BOUNDARY_STATES = [
-    'limits-hooks-and-null-session',
-    'resolve-actor-and-legacy-date',
-    'legacy-upgrade-revision-and-monotonic',
-    'assert-scopes-and-list-edges',
-    'transfer-edges-and-partial-fields',
-    'load-rows-pagination-and-tiebreak',
+    'limits-hooks-boundary',
+    'actor-legacy-resolved',
+    'upgrade-revision-checked',
+    'assert-list-checked',
+    'transfer-edges-checked',
+    'load-rows-tiebreak',
 ] as const
 
-type ServiceBoundaryCase = (typeof SERVICE_BOUNDARY_STATES)[number]
+type ServiceBoundaryState = (typeof SERVICE_BOUNDARY_STATES)[number]
 
-interface ServiceBoundaryHistory {
-    readonly testCase: ServiceBoundaryCase
-}
+const serviceBoundaryArb: fc.Arbitrary<ServiceBoundaryHistory> = weighted(
+    [
+        3,
+        fc.record({
+            op: fc.constant('limits-hooks' as const),
+            kind: fc.constantFrom<LimitsHooksKind>(
+                'default-batch-50',
+                'custom-batch-2-and-null-session',
+                'empty-sub-hooks',
+                'max-bytes-65500',
+                'transfer-limits',
+            ),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('actor-legacy' as const),
+            kind: fc.constantFrom<ActorLegacyKind>(
+                'explicit-ctx-and-direct',
+                'implicit-ctx-and-forward',
+                'legacy-cutoffs-and-errors',
+            ),
+        }),
+    ],
+    [
+        4,
+        fc.record({
+            op: fc.constant('upgrade-revision' as const),
+            kind: fc.constantFrom<UpgradeRevisionKind>(
+                'legacy-accept-flow',
+                'stale-upgrade-and-monotonic',
+                'revoke-fallbacks-and-variant',
+                'resolve-revision-direct',
+            ),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('assert-list' as const),
+            kind: fc.constantFrom<AssertListKind>('assert-scopes-grace', 'list-pages-filters'),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('transfer-edges' as const),
+            kind: fc.constantFrom<TransferEdgeKind>('fast-paths', 'partial-dedupe'),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('load-rows' as const),
+            kind: fc.constantFrom<LoadRowsKind>(
+                'two-pages-501',
+                'tail-empty',
+                'stuck-cursor',
+                'cap-200',
+                'utf8-tiebreak',
+            ),
+        }),
+    ],
+)
 
 function invalidVariantError(docId: string): DetailedOutcome {
     return {
@@ -1845,512 +1931,474 @@ function unknownDocError(docId: string): DetailedOutcome {
     }
 }
 
-function modelServiceBoundary(h: ServiceBoundaryHistory): readonly Entry[] {
-    switch (h.testCase) {
-        case 'limits-hooks-and-null-session':
-            return [
-                ['accept50', { returned: { changed: true, count: 50 } }],
-                [
-                    'accept51',
-                    {
-                        threw: 'APIError',
-                        statusCode: 400,
-                        code: 'CONSENT_INVALID_BATCH',
-                        message: 'Consent batch must contain between 1 and 50 documents',
+function modelLimitsHooks(kind: LimitsHooksKind): readonly Entry[] {
+    if (kind === 'default-batch-50') {
+        return [
+            ['accept50', { returned: { changed: true, count: 50 } }],
+            [
+                'accept51',
+                {
+                    threw: 'APIError',
+                    statusCode: 400,
+                    code: 'CONSENT_INVALID_BATCH',
+                    message: 'Consent batch must contain between 1 and 50 documents',
+                },
+            ],
+        ]
+    }
+    if (kind === 'custom-batch-2-and-null-session') {
+        const batch2Err: DetailedOutcome = {
+            threw: 'APIError',
+            statusCode: 400,
+            code: 'CONSENT_INVALID_BATCH',
+            message: 'Consent batch must contain between 1 and 2 documents',
+        }
+        return [
+            ['nullSessionEmptyAccept', batch2Err],
+            ['nonArrayAccept', batch2Err],
+            ['overBatch3', batch2Err],
+            ['exactBatch2', { returned: { changed: true, count: 2, hooks: { status: 'skipped', failed: [] } } }],
+            ['nullSessionEmptyRevoke', batch2Err],
+        ]
+    }
+    if (kind === 'empty-sub-hooks') {
+        return [
+            [
+                'emptySubHooks',
+                {
+                    returned: {
+                        acceptHooks: { status: 'skipped', failed: [] },
+                        revokeHooks: { status: 'skipped', failed: [] },
+                        transferHooks: { status: 'skipped', failed: [] },
                     },
-                ],
-                ['maxBytes65500Ok', { returned: { changed: true, payloadLen: 65500 } }],
-                [
-                    'maxBytes66000Fail',
-                    {
-                        threw: 'APIError',
-                        statusCode: 400,
-                        code: 'CONSENT_INVALID_FIELDS',
-                        message: 'Consent fields payload is not serializable or exceeds size limit',
-                    },
-                ],
-                [
-                    'nullSessionEmptyAccept',
-                    {
-                        threw: 'APIError',
-                        statusCode: 400,
-                        code: 'CONSENT_INVALID_BATCH',
-                        message: 'Consent batch must contain between 1 and 2 documents',
-                    },
-                ],
-                [
-                    'nonArrayAccept',
-                    {
-                        threw: 'APIError',
-                        statusCode: 400,
-                        code: 'CONSENT_INVALID_BATCH',
-                        message: 'Consent batch must contain between 1 and 2 documents',
-                    },
-                ],
-                [
-                    'overBatch3',
-                    {
-                        threw: 'APIError',
-                        statusCode: 400,
-                        code: 'CONSENT_INVALID_BATCH',
-                        message: 'Consent batch must contain between 1 and 2 documents',
-                    },
-                ],
-                [
-                    'exactBatch2',
-                    {
-                        returned: {
-                            changed: true,
-                            count: 2,
-                            hooks: { status: 'skipped', failed: [] },
-                        },
-                    },
-                ],
-                [
-                    'emptySubHooks',
-                    {
-                        returned: {
-                            acceptHooks: { status: 'skipped', failed: [] },
-                            revokeHooks: { status: 'skipped', failed: [] },
-                            transferHooks: { status: 'skipped', failed: [] },
-                        },
-                    },
-                ],
-                [
-                    'overMaxBytes80',
-                    {
-                        threw: 'APIError',
-                        statusCode: 400,
-                        code: 'CONSENT_INVALID_FIELDS',
-                        message: 'Consent fields payload is not serializable or exceeds size limit',
-                    },
-                ],
-                [
-                    'nullSessionEmptyRevoke',
-                    {
-                        threw: 'APIError',
-                        statusCode: 400,
-                        code: 'CONSENT_INVALID_BATCH',
-                        message: 'Consent batch must contain between 1 and 2 documents',
-                    },
-                ],
-                [
-                    'transferNoHooks',
-                    {
-                        returned: {
-                            transferred: 51,
-                            hooks: { status: 'skipped', failed: [] },
-                        },
-                    },
-                ],
-                [
-                    'transferEmptyHooks',
-                    {
-                        returned: {
-                            transferred: 2,
-                            hooks: { status: 'skipped', failed: [] },
-                        },
-                    },
-                ],
-            ]
+                },
+            ],
+        ]
+    }
+    if (kind === 'max-bytes-65500') {
+        const fieldsTooLarge: DetailedOutcome = {
+            threw: 'APIError',
+            statusCode: 400,
+            code: 'CONSENT_INVALID_FIELDS',
+            message: 'Consent fields payload is not serializable or exceeds size limit',
+        }
+        return [
+            ['maxBytes65500Ok', { returned: { changed: true, payloadLen: 65500 } }],
+            ['maxBytes66000Fail', fieldsTooLarge],
+            ['overMaxBytes80', fieldsTooLarge],
+        ]
+    }
+    return [
+        ['transferNoHooks', { returned: { transferred: 51, hooks: { status: 'skipped', failed: [] } } }],
+        ['transferEmptyHooks', { returned: { transferred: 2, hooks: { status: 'skipped', failed: [] } } }],
+    ]
+}
 
-        case 'resolve-actor-and-legacy-date':
-            return [
-                ['directResolve', { returned: [{ id: 'terms', version: 'v1', applicable: true }] }],
-                [
-                    'explicitCtxNullUser',
-                    {
-                        returned: {
-                            contextCalls: 0,
-                            findManyCalls: 0,
-                            legacyCalls: 0,
+function modelActorLegacy(kind: ActorLegacyKind): readonly Entry[] {
+    if (kind === 'explicit-ctx-and-direct') {
+        return [
+            ['directResolve', { returned: [{ id: 'terms', version: 'v1', applicable: true }] }],
+            [
+                'explicitCtxNullUser',
+                {
+                    returned: {
+                        contextCalls: 0,
+                        findManyCalls: 0,
+                        legacyCalls: 0,
+                        context: { region: 'EU' },
+                        applicable: true,
+                        accepted: false,
+                    },
+                },
+            ],
+            ['noLegacyStrictNull', { returned: { legacyAtStrictNull: true } }],
+        ]
+    }
+    if (kind === 'implicit-ctx-and-forward') {
+        return [
+            [
+                'implicitCtxAndLegacyForward',
+                {
+                    returned: {
+                        contextCall: { userId: 'u_leg', sessionId: 'sess_1', xCtx: 'yes' },
+                        legacyCall: {
+                            userId: 'u_leg',
+                            userIdFromUser: 'u_leg',
+                            sessionId: 'sess_1',
                             context: { region: 'EU' },
-                            applicable: true,
-                            accepted: false,
+                            xCtx: 'yes',
                         },
+                        applicable: true,
+                        accepted: true,
+                        legacyAccepted: true,
+                        acceptedAtMs: 2000,
+                        legacyAtMs: 2000,
                     },
-                ],
-                [
-                    'implicitCtxAndLegacyForward',
-                    {
-                        returned: {
-                            contextCall: { userId: 'u_leg', sessionId: 'sess_1', xCtx: 'yes' },
-                            legacyCall: {
-                                userId: 'u_leg',
-                                userIdFromUser: 'u_leg',
-                                sessionId: 'sess_1',
-                                context: { region: 'EU' },
-                                xCtx: 'yes',
-                            },
-                            applicable: true,
-                            accepted: true,
-                            legacyAccepted: true,
-                            acceptedAtMs: 2000,
-                            legacyAtMs: 2000,
-                        },
+                },
+            ],
+            [
+                'forwardThroughAcceptAndRevoke',
+                {
+                    returned: {
+                        acceptedVersion: 'v2',
+                        revokedCount: 1,
+                        ctxArgs: [
+                            { userId: 'alice', sessionId: 'sess_1', xFwd: 'acc-1' },
+                            { userId: 'alice', sessionId: 'sess_1', xFwd: 'rev-1' },
+                        ],
+                        resolveHeaders: ['acc-1', 'rev-1'],
                     },
-                ],
-                ['noLegacyStrictNull', { returned: { legacyAtStrictNull: true } }],
-                [
-                    'forwardThroughAcceptAndRevoke',
-                    {
-                        returned: {
-                            acceptedVersion: 'v2',
-                            revokedCount: 1,
-                            ctxArgs: [
-                                { userId: 'alice', sessionId: 'sess_1', xFwd: 'acc-1' },
-                                { userId: 'alice', sessionId: 'sess_1', xFwd: 'rev-1' },
-                            ],
-                            resolveHeaders: ['acc-1', 'rev-1'],
-                        },
+                },
+            ],
+        ]
+    }
+    return [
+        [
+            'legacyCases',
+            {
+                returned: {
+                    staticEqual: { legacyAccepted: true, accepted: true, acceptedAtMs: 2000 },
+                    staticBefore: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
+                    staticInvalid: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
+                    fnNull: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
+                    fnUndefined: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
+                    fnNonDate: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
+                    fnInvalidDate: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
+                    fnApiError: {
+                        threw: 'APIError',
+                        statusCode: 403,
+                        code: 'LEGACY_DENIED',
+                        message: 'Legacy blocked',
                     },
-                ],
-                [
-                    'legacyCases',
-                    {
-                        returned: {
-                            staticEqual: { legacyAccepted: true, accepted: true, acceptedAtMs: 2000 },
-                            staticBefore: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
-                            staticInvalid: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
-                            fnNull: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
-                            fnUndefined: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
-                            fnNonDate: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
-                            fnInvalidDate: { legacyAccepted: false, accepted: false, acceptedAtMs: null },
-                            fnApiError: {
-                                threw: 'APIError',
-                                statusCode: 403,
-                                code: 'LEGACY_DENIED',
-                                message: 'Legacy blocked',
-                            },
-                            fnGenericError: {
-                                threw: 'APIError',
-                                statusCode: 503,
-                                code: 'CONSENT_CONTEXT_UNAVAILABLE',
-                                message: 'Failed to resolve legacy consent timestamp',
-                            },
-                        },
+                    fnGenericError: {
+                        threw: 'APIError',
+                        statusCode: 503,
+                        code: 'CONSENT_CONTEXT_UNAVAILABLE',
+                        message: 'Failed to resolve legacy consent timestamp',
                     },
-                ],
-            ]
+                },
+            },
+        ],
+    ]
+}
 
-        case 'legacy-upgrade-revision-and-monotonic':
-            return [
-                [
-                    'legacyBeforeAccept',
-                    {
-                        returned: {
-                            legacyAccepted: true,
-                            accepted: true,
-                            acceptedVersion: 'v1',
-                            acceptedAtMs: 2000,
-                            acceptedRevision: null,
-                        },
+function modelUpgradeRevision(kind: UpgradeRevisionKind): readonly Entry[] {
+    if (kind === 'legacy-accept-flow') {
+        return [
+            [
+                'legacyBeforeAccept',
+                {
+                    returned: {
+                        legacyAccepted: true,
+                        accepted: true,
+                        acceptedVersion: 'v1',
+                        acceptedAtMs: 2000,
+                        acceptedRevision: null,
                     },
-                ],
-                [
-                    'acceptOnLegacy',
-                    {
-                        returned: {
-                            changed: true,
-                            appended: 1,
-                            legacyAccepted: false,
-                            acceptedAtMs: 3000,
-                            acceptedRevision: 'r1',
-                            siblingLegacyAccepted: true,
-                        },
+                },
+            ],
+            [
+                'acceptOnLegacy',
+                {
+                    returned: {
+                        changed: true,
+                        appended: 1,
+                        legacyAccepted: false,
+                        acceptedAtMs: 3000,
+                        acceptedRevision: 'r1',
+                        siblingLegacyAccepted: true,
                     },
-                ],
-                ['repeatAfterLegacyAccept', { returned: { changed: false, appended: 0 } }],
-                [
-                    'beforeUpgradeStatus',
-                    {
-                        returned: {
-                            accepted: false,
-                            acceptedVersion: 'v1',
-                            acceptedRevision: 'rev-old',
-                            acceptedAtMs: 5000,
-                            variant: 'en',
-                        },
+                },
+            ],
+            ['repeatAfterLegacyAccept', { returned: { changed: false, appended: 0 } }],
+        ]
+    }
+    if (kind === 'stale-upgrade-and-monotonic') {
+        return [
+            [
+                'beforeUpgradeStatus',
+                {
+                    returned: {
+                        accepted: false,
+                        acceptedVersion: 'v1',
+                        acceptedRevision: 'rev-old',
+                        acceptedAtMs: 5000,
+                        variant: 'en',
                     },
-                ],
-                [
-                    'revokeBadVer',
-                    {
+                },
+            ],
+            [
+                'revokeBadVer',
+                {
+                    threw: 'APIError',
+                    statusCode: 409,
+                    code: 'CONSENT_VERSION_MISMATCH',
+                    message: 'Version mismatch when revoking document "marketing"',
+                },
+            ],
+            ['revokeOldVer', { returned: { changed: false, appended: 0 } }],
+            ['revokeNewVer', { returned: { changed: false, appended: 0 } }],
+            ['acceptOlderNow', { returned: { changed: true, createdAtMs: 5001, variantLen: 64, revision: 'rev-new' } }],
+            ['revokeEqualNow', { returned: { changed: true, createdAtMs: 5002, revision: 'rev-new' } }],
+        ]
+    }
+    if (kind === 'revoke-fallbacks-and-variant') {
+        return [
+            [
+                'revokeRevisionFallbacks',
+                {
+                    returned: {
+                        siblingLegacyAcceptedDuringRevoke: true,
+                        fromDocRevision: 'doc-rev',
+                        fromNullChain: null,
+                        fromExplicitOverride: 'r-override',
+                    },
+                },
+            ],
+            ['variantEmpty', invalidVariantError('docNoRev')],
+            ['variantTooLong', invalidVariantError('docNoRev')],
+        ]
+    }
+    return [
+        [
+            'resolveRevisionDirect',
+            {
+                returned: {
+                    mapMissingRev: {
                         threw: 'APIError',
                         statusCode: 409,
-                        code: 'CONSENT_VERSION_MISMATCH',
-                        message: 'Version mismatch when revoking document "marketing"',
+                        code: 'CONSENT_REVISION_MISMATCH',
+                        message: 'Document "m" requires a matching revision',
                     },
-                ],
-                ['revokeOldVer', { returned: { changed: false, appended: 0 } }],
-                ['revokeNewVer', { returned: { changed: false, appended: 0 } }],
-                [
-                    'acceptOlderNow',
-                    {
-                        returned: {
-                            changed: true,
-                            createdAtMs: 5001,
-                            variantLen: 64,
-                            revision: 'rev-new',
-                        },
-                    },
-                ],
-                [
-                    'revokeEqualNow',
-                    {
-                        returned: {
-                            changed: true,
-                            createdAtMs: 5002,
-                            revision: 'rev-new',
-                        },
-                    },
-                ],
-                [
-                    'revokeRevisionFallbacks',
-                    {
-                        returned: {
-                            siblingLegacyAcceptedDuringRevoke: true,
-                            fromDocRevision: 'doc-rev',
-                            fromNullChain: null,
-                            fromExplicitOverride: 'r-override',
-                        },
-                    },
-                ],
-                ['variantEmpty', invalidVariantError('docNoRev')],
-                ['variantTooLong', invalidVariantError('docNoRev')],
-                [
-                    'resolveRevisionDirect',
-                    {
-                        returned: {
-                            mapMissingRev: {
-                                threw: 'APIError',
-                                statusCode: 409,
-                                code: 'CONSENT_REVISION_MISMATCH',
-                                message: 'Document "m" requires a matching revision',
-                            },
-                            mapMissingVariant: {
-                                threw: 'APIError',
-                                statusCode: 409,
-                                code: 'CONSENT_REVISION_MISMATCH',
-                                message: 'Revision mismatch for document "m" variant "missing"',
-                            },
-                            mapProtoVariant: {
-                                threw: 'APIError',
-                                statusCode: 409,
-                                code: 'CONSENT_REVISION_MISMATCH',
-                                message: 'Revision mismatch for document "m" variant "toString"',
-                            },
-                            mapWrongRevForVariant: {
-                                threw: 'APIError',
-                                statusCode: 409,
-                                code: 'CONSENT_REVISION_MISMATCH',
-                                message: 'Revision mismatch for document "m" variant "de"',
-                            },
-                            mapExactVariant: { returned: { variant: 'en', revision: 'shared' } },
-                            mapUniqueRevInferredVariant: { returned: { variant: 'de', revision: 'rev-de' } },
-                            mapAmbiguousRevVariantNull: { returned: { variant: null, revision: 'shared' } },
-                            mapUnknownRevNoVariant: {
-                                threw: 'APIError',
-                                statusCode: 409,
-                                code: 'CONSENT_REVISION_MISMATCH',
-                                message: 'Revision mismatch for document "m"',
-                            },
-                            singleMissingRev: {
-                                threw: 'APIError',
-                                statusCode: 409,
-                                code: 'CONSENT_REVISION_MISMATCH',
-                                message: 'Revision mismatch for document "s"',
-                            },
-                            singleWrongRev: {
-                                threw: 'APIError',
-                                statusCode: 409,
-                                code: 'CONSENT_REVISION_MISMATCH',
-                                message: 'Revision mismatch for document "s"',
-                            },
-                            singleOk: { returned: { variant: 'en', revision: 'r1' } },
-                            nonePassThrough: { returned: { variant: 'en', revision: 'custom' } },
-                            noneDefaults: { returned: { variant: null, revision: null } },
-                        },
-                    },
-                ],
-            ]
-
-        case 'assert-scopes-and-list-edges':
-            return [
-                ['assertUnknown', unknownDocError('missing')],
-                [
-                    'assertMultiScopes',
-                    {
+                    mapMissingVariant: {
                         threw: 'APIError',
-                        statusCode: 403,
-                        code: 'CONSENT_REQUIRED',
-                        message: 'Consent required for: optS2',
-                        missingDocuments: ['optS2'],
+                        statusCode: 409,
+                        code: 'CONSENT_REVISION_MISMATCH',
+                        message: 'Revision mismatch for document "m" variant "missing"',
                     },
-                ],
-                ['assertGraceExcluded', { returned: { ok: true, pendingCount: 1, needsConsent: false } }],
-                [
-                    'assertGraceIncluded',
-                    {
+                    mapProtoVariant: {
                         threw: 'APIError',
-                        statusCode: 403,
-                        code: 'CONSENT_REQUIRED',
-                        message: 'Consent required for: grace',
-                        missingDocuments: ['grace'],
+                        statusCode: 409,
+                        code: 'CONSENT_REVISION_MISMATCH',
+                        message: 'Revision mismatch for document "m" variant "toString"',
                     },
-                ],
-                ['assertFutureNotActive', { returned: { ok: true, pendingCount: 1, needsConsent: false } }],
-                ['listUnknownDoc', unknownDocError('nope')],
-                [
-                    'listDefaultLimitPages',
-                    {
-                        returned: {
-                            page1Count: 50,
-                            page1HasMore: true,
-                            page1HasCursor: true,
-                            page1FirstMs: 1500,
-                            page1LastMs: 1010,
-                            page2Count: 1,
-                            page2HasMore: false,
-                            page2HasCursor: false,
-                            page2FirstMs: 1000,
-                        },
-                    },
-                ],
-                [
-                    'listFilteredDocAndAction',
-                    {
-                        returned: {
-                            count: 8,
-                            allMatch: true,
-                            hasMore: false,
-                        },
-                    },
-                ],
-                [
-                    'listInvalidCursor',
-                    {
+                    mapWrongRevForVariant: {
                         threw: 'APIError',
-                        statusCode: 400,
-                        code: 'CONSENT_INVALID_CURSOR',
-                        message: 'Invalid cursor',
+                        statusCode: 409,
+                        code: 'CONSENT_REVISION_MISMATCH',
+                        message: 'Revision mismatch for document "m" variant "de"',
                     },
-                ],
-            ]
+                    mapExactVariant: { returned: { variant: 'en', revision: 'shared' } },
+                    mapUniqueRevInferredVariant: { returned: { variant: 'de', revision: 'rev-de' } },
+                    mapAmbiguousRevVariantNull: { returned: { variant: null, revision: 'shared' } },
+                    mapUnknownRevNoVariant: {
+                        threw: 'APIError',
+                        statusCode: 409,
+                        code: 'CONSENT_REVISION_MISMATCH',
+                        message: 'Revision mismatch for document "m"',
+                    },
+                    singleMissingRev: {
+                        threw: 'APIError',
+                        statusCode: 409,
+                        code: 'CONSENT_REVISION_MISMATCH',
+                        message: 'Revision mismatch for document "s"',
+                    },
+                    singleWrongRev: {
+                        threw: 'APIError',
+                        statusCode: 409,
+                        code: 'CONSENT_REVISION_MISMATCH',
+                        message: 'Revision mismatch for document "s"',
+                    },
+                    singleOk: { returned: { variant: 'en', revision: 'r1' } },
+                    nonePassThrough: { returned: { variant: 'en', revision: 'custom' } },
+                    noneDefaults: { returned: { variant: null, revision: null } },
+                },
+            },
+        ],
+    ]
+}
 
-        case 'transfer-edges-and-partial-fields':
-            return [
-                ['unknownBeforeSameUser', { outcome: unknownDocError('unknown'), findManyCalls: 0 }],
-                [
-                    'sameUserFastReturn',
-                    {
-                        outcome: {
-                            returned: { transferred: 0, recordsLength: 0, hooks: { status: 'skipped', failed: [] } },
-                        },
-                        findManyCalls: 0,
-                    },
-                ],
-                [
-                    'emptySourceSingleQuery',
-                    {
-                        outcome: {
-                            returned: { transferred: 0, recordsLength: 0, hooks: { status: 'skipped', failed: [] } },
-                        },
-                        findManyCalls: 1,
-                    },
-                ],
-                [
-                    'transferPartialAndDedupe',
-                    {
-                        returned: {
-                            transferred: 4,
-                            hooks: { status: 'completed', failed: [] },
-                            transferCtxArgs: [{ hasUser: false, hasSession: false, xTr: '1' }],
-                            afterHookCount: 1,
-                            secretLeaked: false,
-                            createdPayloads: [
-                                {
-                                    document: 'terms',
-                                    variant: 'en',
-                                    revision: 'r1',
-                                    createdAtMs: 1000,
-                                    hasTag: true,
-                                    hasNote: false,
-                                    hasSecret: true,
-                                },
-                                {
-                                    document: 'terms',
-                                    variant: 'fr',
-                                    revision: 'r1',
-                                    createdAtMs: 1000,
-                                    hasTag: false,
-                                    hasNote: false,
-                                    hasSecret: false,
-                                },
-                                {
-                                    document: 'marketing',
-                                    variant: null,
-                                    revision: null,
-                                    createdAtMs: 2000,
-                                    hasTag: false,
-                                    hasNote: true,
-                                    hasSecret: false,
-                                },
-                                {
-                                    document: 'marketing',
-                                    variant: null,
-                                    revision: null,
-                                    createdAtMs: 2500,
-                                    hasTag: false,
-                                    hasNote: false,
-                                    hasSecret: false,
-                                },
-                            ],
-                        },
-                    },
-                ],
-                [
-                    'transferSecondRunAllExisting',
-                    {
-                        returned: {
-                            transferred: 0,
-                            hooks: { status: 'skipped', failed: [] },
-                            afterHookCountAfterSecondRun: 1,
-                        },
-                    },
-                ],
-            ]
-
-        case 'load-rows-pagination-and-tiebreak':
-            return [
-                [
-                    'twoPages501Rows',
-                    {
-                        returned: {
-                            calls: 2,
-                            firstLimit: 500,
-                            firstSortBy: { field: 'id', direction: 'asc' },
-                            firstWhere: [{ field: 'userId', value: 'u1' }],
-                            secondWhere: [
-                                { field: 'userId', value: 'u1' },
-                                { field: 'id', operator: 'gt', value: 'r500' },
-                            ],
-                            total: 501,
-                            firstId: 'r501',
-                            lastId: 'r500',
-                        },
-                    },
-                ],
-                ['tailEmptyIdStops', { returned: { calls: 1, total: 500 } }],
-                ['stuckCursorStops', { returned: { calls: 2, total: 1000 } }],
-                ['cap200PagesStops', { returned: { calls: 200, total: 100_000 } }],
-                ['equalCreatedAtUtf8Tiebreak', { returned: ['3', '10', '2'] }],
-            ]
-        default: {
-            const exhaustive: never = h.testCase
-            return exhaustive
-        }
+function modelAssertList(kind: AssertListKind): readonly Entry[] {
+    if (kind === 'assert-scopes-grace') {
+        return [
+            ['assertUnknown', unknownDocError('missing')],
+            [
+                'assertMultiScopes',
+                {
+                    threw: 'APIError',
+                    statusCode: 403,
+                    code: 'CONSENT_REQUIRED',
+                    message: 'Consent required for: optS2',
+                    missingDocuments: ['optS2'],
+                },
+            ],
+            ['assertGraceExcluded', { returned: { ok: true, pendingCount: 1, needsConsent: false } }],
+            [
+                'assertGraceIncluded',
+                {
+                    threw: 'APIError',
+                    statusCode: 403,
+                    code: 'CONSENT_REQUIRED',
+                    message: 'Consent required for: grace',
+                    missingDocuments: ['grace'],
+                },
+            ],
+            ['assertFutureNotActive', { returned: { ok: true, pendingCount: 1, needsConsent: false } }],
+        ]
     }
+    return [
+        ['listUnknownDoc', unknownDocError('nope')],
+        [
+            'listDefaultLimitPages',
+            {
+                returned: {
+                    page1Count: 50,
+                    page1HasMore: true,
+                    page1HasCursor: true,
+                    page1FirstMs: 1500,
+                    page1LastMs: 1010,
+                    page2Count: 1,
+                    page2HasMore: false,
+                    page2HasCursor: false,
+                    page2FirstMs: 1000,
+                },
+            },
+        ],
+        ['listFilteredDocAndAction', { returned: { count: 8, allMatch: true, hasMore: false } }],
+        [
+            'listInvalidCursor',
+            { threw: 'APIError', statusCode: 400, code: 'CONSENT_INVALID_CURSOR', message: 'Invalid cursor' },
+        ],
+    ]
+}
+
+function modelTransferEdges(kind: TransferEdgeKind): readonly Entry[] {
+    if (kind === 'fast-paths') {
+        return [
+            ['unknownBeforeSameUser', { outcome: unknownDocError('unknown'), findManyCalls: 0 }],
+            [
+                'sameUserFastReturn',
+                {
+                    outcome: {
+                        returned: { transferred: 0, recordsLength: 0, hooks: { status: 'skipped', failed: [] } },
+                    },
+                    findManyCalls: 0,
+                },
+            ],
+            [
+                'emptySourceSingleQuery',
+                {
+                    outcome: {
+                        returned: { transferred: 0, recordsLength: 0, hooks: { status: 'skipped', failed: [] } },
+                    },
+                    findManyCalls: 1,
+                },
+            ],
+        ]
+    }
+    return [
+        [
+            'transferPartialAndDedupe',
+            {
+                returned: {
+                    transferred: 4,
+                    hooks: { status: 'completed', failed: [] },
+                    transferCtxArgs: [{ hasUser: false, hasSession: false, xTr: '1' }],
+                    afterHookCount: 1,
+                    secretLeaked: false,
+                    createdPayloads: [
+                        {
+                            document: 'terms',
+                            variant: 'en',
+                            revision: 'r1',
+                            createdAtMs: 1000,
+                            hasTag: true,
+                            hasNote: false,
+                            hasSecret: true,
+                        },
+                        {
+                            document: 'terms',
+                            variant: 'fr',
+                            revision: 'r1',
+                            createdAtMs: 1000,
+                            hasTag: false,
+                            hasNote: false,
+                            hasSecret: false,
+                        },
+                        {
+                            document: 'marketing',
+                            variant: null,
+                            revision: null,
+                            createdAtMs: 2000,
+                            hasTag: false,
+                            hasNote: true,
+                            hasSecret: false,
+                        },
+                        {
+                            document: 'marketing',
+                            variant: null,
+                            revision: null,
+                            createdAtMs: 2500,
+                            hasTag: false,
+                            hasNote: false,
+                            hasSecret: false,
+                        },
+                    ],
+                },
+            },
+        ],
+        [
+            'transferSecondRunAllExisting',
+            { returned: { transferred: 0, hooks: { status: 'skipped', failed: [] }, afterHookCountAfterSecondRun: 1 } },
+        ],
+    ]
+}
+
+function modelLoadRows(kind: LoadRowsKind): readonly Entry[] {
+    if (kind === 'two-pages-501') {
+        return [
+            [
+                'twoPages501Rows',
+                {
+                    returned: {
+                        calls: 2,
+                        firstLimit: 500,
+                        firstSortBy: { field: 'id', direction: 'asc' },
+                        firstWhere: [{ field: 'userId', value: 'u1' }],
+                        secondWhere: [
+                            { field: 'userId', value: 'u1' },
+                            { field: 'id', operator: 'gt', value: 'r500' },
+                        ],
+                        total: 501,
+                        firstId: 'r501',
+                        lastId: 'r500',
+                    },
+                },
+            ],
+        ]
+    }
+    if (kind === 'tail-empty') return [['tailEmptyIdStops', { returned: { calls: 1, total: 500 } }]]
+    if (kind === 'stuck-cursor') return [['stuckCursorStops', { returned: { calls: 2, total: 1000 } }]]
+    if (kind === 'cap-200') return [['cap200PagesStops', { returned: { calls: 200, total: 100_000 } }]]
+    return [['equalCreatedAtUtf8Tiebreak', { returned: ['3', '10', '2'] }]]
+}
+
+function modelServiceBoundary(h: ServiceBoundaryHistory): readonly Entry[] {
+    if (h.op === 'limits-hooks') return modelLimitsHooks(h.kind)
+    if (h.op === 'actor-legacy') return modelActorLegacy(h.kind)
+    if (h.op === 'upgrade-revision') return modelUpgradeRevision(h.kind)
+    if (h.op === 'assert-list') return modelAssertList(h.kind)
+    if (h.op === 'transfer-edges') return modelTransferEdges(h.kind)
+    return modelLoadRows(h.kind)
+}
+
+function reachServiceBoundary(h: ServiceBoundaryHistory): readonly ServiceBoundaryState[] {
+    if (h.op === 'limits-hooks') return ['limits-hooks-boundary']
+    if (h.op === 'actor-legacy') return ['actor-legacy-resolved']
+    if (h.op === 'upgrade-revision') return ['upgrade-revision-checked']
+    if (h.op === 'assert-list') return ['assert-list-checked']
+    if (h.op === 'transfer-edges') return ['transfer-edges-checked']
+    return ['load-rows-tiebreak']
 }
 
 oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
@@ -2363,189 +2411,335 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
         limits: 'DB cursor ordering tests against real adapter constraints also run in integration tests.',
     },
     histories: {
-        arbitrary: fc.record({
-            testCase: fc.constantFrom<ServiceBoundaryCase>(...SERVICE_BOUNDARY_STATES),
-        }),
-        runs: 12,
+        arbitrary: serviceBoundaryArb,
+        runs: 60,
         fixedSeeds: SEEDS,
         states: SERVICE_BOUNDARY_STATES,
-        constructed: SERVICE_BOUNDARY_STATES.map((testCase) => ({
-            name: testCase,
-            enters: [testCase],
-            build: () => ({ testCase }),
-        })),
+        constructed: [
+            {
+                name: 'limits-hooks-default50',
+                enters: ['limits-hooks-boundary'],
+                build: (): ServiceBoundaryHistory => ({ op: 'limits-hooks', kind: 'default-batch-50' }),
+            },
+            {
+                name: 'actor-legacy-cutoffs',
+                enters: ['actor-legacy-resolved'],
+                build: (): ServiceBoundaryHistory => ({ op: 'actor-legacy', kind: 'legacy-cutoffs-and-errors' }),
+            },
+            {
+                name: 'upgrade-revision-monotonic',
+                enters: ['upgrade-revision-checked'],
+                build: (): ServiceBoundaryHistory => ({ op: 'upgrade-revision', kind: 'stale-upgrade-and-monotonic' }),
+            },
+            {
+                name: 'assert-list-scopes',
+                enters: ['assert-list-checked'],
+                build: (): ServiceBoundaryHistory => ({ op: 'assert-list', kind: 'assert-scopes-grace' }),
+            },
+            {
+                name: 'transfer-fast-paths',
+                enters: ['transfer-edges-checked'],
+                build: (): ServiceBoundaryHistory => ({ op: 'transfer-edges', kind: 'fast-paths' }),
+            },
+            {
+                name: 'load-rows-utf8-tiebreak',
+                enters: ['load-rows-tiebreak'],
+                build: (): ServiceBoundaryHistory => ({ op: 'load-rows', kind: 'utf8-tiebreak' }),
+            },
+        ],
     },
-    reached: (h) => [h.testCase],
+    reached: reachServiceBoundary,
     model: modelServiceBoundary,
     driver: async (h, observe) => {
         const mods = await loadModules(observe)
         if (!mods) return
 
         const { logger } = createTestLogger()
+        const sess = makeSession(false)
 
-        if (h.testCase === 'limits-hooks-and-null-session') {
-            const dbA = createMemoryDb()
-            const docs51 = Object.fromEntries(
-                Array.from({ length: 51 }, (_, i) => [
-                    `d${i}`,
-                    { version: 'v1', required: false, effectiveAt: new Date(1000) },
-                ]),
-            )
-            const optsA = {
-                documents: docs51,
-                fields: { payload: { type: 'string', required: false } },
-            } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-            const cfgA = mods.schema.buildConsentConfig(optsA)
-            let svcA: ReturnType<typeof mods.service.createConsentService> | undefined
-            const sess = makeSession(false)
+        if (h.op === 'limits-hooks') {
+            if (h.kind === 'default-batch-50' || h.kind === 'max-bytes-65500' || h.kind === 'transfer-limits') {
+                const dbA = createMemoryDb()
+                const docs51 = Object.fromEntries(
+                    Array.from({ length: 51 }, (_, i) => [
+                        `d${i}`,
+                        { version: 'v1', required: false, effectiveAt: new Date(1000) },
+                    ]),
+                )
+                const optsA = {
+                    documents: docs51,
+                    fields: { payload: { type: 'string', required: false } },
+                } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                const cfgA = mods.schema.buildConsentConfig(optsA)
+                const getSvcA = () => mods.service.createConsentService(optsA, cfgA)
 
-            observe(
-                'accept50',
-                await settledDetailed(async () => {
-                    svcA = mods.service.createConsentService(optsA, cfgA)
-                    const r = await svcA.acceptConsent(
-                        dbA.adapter,
-                        logger,
-                        sess,
-                        new Headers(),
-                        { documents: Array.from({ length: 50 }, (_, i) => ({ document: `d${i}`, version: 'v1' })) },
-                        new Date(2000),
+                if (h.kind === 'default-batch-50') {
+                    observe(
+                        'accept50',
+                        await settledDetailed(async () => {
+                            const r = await getSvcA().acceptConsent(
+                                dbA.adapter,
+                                logger,
+                                sess,
+                                new Headers(),
+                                {
+                                    documents: Array.from({ length: 50 }, (_, i) => ({
+                                        document: `d${i}`,
+                                        version: 'v1',
+                                    })),
+                                },
+                                new Date(2000),
+                            )
+                            return { changed: r.changed, count: r.records!.length }
+                        }),
                     )
-                    return { changed: r.changed, count: r.records!.length }
-                }),
-            )
-            if (!svcA) return
-            const resolvedSvcA = svcA
-            observe(
-                'accept51',
-                await settledDetailed(() =>
-                    resolvedSvcA.acceptConsent(
-                        dbA.adapter,
-                        logger,
-                        sess,
-                        new Headers(),
-                        { documents: Array.from({ length: 51 }, (_, i) => ({ document: `d${i}`, version: 'v1' })) },
-                        new Date(2000),
-                    ),
-                ),
-            )
-            observe(
-                'maxBytes65500Ok',
-                await settledDetailed(async () => {
-                    const r = await resolvedSvcA.acceptConsent(
-                        dbA.adapter,
-                        logger,
-                        sess,
-                        new Headers(),
-                        { documents: [{ document: 'd50', version: 'v1', fields: { payload: 'x'.repeat(65500) } }] },
-                        new Date(2000),
+                    observe(
+                        'accept51',
+                        await settledDetailed(() =>
+                            getSvcA().acceptConsent(
+                                dbA.adapter,
+                                logger,
+                                sess,
+                                new Headers(),
+                                {
+                                    documents: Array.from({ length: 51 }, (_, i) => ({
+                                        document: `d${i}`,
+                                        version: 'v1',
+                                    })),
+                                },
+                                new Date(2000),
+                            ),
+                        ),
                     )
-                    const recRaw = r.records![0]! as unknown as Record<string, unknown>
-                    return { changed: r.changed, payloadLen: String(recRaw['payload']).length }
-                }),
-            )
-            observe(
-                'maxBytes66000Fail',
-                await settledDetailed(() =>
-                    resolvedSvcA.acceptConsent(
-                        dbA.adapter,
-                        logger,
-                        sess,
-                        new Headers(),
-                        { documents: [{ document: 'd0', version: 'v1', fields: { payload: 'x'.repeat(66000) } }] },
-                        new Date(2000),
-                    ),
-                ),
-            )
-
-            const dbB = createMemoryDb()
-            const optsB = {
-                documents: {
-                    d0: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
-                    d1: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
-                    d2: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
-                },
-                limits: { maxBytes: 80, maxBatch: 2 },
-                hooks: {},
-                fields: { payload: { type: 'string', required: false } },
-            } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-            const cfgB = mods.schema.buildConsentConfig(optsB)
-            const svcB = mods.service.createConsentService(optsB, cfgB)
-
-            observe(
-                'nullSessionEmptyAccept',
-                await settledDetailed(() =>
-                    svcB.acceptConsent(
-                        dbB.adapter,
-                        logger,
-                        null as never,
-                        new Headers(),
-                        { documents: [] },
-                        new Date(2000),
-                    ),
-                ),
-            )
-            observe(
-                'nonArrayAccept',
-                await settledDetailed(() =>
-                    svcB.acceptConsent(
-                        dbB.adapter,
-                        logger,
-                        sess,
-                        new Headers(),
-                        { documents: 'bad' as never },
-                        new Date(2000),
-                    ),
-                ),
-            )
-            observe(
-                'overBatch3',
-                await settledDetailed(() =>
-                    svcB.acceptConsent(
-                        dbB.adapter,
-                        logger,
-                        sess,
-                        new Headers(),
-                        {
-                            documents: [
-                                { document: 'd0', version: 'v1' },
-                                { document: 'd1', version: 'v1' },
-                                { document: 'd2', version: 'v1' },
-                            ],
-                        },
-                        new Date(2000),
-                    ),
-                ),
-            )
-            observe(
-                'exactBatch2',
-                await settledDetailed(async () => {
-                    const r = await svcB.acceptConsent(
-                        dbB.adapter,
-                        logger,
-                        sess,
-                        new Headers(),
-                        {
-                            documents: [
-                                { document: 'd0', version: 'v1' },
-                                { document: 'd1', version: 'v1' },
-                            ],
-                        },
-                        new Date(2000),
+                    return
+                }
+                if (h.kind === 'max-bytes-65500') {
+                    observe(
+                        'maxBytes65500Ok',
+                        await settledDetailed(async () => {
+                            const r = await getSvcA().acceptConsent(
+                                dbA.adapter,
+                                logger,
+                                sess,
+                                new Headers(),
+                                {
+                                    documents: [
+                                        { document: 'd50', version: 'v1', fields: { payload: 'x'.repeat(65500) } },
+                                    ],
+                                },
+                                new Date(2000),
+                            )
+                            const recRaw = r.records![0]! as unknown as Record<string, unknown>
+                            return { changed: r.changed, payloadLen: String(recRaw['payload']).length }
+                        }),
                     )
-                    return { changed: r.changed, count: r.records!.length, hooks: r.hooks }
-                }),
-            )
+                    observe(
+                        'maxBytes66000Fail',
+                        await settledDetailed(() =>
+                            getSvcA().acceptConsent(
+                                dbA.adapter,
+                                logger,
+                                sess,
+                                new Headers(),
+                                {
+                                    documents: [
+                                        { document: 'd0', version: 'v1', fields: { payload: 'x'.repeat(66000) } },
+                                    ],
+                                },
+                                new Date(2000),
+                            ),
+                        ),
+                    )
+                    const opts80 = {
+                        documents: { d2: { version: 'v1', required: false, effectiveAt: new Date(1000) } },
+                        limits: { maxBytes: 80, maxBatch: 2 },
+                        hooks: {},
+                        fields: { payload: { type: 'string', required: false } },
+                    } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                    observe(
+                        'overMaxBytes80',
+                        await settledDetailed(() =>
+                            mods.service
+                                .createConsentService(opts80, mods.schema.buildConsentConfig(opts80))
+                                .acceptConsent(
+                                    createMemoryDb().adapter,
+                                    logger,
+                                    sess,
+                                    new Headers(),
+                                    {
+                                        documents: [
+                                            { document: 'd2', version: 'v1', fields: { payload: 'a'.repeat(90) } },
+                                        ],
+                                    },
+                                    new Date(2000),
+                                ),
+                        ),
+                    )
+                    return
+                }
+                observe(
+                    'transferNoHooks',
+                    await settledDetailed(async () => {
+                        const svcA = getSvcA()
+                        await svcA.acceptConsent(
+                            dbA.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: Array.from({ length: 50 }, (_, i) => ({ document: `d${i}`, version: 'v1' })) },
+                            new Date(2000),
+                        )
+                        await svcA.acceptConsent(
+                            dbA.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'd50', version: 'v1' }] },
+                            new Date(2000),
+                        )
+                        const tr = await svcA.transferUserConsents(dbA.adapter, logger, {
+                            fromUserId: 'alice',
+                            toUserId: 'bob',
+                            headers: new Headers(),
+                        })
+                        return { transferred: tr.transferred, hooks: tr.hooks }
+                    }),
+                )
+                const dbB = createMemoryDb()
+                const optsB = {
+                    documents: {
+                        d0: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                        d1: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                    },
+                    limits: { maxBytes: 80, maxBatch: 2 },
+                    hooks: {},
+                } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                const svcB = mods.service.createConsentService(optsB, mods.schema.buildConsentConfig(optsB))
+                await svcB.acceptConsent(
+                    dbB.adapter,
+                    logger,
+                    sess,
+                    new Headers(),
+                    {
+                        documents: [
+                            { document: 'd0', version: 'v1' },
+                            { document: 'd1', version: 'v1' },
+                        ],
+                    },
+                    new Date(2000),
+                )
+                observe(
+                    'transferEmptyHooks',
+                    await settledDetailed(async () => {
+                        const tr = await svcB.transferUserConsents(dbB.adapter, logger, {
+                            fromUserId: 'alice',
+                            toUserId: 'bob',
+                            headers: new Headers(),
+                        })
+                        return { transferred: tr.transferred, hooks: tr.hooks }
+                    }),
+                )
+                return
+            }
+
+            if (h.kind === 'custom-batch-2-and-null-session') {
+                const dbB = createMemoryDb()
+                const optsB = {
+                    documents: {
+                        d0: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                        d1: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                        d2: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                    },
+                    limits: { maxBytes: 80, maxBatch: 2 },
+                    hooks: {},
+                } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                const svcB = mods.service.createConsentService(optsB, mods.schema.buildConsentConfig(optsB))
+                observe(
+                    'nullSessionEmptyAccept',
+                    await settledDetailed(() =>
+                        svcB.acceptConsent(
+                            dbB.adapter,
+                            logger,
+                            null as never,
+                            new Headers(),
+                            { documents: [] },
+                            new Date(2000),
+                        ),
+                    ),
+                )
+                observe(
+                    'nonArrayAccept',
+                    await settledDetailed(() =>
+                        svcB.acceptConsent(
+                            dbB.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: 'bad' as never },
+                            new Date(2000),
+                        ),
+                    ),
+                )
+                observe(
+                    'overBatch3',
+                    await settledDetailed(() =>
+                        svcB.acceptConsent(
+                            dbB.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            {
+                                documents: [
+                                    { document: 'd0', version: 'v1' },
+                                    { document: 'd1', version: 'v1' },
+                                    { document: 'd2', version: 'v1' },
+                                ],
+                            },
+                            new Date(2000),
+                        ),
+                    ),
+                )
+                observe(
+                    'exactBatch2',
+                    await settledDetailed(async () => {
+                        const r = await svcB.acceptConsent(
+                            dbB.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            {
+                                documents: [
+                                    { document: 'd0', version: 'v1' },
+                                    { document: 'd1', version: 'v1' },
+                                ],
+                            },
+                            new Date(2000),
+                        )
+                        return { changed: r.changed, count: r.records!.length, hooks: r.hooks }
+                    }),
+                )
+                observe(
+                    'nullSessionEmptyRevoke',
+                    await settledDetailed(() =>
+                        svcB.revokeConsent(
+                            dbB.adapter,
+                            logger,
+                            null as never,
+                            new Headers(),
+                            { documents: [] },
+                            new Date(2000),
+                        ),
+                    ),
+                )
+                return
+            }
 
             const dbC = createMemoryDb()
             const optsC = {
-                documents: {
-                    d0: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
-                },
+                documents: { d0: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) } },
                 hooks: { accept: {}, revoke: {}, transfer: {} },
             } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-            const cfgC = mods.schema.buildConsentConfig(optsC)
-            const svcC = mods.service.createConsentService(optsC, cfgC)
+            const svcC = mods.service.createConsentService(optsC, mods.schema.buildConsentConfig(optsC))
             observe(
                 'emptySubHooks',
                 await settledDetailed(async () => {
@@ -2573,59 +2767,10 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     return { acceptHooks: acc.hooks, revokeHooks: rev.hooks, transferHooks: tr.hooks }
                 }),
             )
-
-            observe(
-                'overMaxBytes80',
-                await settledDetailed(() =>
-                    svcB.acceptConsent(
-                        dbB.adapter,
-                        logger,
-                        sess,
-                        new Headers(),
-                        { documents: [{ document: 'd2', version: 'v1', fields: { payload: 'a'.repeat(90) } }] },
-                        new Date(2000),
-                    ),
-                ),
-            )
-            observe(
-                'nullSessionEmptyRevoke',
-                await settledDetailed(() =>
-                    svcB.revokeConsent(
-                        dbB.adapter,
-                        logger,
-                        null as never,
-                        new Headers(),
-                        { documents: [] },
-                        new Date(2000),
-                    ),
-                ),
-            )
-            observe(
-                'transferNoHooks',
-                await settledDetailed(async () => {
-                    const tr = await resolvedSvcA.transferUserConsents(dbA.adapter, logger, {
-                        fromUserId: 'alice',
-                        toUserId: 'bob',
-                        headers: new Headers(),
-                    })
-                    return { transferred: tr.transferred, hooks: tr.hooks }
-                }),
-            )
-            observe(
-                'transferEmptyHooks',
-                await settledDetailed(async () => {
-                    const tr = await svcB.transferUserConsents(dbB.adapter, logger, {
-                        fromUserId: 'alice',
-                        toUserId: 'bob',
-                        headers: new Headers(),
-                    })
-                    return { transferred: tr.transferred, hooks: tr.hooks }
-                }),
-            )
             return
         }
 
-        if (h.testCase === 'resolve-actor-and-legacy-date') {
+        if (h.op === 'actor-legacy') {
             const db = createMemoryDb()
             let findManyCalls = 0
             const countedAdapter: DBAdapter = {
@@ -2635,7 +2780,6 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     return db.adapter.findMany(args)
                 },
             }
-
             let contextCalls = 0
             let legacyCalls = 0
             let lastContextCall: unknown
@@ -2679,171 +2823,170 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
             const cfg = mods.schema.buildConsentConfig(opts)
             const svc = mods.service.createConsentService(opts, cfg)
 
-            observe(
-                'directResolve',
-                await settledDetailed(async () => {
-                    const docs = await svc.resolveDocuments({
-                        adapter: countedAdapter,
-                        context: { region: 'EU' },
-                        headers: new Headers(),
-                        now: new Date(2000),
-                    })
-                    return docs.map((d) => ({ id: d.id, version: d.version, applicable: d.applicable }))
-                }),
-            )
-
-            contextCalls = 0
-            legacyCalls = 0
-            findManyCalls = 0
-            observe(
-                'explicitCtxNullUser',
-                await settledDetailed(async () => {
-                    const res = await svc.getStatusForActor(
-                        countedAdapter,
-                        {
-                            userId: null,
-                            user: { id: 'anon' },
-                            session: null,
-                            headers: new Headers(),
-                            hasExplicitContext: true,
+            if (h.kind === 'explicit-ctx-and-direct') {
+                observe(
+                    'directResolve',
+                    await settledDetailed(async () => {
+                        const docs = await svc.resolveDocuments({
+                            adapter: countedAdapter,
                             context: { region: 'EU' },
-                        },
-                        new Date(2000),
-                    )
-                    return {
-                        contextCalls,
-                        findManyCalls,
-                        legacyCalls,
-                        context: res.context,
-                        applicable: res.status.documents[0]!.applicable,
-                        accepted: res.status.documents[0]!.accepted,
-                    }
-                }),
-            )
-
-            observe(
-                'implicitCtxAndLegacyForward',
-                await settledDetailed(async () => {
-                    const res = await svc.getStatusForActor(
-                        countedAdapter,
-                        {
-                            userId: 'u_leg',
-                            user: { id: 'u_leg' },
-                            session: makeSession(false),
-                            headers: new Headers({ 'x-ctx': 'yes' }),
-                        },
-                        new Date(2000),
-                    )
-                    return {
-                        contextCall: lastContextCall,
-                        legacyCall: lastLegacyCall,
-                        applicable: res.status.documents[0]!.applicable,
-                        accepted: res.status.documents[0]!.accepted,
-                        legacyAccepted: res.status.documents[0]!.legacyAccepted,
-                        acceptedAtMs: res.status.documents[0]!.acceptedAt?.getTime() ?? null,
-                        legacyAtMs: res.legacyAt?.getTime() ?? null,
-                    }
-                }),
-            )
-
-            observe(
-                'noLegacyStrictNull',
-                await settledDetailed(async () => {
-                    const noLegOpts = {
-                        documents: { terms: { version: 'v1', effectiveAt: new Date(2000) } },
-                    } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-                    const noLegCfg = mods.schema.buildConsentConfig(noLegOpts)
-                    const noLegSvc = mods.service.createConsentService(noLegOpts, noLegCfg)
-                    const res = await noLegSvc.getStatusForActor(
-                        db.adapter,
-                        {
-                            userId: 'u_empty',
-                            user: { id: 'u_empty' },
-                            session: makeSession(false),
                             headers: new Headers(),
-                        },
-                        new Date(2500),
-                    )
-                    return { legacyAtStrictNull: Object.is(res.legacyAt, null) }
-                }),
-            )
+                            now: new Date(2000),
+                        })
+                        return docs.map((d) => ({ id: d.id, version: d.version, applicable: d.applicable }))
+                    }),
+                )
+                contextCalls = 0
+                legacyCalls = 0
+                findManyCalls = 0
+                observe(
+                    'explicitCtxNullUser',
+                    await settledDetailed(async () => {
+                        const res = await svc.getStatusForActor(
+                            countedAdapter,
+                            {
+                                userId: null,
+                                user: { id: 'anon' },
+                                session: null,
+                                headers: new Headers(),
+                                hasExplicitContext: true,
+                                context: { region: 'EU' },
+                            },
+                            new Date(2000),
+                        )
+                        return {
+                            contextCalls,
+                            findManyCalls,
+                            legacyCalls,
+                            context: res.context,
+                            applicable: res.status.documents[0]!.applicable,
+                            accepted: res.status.documents[0]!.accepted,
+                        }
+                    }),
+                )
+                observe(
+                    'noLegacyStrictNull',
+                    await settledDetailed(async () => {
+                        const noLegOpts = {
+                            documents: { terms: { version: 'v1', effectiveAt: new Date(2000) } },
+                        } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                        const noLegSvc = mods.service.createConsentService(
+                            noLegOpts,
+                            mods.schema.buildConsentConfig(noLegOpts),
+                        )
+                        const res = await noLegSvc.getStatusForActor(
+                            db.adapter,
+                            { userId: 'u_empty', user: { id: 'u_empty' }, session: sess, headers: new Headers() },
+                            new Date(2500),
+                        )
+                        return { legacyAtStrictNull: Object.is(res.legacyAt, null) }
+                    }),
+                )
+                return
+            }
 
-            observe(
-                'forwardThroughAcceptAndRevoke',
-                await settledDetailed(async () => {
-                    const dbRel = createMemoryDb()
-                    await dbRel.adapter.create({
-                        model: 'consentRelease',
-                        data: {
-                            id: 'rel_1',
-                            document: 'terms',
-                            version: 'v2',
-                            revision: null,
-                            revisions: null,
-                            effectiveAt: new Date(2000),
-                            enforceAt: new Date(2000),
-                            createdAt: new Date(1000),
-                        },
-                    })
-                    const ctxArgs: unknown[] = []
-                    const resolveHeaders: (string | null)[] = []
-                    const optsRel = {
-                        documents: {
-                            terms: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
-                        },
-                        releases: { enabled: true },
-                        resolve: (input: { headers: Headers }) => {
-                            resolveHeaders.push(input.headers.get('x-fwd'))
-                            return {}
-                        },
-                        context: (input: { user: unknown; session: unknown; headers: Headers }) => {
-                            ctxArgs.push({
-                                userId: (input.user as { id?: string } | null | undefined)?.id ?? null,
-                                sessionId: extractSessionId(input.session),
-                                xFwd: input.headers.get('x-fwd'),
-                            })
-                            return {}
-                        },
-                    } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-                    const cfgRel = mods.schema.buildConsentConfig(optsRel)
-                    const svcRel = mods.service.createConsentService(optsRel, cfgRel)
-                    const sessRel = makeSession(false)
-
-                    const acc = await svcRel.acceptConsent(
-                        dbRel.adapter,
-                        logger,
-                        sessRel,
-                        new Headers({ 'x-fwd': 'acc-1' }),
-                        { documents: [{ document: 'terms', version: 'v2' }] },
-                        new Date(2000),
-                    )
-                    const rev = await svcRel.revokeConsent(
-                        dbRel.adapter,
-                        logger,
-                        sessRel,
-                        new Headers({ 'x-fwd': 'rev-1' }),
-                        { documents: [{ document: 'terms' }] },
-                        new Date(3000),
-                    )
-                    return {
-                        acceptedVersion: acc.records![0]!.version,
-                        revokedCount: rev.records!.length,
-                        ctxArgs,
-                        resolveHeaders,
-                    }
-                }),
-            )
+            if (h.kind === 'implicit-ctx-and-forward') {
+                observe(
+                    'implicitCtxAndLegacyForward',
+                    await settledDetailed(async () => {
+                        const res = await svc.getStatusForActor(
+                            countedAdapter,
+                            {
+                                userId: 'u_leg',
+                                user: { id: 'u_leg' },
+                                session: makeSession(false),
+                                headers: new Headers({ 'x-ctx': 'yes' }),
+                            },
+                            new Date(2000),
+                        )
+                        return {
+                            contextCall: lastContextCall,
+                            legacyCall: lastLegacyCall,
+                            applicable: res.status.documents[0]!.applicable,
+                            accepted: res.status.documents[0]!.accepted,
+                            legacyAccepted: res.status.documents[0]!.legacyAccepted,
+                            acceptedAtMs: res.status.documents[0]!.acceptedAt?.getTime() ?? null,
+                            legacyAtMs: res.legacyAt?.getTime() ?? null,
+                        }
+                    }),
+                )
+                observe(
+                    'forwardThroughAcceptAndRevoke',
+                    await settledDetailed(async () => {
+                        const dbRel = createMemoryDb()
+                        await dbRel.adapter.create({
+                            model: 'consentRelease',
+                            data: {
+                                id: 'rel_1',
+                                document: 'terms',
+                                version: 'v2',
+                                revision: null,
+                                revisions: null,
+                                effectiveAt: new Date(2000),
+                                enforceAt: new Date(2000),
+                                createdAt: new Date(1000),
+                            },
+                        })
+                        const ctxArgs: unknown[] = []
+                        const resolveHeaders: (string | null)[] = []
+                        const optsRel = {
+                            documents: {
+                                terms: { version: 'v1', required: false, revocable: true, effectiveAt: new Date(1000) },
+                            },
+                            releases: { enabled: true },
+                            resolve: (input: { headers: Headers }) => {
+                                resolveHeaders.push(input.headers.get('x-fwd'))
+                                return {}
+                            },
+                            context: (input: { user: unknown; session: unknown; headers: Headers }) => {
+                                ctxArgs.push({
+                                    userId: (input.user as { id?: string } | null | undefined)?.id ?? null,
+                                    sessionId: extractSessionId(input.session),
+                                    xFwd: input.headers.get('x-fwd'),
+                                })
+                                return {}
+                            },
+                        } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                        const svcRel = mods.service.createConsentService(
+                            optsRel,
+                            mods.schema.buildConsentConfig(optsRel),
+                        )
+                        const acc = await svcRel.acceptConsent(
+                            dbRel.adapter,
+                            logger,
+                            sess,
+                            new Headers({ 'x-fwd': 'acc-1' }),
+                            { documents: [{ document: 'terms', version: 'v2' }] },
+                            new Date(2000),
+                        )
+                        const rev = await svcRel.revokeConsent(
+                            dbRel.adapter,
+                            logger,
+                            sess,
+                            new Headers({ 'x-fwd': 'rev-1' }),
+                            { documents: [{ document: 'terms' }] },
+                            new Date(3000),
+                        )
+                        return {
+                            acceptedVersion: acc.records![0]!.version,
+                            revokedCount: rev.records!.length,
+                            ctxArgs,
+                            resolveHeaders,
+                        }
+                    }),
+                )
+                return
+            }
 
             const runLegacy = async (legacyAcceptedAt: unknown) => {
                 const lOpts = {
                     documents: { terms: { version: 'v1', effectiveAt: new Date(2000) } },
                     legacyAcceptedAt,
                 } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-                const lCfg = mods.schema.buildConsentConfig(lOpts)
-                const lSvc = mods.service.createConsentService(lOpts, lCfg)
+                const lSvc = mods.service.createConsentService(lOpts, mods.schema.buildConsentConfig(lOpts))
                 const r = await lSvc.getStatusForActor(
                     db.adapter,
-                    { userId: 'u_empty', user: { id: 'u_empty' }, session: makeSession(false), headers: new Headers() },
+                    { userId: 'u_empty', user: { id: 'u_empty' }, session: sess, headers: new Headers() },
                     new Date(2500),
                 )
                 const d = r.status.documents[0]!
@@ -2853,7 +2996,6 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     acceptedAtMs: d.acceptedAt?.getTime() ?? null,
                 }
             }
-
             observe(
                 'legacyCases',
                 await settledDetailed(async () => ({
@@ -2879,301 +3021,306 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
             return
         }
 
-        if (h.testCase === 'legacy-upgrade-revision-and-monotonic') {
-            const db1 = createMemoryDb()
-            const opts1 = {
-                documents: {
-                    terms: { version: 'v1', revision: 'r1', effectiveAt: new Date(1000) },
-                    siblingLegacy: { version: 'v1', effectiveAt: new Date(1000) },
-                },
-                legacyAcceptedAt: new Date(2000),
-            } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-            const cfg1 = mods.schema.buildConsentConfig(opts1)
-            const svc1 = mods.service.createConsentService(opts1, cfg1)
-            const sess1 = makeSession(false)
-
-            observe(
-                'legacyBeforeAccept',
-                await settledDetailed(async () => {
-                    const r = await svc1.getStatusForActor(
-                        db1.adapter,
-                        { userId: 'alice', user: sess1.user, session: sess1, headers: new Headers() },
-                        new Date(2500),
-                    )
-                    const d = r.status.documents[0]!
-                    return {
-                        legacyAccepted: d.legacyAccepted,
-                        accepted: d.accepted,
-                        acceptedVersion: d.acceptedVersion,
-                        acceptedAtMs: d.acceptedAt?.getTime() ?? null,
-                        acceptedRevision: d.acceptedRevision,
-                    }
-                }),
-            )
-            observe(
-                'acceptOnLegacy',
-                await settledDetailed(async () => {
-                    const r = await svc1.acceptConsent(
-                        db1.adapter,
-                        logger,
-                        sess1,
-                        new Headers(),
-                        { documents: [{ document: 'terms', version: 'v1', revision: 'r1' }] },
-                        new Date(3000),
-                    )
-                    const d = r.status!.documents[0]!
-                    const sib = r.status!.documents.find((doc) => doc.document === 'siblingLegacy')!
-                    return {
-                        changed: r.changed,
-                        appended: r.records!.length,
-                        legacyAccepted: d.legacyAccepted,
-                        acceptedAtMs: d.acceptedAt?.getTime() ?? null,
-                        acceptedRevision: d.acceptedRevision,
-                        siblingLegacyAccepted: sib.legacyAccepted,
-                    }
-                }),
-            )
-            observe(
-                'repeatAfterLegacyAccept',
-                await settledDetailed(async () => {
-                    const r = await svc1.acceptConsent(
-                        db1.adapter,
-                        logger,
-                        sess1,
-                        new Headers(),
-                        { documents: [{ document: 'terms', version: 'v1', revision: 'r1' }] },
-                        new Date(3500),
-                    )
-                    return { changed: r.changed, appended: r.records!.length }
-                }),
-            )
-
-            const db2 = createMemoryDb()
-            await db2.adapter.create({
-                model: 'consent',
-                data: {
-                    id: 'seed_1',
-                    userId: 'u_up',
-                    document: 'marketing',
-                    version: 'v1',
-                    action: 'accept',
-                    variant: 'en',
-                    revision: 'rev-old',
-                    createdAt: new Date(5000),
-                },
-            })
-            const opts2 = {
-                documents: {
-                    marketing: {
-                        version: 'v2',
-                        revision: 'rev-new',
-                        required: false,
-                        revocable: true,
-                        effectiveAt: new Date(1000),
+        if (h.op === 'upgrade-revision') {
+            if (h.kind === 'legacy-accept-flow') {
+                const db1 = createMemoryDb()
+                const opts1 = {
+                    documents: {
+                        terms: { version: 'v1', revision: 'r1', effectiveAt: new Date(1000) },
+                        siblingLegacy: { version: 'v1', effectiveAt: new Date(1000) },
                     },
-                },
-            } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-            const cfg2 = mods.schema.buildConsentConfig(opts2)
-            const svc2 = mods.service.createConsentService(opts2, cfg2)
-            const sess2 = {
-                user: { id: 'u_up', email: 'up@example.com' },
-                session: { id: 'sess_up', userId: 'u_up' },
+                    legacyAcceptedAt: new Date(2000),
+                } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                const svc1 = mods.service.createConsentService(opts1, mods.schema.buildConsentConfig(opts1))
+                observe(
+                    'legacyBeforeAccept',
+                    await settledDetailed(async () => {
+                        const r = await svc1.getStatusForActor(
+                            db1.adapter,
+                            { userId: 'alice', user: sess.user, session: sess, headers: new Headers() },
+                            new Date(2500),
+                        )
+                        const d = r.status.documents[0]!
+                        return {
+                            legacyAccepted: d.legacyAccepted,
+                            accepted: d.accepted,
+                            acceptedVersion: d.acceptedVersion,
+                            acceptedAtMs: d.acceptedAt?.getTime() ?? null,
+                            acceptedRevision: d.acceptedRevision,
+                        }
+                    }),
+                )
+                observe(
+                    'acceptOnLegacy',
+                    await settledDetailed(async () => {
+                        const r = await svc1.acceptConsent(
+                            db1.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'terms', version: 'v1', revision: 'r1' }] },
+                            new Date(3000),
+                        )
+                        const d = r.status!.documents[0]!
+                        const sib = r.status!.documents.find((doc) => doc.document === 'siblingLegacy')!
+                        return {
+                            changed: r.changed,
+                            appended: r.records!.length,
+                            legacyAccepted: d.legacyAccepted,
+                            acceptedAtMs: d.acceptedAt?.getTime() ?? null,
+                            acceptedRevision: d.acceptedRevision,
+                            siblingLegacyAccepted: sib.legacyAccepted,
+                        }
+                    }),
+                )
+                observe(
+                    'repeatAfterLegacyAccept',
+                    await settledDetailed(async () => {
+                        const r = await svc1.acceptConsent(
+                            db1.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'terms', version: 'v1', revision: 'r1' }] },
+                            new Date(3500),
+                        )
+                        return { changed: r.changed, appended: r.records!.length }
+                    }),
+                )
+                return
             }
 
-            observe(
-                'beforeUpgradeStatus',
-                await settledDetailed(async () => {
-                    const r = await svc2.getStatusForActor(
-                        db2.adapter,
-                        { userId: 'u_up', user: sess2.user, session: sess2, headers: new Headers() },
-                        new Date(5000),
-                    )
-                    const d = r.status.documents[0]!
-                    return {
-                        accepted: d.accepted,
-                        acceptedVersion: d.acceptedVersion,
-                        acceptedRevision: d.acceptedRevision,
-                        acceptedAtMs: d.acceptedAt?.getTime() ?? null,
-                        variant: d.variant,
-                    }
-                }),
-            )
-            observe(
-                'revokeBadVer',
-                await settledDetailed(() =>
-                    svc2.revokeConsent(
-                        db2.adapter,
-                        logger,
-                        sess2,
-                        new Headers(),
-                        { documents: [{ document: 'marketing', version: 'v999' }] },
-                        new Date(5000),
-                    ),
-                ),
-            )
-            observe(
-                'revokeOldVer',
-                await settledDetailed(async () => {
-                    const r = await svc2.revokeConsent(
-                        db2.adapter,
-                        logger,
-                        sess2,
-                        new Headers(),
-                        { documents: [{ document: 'marketing', version: 'v1' }] },
-                        new Date(5000),
-                    )
-                    return { changed: r.changed, appended: r.records!.length }
-                }),
-            )
-            observe(
-                'revokeNewVer',
-                await settledDetailed(async () => {
-                    const r = await svc2.revokeConsent(
-                        db2.adapter,
-                        logger,
-                        sess2,
-                        new Headers(),
-                        { documents: [{ document: 'marketing', version: 'v2' }] },
-                        new Date(5000),
-                    )
-                    return { changed: r.changed, appended: r.records!.length }
-                }),
-            )
-            observe(
-                'acceptOlderNow',
-                await settledDetailed(async () => {
-                    const r = await svc2.acceptConsent(
-                        db2.adapter,
-                        logger,
-                        sess2,
-                        new Headers(),
-                        {
-                            documents: [
-                                { document: 'marketing', version: 'v2', variant: 'v'.repeat(64), revision: 'rev-new' },
-                            ],
+            if (h.kind === 'stale-upgrade-and-monotonic') {
+                const db2 = createMemoryDb()
+                await db2.adapter.create({
+                    model: 'consent',
+                    data: {
+                        id: 'seed_1',
+                        userId: 'u_up',
+                        document: 'marketing',
+                        version: 'v1',
+                        action: 'accept',
+                        variant: 'en',
+                        revision: 'rev-old',
+                        createdAt: new Date(5000),
+                    },
+                })
+                const opts2 = {
+                    documents: {
+                        marketing: {
+                            version: 'v2',
+                            revision: 'rev-new',
+                            required: false,
+                            revocable: true,
+                            effectiveAt: new Date(1000),
                         },
-                        new Date(4000),
-                    )
-                    return {
-                        changed: r.changed,
-                        createdAtMs: r.records![0]!.createdAt.getTime(),
-                        variantLen: r.records![0]!.variant?.length ?? 0,
-                        revision: r.records![0]!.revision,
-                    }
-                }),
-            )
-            observe(
-                'revokeEqualNow',
-                await settledDetailed(async () => {
-                    const r = await svc2.revokeConsent(
-                        db2.adapter,
-                        logger,
-                        sess2,
-                        new Headers(),
-                        { documents: [{ document: 'marketing' }] },
-                        new Date(5001),
-                    )
-                    return {
-                        changed: r.changed,
-                        createdAtMs: r.records![0]!.createdAt.getTime(),
-                        revision: r.records![0]!.revision,
-                    }
-                }),
-            )
-
-            const db3 = createMemoryDb()
-            const opts3 = {
-                documents: {
-                    docWithRev: {
-                        version: 'v1',
-                        revision: 'doc-rev',
-                        required: false,
-                        revocable: true,
-                        effectiveAt: new Date(1000),
                     },
-                    docNoRev: {
-                        version: 'v1',
-                        required: false,
-                        revocable: true,
-                        effectiveAt: new Date(1000),
+                } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                const svc2 = mods.service.createConsentService(opts2, mods.schema.buildConsentConfig(opts2))
+                const sess2 = {
+                    user: { id: 'u_up', email: 'up@example.com' },
+                    session: { id: 'sess_up', userId: 'u_up' },
+                }
+                observe(
+                    'beforeUpgradeStatus',
+                    await settledDetailed(async () => {
+                        const r = await svc2.getStatusForActor(
+                            db2.adapter,
+                            { userId: 'u_up', user: sess2.user, session: sess2, headers: new Headers() },
+                            new Date(5000),
+                        )
+                        const d = r.status.documents[0]!
+                        return {
+                            accepted: d.accepted,
+                            acceptedVersion: d.acceptedVersion,
+                            acceptedRevision: d.acceptedRevision,
+                            acceptedAtMs: d.acceptedAt?.getTime() ?? null,
+                            variant: d.variant,
+                        }
+                    }),
+                )
+                observe(
+                    'revokeBadVer',
+                    await settledDetailed(() =>
+                        svc2.revokeConsent(
+                            db2.adapter,
+                            logger,
+                            sess2,
+                            new Headers(),
+                            { documents: [{ document: 'marketing', version: 'v999' }] },
+                            new Date(5000),
+                        ),
+                    ),
+                )
+                observe(
+                    'revokeOldVer',
+                    await settledDetailed(async () => {
+                        const r = await svc2.revokeConsent(
+                            db2.adapter,
+                            logger,
+                            sess2,
+                            new Headers(),
+                            { documents: [{ document: 'marketing', version: 'v1' }] },
+                            new Date(5000),
+                        )
+                        return { changed: r.changed, appended: r.records!.length }
+                    }),
+                )
+                observe(
+                    'revokeNewVer',
+                    await settledDetailed(async () => {
+                        const r = await svc2.revokeConsent(
+                            db2.adapter,
+                            logger,
+                            sess2,
+                            new Headers(),
+                            { documents: [{ document: 'marketing', version: 'v2' }] },
+                            new Date(5000),
+                        )
+                        return { changed: r.changed, appended: r.records!.length }
+                    }),
+                )
+                observe(
+                    'acceptOlderNow',
+                    await settledDetailed(async () => {
+                        const r = await svc2.acceptConsent(
+                            db2.adapter,
+                            logger,
+                            sess2,
+                            new Headers(),
+                            {
+                                documents: [
+                                    {
+                                        document: 'marketing',
+                                        version: 'v2',
+                                        variant: 'v'.repeat(64),
+                                        revision: 'rev-new',
+                                    },
+                                ],
+                            },
+                            new Date(4000),
+                        )
+                        return {
+                            changed: r.changed,
+                            createdAtMs: r.records![0]!.createdAt.getTime(),
+                            variantLen: r.records![0]!.variant?.length ?? 0,
+                            revision: r.records![0]!.revision,
+                        }
+                    }),
+                )
+                observe(
+                    'revokeEqualNow',
+                    await settledDetailed(async () => {
+                        const r = await svc2.revokeConsent(
+                            db2.adapter,
+                            logger,
+                            sess2,
+                            new Headers(),
+                            { documents: [{ document: 'marketing' }] },
+                            new Date(5001),
+                        )
+                        return {
+                            changed: r.changed,
+                            createdAtMs: r.records![0]!.createdAt.getTime(),
+                            revision: r.records![0]!.revision,
+                        }
+                    }),
+                )
+                return
+            }
+
+            if (h.kind === 'revoke-fallbacks-and-variant') {
+                const db3 = createMemoryDb()
+                const opts3 = {
+                    documents: {
+                        docWithRev: {
+                            version: 'v1',
+                            revision: 'doc-rev',
+                            required: false,
+                            revocable: true,
+                            effectiveAt: new Date(1000),
+                        },
+                        docNoRev: {
+                            version: 'v1',
+                            required: false,
+                            revocable: true,
+                            effectiveAt: new Date(1000),
+                        },
                     },
-                },
-                legacyAcceptedAt: new Date(1000),
-            } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-            const cfg3 = mods.schema.buildConsentConfig(opts3)
-            const svc3 = mods.service.createConsentService(opts3, cfg3)
-            const sess3 = makeSession(false)
-
-            observe(
-                'revokeRevisionFallbacks',
-                await settledDetailed(async () => {
-                    const rDocRev = await svc3.revokeConsent(
-                        db3.adapter,
-                        logger,
-                        sess3,
-                        new Headers(),
-                        { documents: [{ document: 'docWithRev' }] },
-                        new Date(2000),
-                    )
-                    const rNull = await svc3.revokeConsent(
-                        db3.adapter,
-                        logger,
-                        sess3,
-                        new Headers(),
-                        { documents: [{ document: 'docNoRev' }] },
-                        new Date(2000),
-                    )
-                    await svc3.acceptConsent(
-                        db3.adapter,
-                        logger,
-                        sess3,
-                        new Headers(),
-                        { documents: [{ document: 'docWithRev', version: 'v1', revision: 'doc-rev' }] },
-                        new Date(2500),
-                    )
-                    const rExplicit = await svc3.revokeConsent(
-                        db3.adapter,
-                        logger,
-                        sess3,
-                        new Headers(),
-                        { documents: [{ document: 'docWithRev', revision: 'r-override' }] },
-                        new Date(3000),
-                    )
-                    return {
-                        siblingLegacyAcceptedDuringRevoke: rDocRev.status!.documents[1]!.legacyAccepted,
-                        fromDocRevision: rDocRev.records![0]!.revision,
-                        fromNullChain: rNull.records![0]!.revision,
-                        fromExplicitOverride: rExplicit.records![0]!.revision,
-                    }
-                }),
-            )
-
-            observe(
-                'variantEmpty',
-                await settledDetailed(() =>
-                    svc3.acceptConsent(
-                        db3.adapter,
-                        logger,
-                        sess3,
-                        new Headers(),
-                        { documents: [{ document: 'docNoRev', version: 'v1', variant: '' }] },
-                        new Date(4000),
+                    legacyAcceptedAt: new Date(1000),
+                } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
+                const svc3 = mods.service.createConsentService(opts3, mods.schema.buildConsentConfig(opts3))
+                observe(
+                    'revokeRevisionFallbacks',
+                    await settledDetailed(async () => {
+                        const rDocRev = await svc3.revokeConsent(
+                            db3.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'docWithRev' }] },
+                            new Date(2000),
+                        )
+                        const rNull = await svc3.revokeConsent(
+                            db3.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'docNoRev' }] },
+                            new Date(2000),
+                        )
+                        await svc3.acceptConsent(
+                            db3.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'docWithRev', version: 'v1', revision: 'doc-rev' }] },
+                            new Date(2500),
+                        )
+                        const rExplicit = await svc3.revokeConsent(
+                            db3.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'docWithRev', revision: 'r-override' }] },
+                            new Date(3000),
+                        )
+                        return {
+                            siblingLegacyAcceptedDuringRevoke: rDocRev.status!.documents[1]!.legacyAccepted,
+                            fromDocRevision: rDocRev.records![0]!.revision,
+                            fromNullChain: rNull.records![0]!.revision,
+                            fromExplicitOverride: rExplicit.records![0]!.revision,
+                        }
+                    }),
+                )
+                observe(
+                    'variantEmpty',
+                    await settledDetailed(() =>
+                        svc3.acceptConsent(
+                            db3.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'docNoRev', version: 'v1', variant: '' }] },
+                            new Date(4000),
+                        ),
                     ),
-                ),
-            )
-            observe(
-                'variantTooLong',
-                await settledDetailed(() =>
-                    svc3.acceptConsent(
-                        db3.adapter,
-                        logger,
-                        sess3,
-                        new Headers(),
-                        { documents: [{ document: 'docNoRev', version: 'v1', variant: 'a'.repeat(65) }] },
-                        new Date(4000),
+                )
+                observe(
+                    'variantTooLong',
+                    await settledDetailed(() =>
+                        svc3.acceptConsent(
+                            db3.adapter,
+                            logger,
+                            sess,
+                            new Headers(),
+                            { documents: [{ document: 'docNoRev', version: 'v1', variant: 'a'.repeat(65) }] },
+                            new Date(4000),
+                        ),
                     ),
-                ),
-            )
+                )
+                return
+            }
 
             const mapDoc = {
                 id: 'm',
@@ -3238,7 +3385,7 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
             return
         }
 
-        if (h.testCase === 'assert-scopes-and-list-edges') {
+        if (h.op === 'assert-list') {
             const db = createMemoryDb()
             const opts = {
                 documents: {
@@ -3279,104 +3426,112 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     },
                 },
             } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-            const cfg = mods.schema.buildConsentConfig(opts)
-            const svc = mods.service.createConsentService(opts, cfg)
-            const sess = makeSession(false)
+            const svc = mods.service.createConsentService(opts, mods.schema.buildConsentConfig(opts))
 
-            await svc.acceptConsent(
-                db.adapter,
-                logger,
-                sess,
-                new Headers(),
-                { documents: [{ document: 'terms', version: 'v1' }] },
-                new Date(1500),
-            )
-
-            observe(
-                'assertUnknown',
-                await settledDetailed(() =>
-                    svc.assertConsentForActor(
-                        db.adapter,
-                        {
-                            userId: 'alice',
-                            user: sess.user,
-                            session: sess,
-                            headers: new Headers(),
-                            documents: ['terms', 'missing'],
-                        },
-                        new Date(2000),
+            if (h.kind === 'assert-scopes-grace') {
+                await svc.acceptConsent(
+                    db.adapter,
+                    logger,
+                    sess,
+                    new Headers(),
+                    { documents: [{ document: 'terms', version: 'v1' }] },
+                    new Date(1500),
+                )
+                observe(
+                    'assertUnknown',
+                    await settledDetailed(() =>
+                        svc.assertConsentForActor(
+                            db.adapter,
+                            {
+                                userId: 'alice',
+                                user: sess.user,
+                                session: sess,
+                                headers: new Headers(),
+                                documents: ['terms', 'missing'],
+                            },
+                            new Date(2000),
+                        ),
                     ),
-                ),
-            )
-            observe(
-                'assertMultiScopes',
-                await settledDetailed(() =>
-                    svc.assertConsentForActor(
-                        db.adapter,
-                        {
-                            userId: 'alice',
-                            user: sess.user,
-                            session: sess,
-                            headers: new Headers(),
-                            scopes: ['s1', 's2'],
-                        },
-                        new Date(2000),
+                )
+                observe(
+                    'assertMultiScopes',
+                    await settledDetailed(() =>
+                        svc.assertConsentForActor(
+                            db.adapter,
+                            {
+                                userId: 'alice',
+                                user: sess.user,
+                                session: sess,
+                                headers: new Headers(),
+                                scopes: ['s1', 's2'],
+                            },
+                            new Date(2000),
+                        ),
                     ),
-                ),
-            )
-            observe(
-                'assertGraceExcluded',
-                await settledDetailed(async () => {
-                    const status = await svc.assertConsentForActor(
-                        db.adapter,
-                        {
-                            userId: 'alice',
-                            user: sess.user,
-                            session: sess,
-                            headers: new Headers(),
-                            documents: ['grace'],
-                            includeGracePeriod: false,
-                        },
-                        new Date(2000),
-                    )
-                    return { ok: true, pendingCount: status.pendingDocuments.length, needsConsent: status.needsConsent }
-                }),
-            )
-            observe(
-                'assertGraceIncluded',
-                await settledDetailed(() =>
-                    svc.assertConsentForActor(
-                        db.adapter,
-                        {
-                            userId: 'alice',
-                            user: sess.user,
-                            session: sess,
-                            headers: new Headers(),
-                            documents: ['grace'],
-                            includeGracePeriod: true,
-                        },
-                        new Date(2000),
+                )
+                observe(
+                    'assertGraceExcluded',
+                    await settledDetailed(async () => {
+                        const status = await svc.assertConsentForActor(
+                            db.adapter,
+                            {
+                                userId: 'alice',
+                                user: sess.user,
+                                session: sess,
+                                headers: new Headers(),
+                                documents: ['grace'],
+                                includeGracePeriod: false,
+                            },
+                            new Date(2000),
+                        )
+                        return {
+                            ok: true,
+                            pendingCount: status.pendingDocuments.length,
+                            needsConsent: status.needsConsent,
+                        }
+                    }),
+                )
+                observe(
+                    'assertGraceIncluded',
+                    await settledDetailed(() =>
+                        svc.assertConsentForActor(
+                            db.adapter,
+                            {
+                                userId: 'alice',
+                                user: sess.user,
+                                session: sess,
+                                headers: new Headers(),
+                                documents: ['grace'],
+                                includeGracePeriod: true,
+                            },
+                            new Date(2000),
+                        ),
                     ),
-                ),
-            )
-            observe(
-                'assertFutureNotActive',
-                await settledDetailed(async () => {
-                    const status = await svc.assertConsentForActor(
-                        db.adapter,
-                        {
-                            userId: 'alice',
-                            user: sess.user,
-                            session: sess,
-                            headers: new Headers(),
-                            documents: ['future'],
-                            includeGracePeriod: true,
-                        },
-                        new Date(2000),
-                    )
-                    return { ok: true, pendingCount: status.pendingDocuments.length, needsConsent: status.needsConsent }
-                }),
-            )
+                )
+                observe(
+                    'assertFutureNotActive',
+                    await settledDetailed(async () => {
+                        const status = await svc.assertConsentForActor(
+                            db.adapter,
+                            {
+                                userId: 'alice',
+                                user: sess.user,
+                                session: sess,
+                                headers: new Headers(),
+                                documents: ['future'],
+                                includeGracePeriod: true,
+                            },
+                            new Date(2000),
+                        )
+                        return {
+                            ok: true,
+                            pendingCount: status.pendingDocuments.length,
+                            needsConsent: status.needsConsent,
+                        }
+                    }),
+                )
+                return
+            }
 
             for (let i = 0; i < 51; i++) {
                 await db.adapter.create({
@@ -3393,7 +3548,6 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     },
                 })
             }
-
             observe(
                 'listUnknownDoc',
                 await settledDetailed(() =>
@@ -3446,7 +3600,7 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
             return
         }
 
-        if (h.testCase === 'transfer-edges-and-partial-fields') {
+        if (h.op === 'transfer-edges') {
             const db = createMemoryDb()
             let findManyCalls = 0
             const createdPayloads: {
@@ -3481,7 +3635,6 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     return res
                 }) as DBAdapter['create'],
             }
-
             const transferCtxArgs: unknown[] = []
             let afterHookCount = 0
             const opts = {
@@ -3511,42 +3664,42 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     },
                 },
             } as unknown as Parameters<typeof mods.schema.buildConsentConfig>[0]
-            const cfg = mods.schema.buildConsentConfig(opts)
-            const svc = mods.service.createConsentService(opts, cfg)
+            const svc = mods.service.createConsentService(opts, mods.schema.buildConsentConfig(opts))
 
-            findManyCalls = 0
-            const rUnknown = await settledDetailed(() =>
-                svc.transferUserConsents(spiedAdapter, logger, {
-                    fromUserId: 'u1',
-                    toUserId: 'u1',
-                    headers: new Headers(),
-                    documents: ['unknown'],
-                }),
-            )
-            observe('unknownBeforeSameUser', { outcome: rUnknown, findManyCalls })
-
-            findManyCalls = 0
-            const rSame = await settledDetailed(async () => {
-                const tr = await svc.transferUserConsents(spiedAdapter, logger, {
-                    fromUserId: 'u1',
-                    toUserId: 'u1',
-                    headers: new Headers(),
-                    documents: ['terms'],
+            if (h.kind === 'fast-paths') {
+                findManyCalls = 0
+                const rUnknown = await settledDetailed(() =>
+                    svc.transferUserConsents(spiedAdapter, logger, {
+                        fromUserId: 'u1',
+                        toUserId: 'u1',
+                        headers: new Headers(),
+                        documents: ['unknown'],
+                    }),
+                )
+                observe('unknownBeforeSameUser', { outcome: rUnknown, findManyCalls })
+                findManyCalls = 0
+                const rSame = await settledDetailed(async () => {
+                    const tr = await svc.transferUserConsents(spiedAdapter, logger, {
+                        fromUserId: 'u1',
+                        toUserId: 'u1',
+                        headers: new Headers(),
+                        documents: ['terms'],
+                    })
+                    return { transferred: tr.transferred, recordsLength: tr.records.length, hooks: tr.hooks }
                 })
-                return { transferred: tr.transferred, recordsLength: tr.records.length, hooks: tr.hooks }
-            })
-            observe('sameUserFastReturn', { outcome: rSame, findManyCalls })
-
-            findManyCalls = 0
-            const rEmpty = await settledDetailed(async () => {
-                const tr = await svc.transferUserConsents(spiedAdapter, logger, {
-                    fromUserId: 'empty_src',
-                    toUserId: 'u2',
-                    headers: new Headers(),
+                observe('sameUserFastReturn', { outcome: rSame, findManyCalls })
+                findManyCalls = 0
+                const rEmpty = await settledDetailed(async () => {
+                    const tr = await svc.transferUserConsents(spiedAdapter, logger, {
+                        fromUserId: 'empty_src',
+                        toUserId: 'u2',
+                        headers: new Headers(),
+                    })
+                    return { transferred: tr.transferred, recordsLength: tr.records.length, hooks: tr.hooks }
                 })
-                return { transferred: tr.transferred, recordsLength: tr.records.length, hooks: tr.hooks }
-            })
-            observe('emptySourceSingleQuery', { outcome: rEmpty, findManyCalls })
+                observe('emptySourceSingleQuery', { outcome: rEmpty, findManyCalls })
+                return
+            }
 
             await db.adapter.create({
                 model: 'consent',
@@ -3679,7 +3832,6 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
                     }
                 }),
             )
-
             observe(
                 'transferSecondRunAllExisting',
                 await settledDetailed(async () => {
@@ -3699,8 +3851,8 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
             return
         }
 
+        // op === 'load-rows'
         const baseAdapter = createMemoryDb().adapter
-
         const runLoadMock = async (handler: (pageIdx: number) => readonly Record<string, unknown>[]) => {
             const calls: { where: readonly Where[] | undefined; limit: number | undefined; sortBy: unknown }[] = []
             const adapter: DBAdapter = {
@@ -3715,68 +3867,74 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
             return { calls, loaded }
         }
 
-        observe(
-            'twoPages501Rows',
-            await settledDetailed(async () => {
-                const { calls, loaded } = await runLoadMock((pageIdx) => {
-                    if (pageIdx === 0) {
-                        return Array.from({ length: 500 }, (_, i) =>
-                            makeLoadMockRow(`r${String(i + 1).padStart(3, '0')}`, 10_000 + i),
-                        )
+        if (h.kind === 'two-pages-501') {
+            observe(
+                'twoPages501Rows',
+                await settledDetailed(async () => {
+                    const { calls, loaded } = await runLoadMock((pageIdx) => {
+                        if (pageIdx === 0)
+                            return Array.from({ length: 500 }, (_, i) =>
+                                makeLoadMockRow(`r${String(i + 1).padStart(3, '0')}`, 10_000 + i),
+                            )
+                        if (pageIdx === 1) return [makeLoadMockRow('r501', 5000)]
+                        return []
+                    })
+                    return {
+                        calls: calls.length,
+                        firstLimit: calls[0]!.limit,
+                        firstSortBy: calls[0]!.sortBy,
+                        firstWhere: calls[0]!.where,
+                        secondWhere: calls[1]!.where,
+                        total: loaded.length,
+                        firstId: loaded[0]!.id,
+                        lastId: loaded.at(-1)!.id,
                     }
-                    if (pageIdx === 1) return [makeLoadMockRow('r501', 5000)]
-                    return []
-                })
-                return {
-                    calls: calls.length,
-                    firstLimit: calls[0]!.limit,
-                    firstSortBy: calls[0]!.sortBy,
-                    firstWhere: calls[0]!.where,
-                    secondWhere: calls[1]!.where,
-                    total: loaded.length,
-                    firstId: loaded[0]!.id,
-                    lastId: loaded.at(-1)!.id,
-                }
-            }),
-        )
-
-        observe(
-            'tailEmptyIdStops',
-            await settledDetailed(async () => {
-                const { calls, loaded } = await runLoadMock(() =>
-                    Array.from({ length: 500 }, (_, i) => makeLoadMockRow(i === 499 ? '' : `e${i}`, 1000 + i)),
-                )
-                return { calls: calls.length, total: loaded.length }
-            }),
-        )
-
-        observe(
-            'stuckCursorStops',
-            await settledDetailed(async () => {
-                const { calls, loaded } = await runLoadMock((pageIdx) => {
-                    if (pageIdx === 0) {
-                        return Array.from({ length: 500 }, (_, i) =>
-                            makeLoadMockRow(i === 499 ? 'c500' : `a${i}`, 1000 + i),
-                        )
-                    }
-                    return Array.from({ length: 500 }, (_, i) =>
-                        makeLoadMockRow(i === 499 ? 'c500' : `b${i}`, 2000 + i),
+                }),
+            )
+            return
+        }
+        if (h.kind === 'tail-empty') {
+            observe(
+                'tailEmptyIdStops',
+                await settledDetailed(async () => {
+                    const { calls, loaded } = await runLoadMock(() =>
+                        Array.from({ length: 500 }, (_, i) => makeLoadMockRow(i === 499 ? '' : `e${i}`, 1000 + i)),
                     )
-                })
-                return { calls: calls.length, total: loaded.length }
-            }),
-        )
-
-        observe(
-            'cap200PagesStops',
-            await settledDetailed(async () => {
-                const { calls, loaded } = await runLoadMock((pageIdx) =>
-                    Array.from({ length: 500 }, (_, i) => makeLoadMockRow(`p${pageIdx}-${i}`, pageIdx * 1000 + i)),
-                )
-                return { calls: calls.length, total: loaded.length }
-            }),
-        )
-
+                    return { calls: calls.length, total: loaded.length }
+                }),
+            )
+            return
+        }
+        if (h.kind === 'stuck-cursor') {
+            observe(
+                'stuckCursorStops',
+                await settledDetailed(async () => {
+                    const { calls, loaded } = await runLoadMock((pageIdx) =>
+                        pageIdx === 0
+                            ? Array.from({ length: 500 }, (_, i) =>
+                                  makeLoadMockRow(i === 499 ? 'c500' : `a${i}`, 1000 + i),
+                              )
+                            : Array.from({ length: 500 }, (_, i) =>
+                                  makeLoadMockRow(i === 499 ? 'c500' : `b${i}`, 2000 + i),
+                              ),
+                    )
+                    return { calls: calls.length, total: loaded.length }
+                }),
+            )
+            return
+        }
+        if (h.kind === 'cap-200') {
+            observe(
+                'cap200PagesStops',
+                await settledDetailed(async () => {
+                    const { calls, loaded } = await runLoadMock((pageIdx) =>
+                        Array.from({ length: 500 }, (_, i) => makeLoadMockRow(`p${pageIdx}-${i}`, pageIdx * 1000 + i)),
+                    )
+                    return { calls: calls.length, total: loaded.length }
+                }),
+            )
+            return
+        }
         observe(
             'equalCreatedAtUtf8Tiebreak',
             await settledDetailed(async () => {
@@ -3794,13 +3952,13 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
         {
             name: 'loadUserConsentRows uses numeric sort instead of UTF-8 tiebreak',
             law: 'service/boundaries-and-legacy',
-            history: { constructed: 'load-rows-pagination-and-tiebreak' },
+            history: { constructed: 'load-rows-utf8-tiebreak' },
             corrupt: (trace) => replaceAt(trace, 'equalCreatedAtUtf8Tiebreak', () => ({ returned: ['3', '2', '10'] })),
         },
         {
             name: 'transferUserConsents queries source when fromUserId === toUserId',
             law: 'service/boundaries-and-legacy',
-            history: { constructed: 'transfer-edges-and-partial-fields' },
+            history: { constructed: 'transfer-fast-paths' },
             corrupt: (trace) =>
                 replaceAt(trace, 'sameUserFastReturn', (cur) => ({
                     ...(cur as Record<string, unknown>),
@@ -3810,46 +3968,132 @@ oracleProperty<ServiceBoundaryHistory, readonly Entry[]>({
     ],
 })
 
-type FieldCase =
+// Hoist static Zod schemas and 10k-node budget templates out of fast-check drivers.
+const Z_STR = z.string()
+const Z_NUM = z.number()
+const Z_ENUM_OK = z.enum(['OK'])
+const Z_ENUM_ONLY_OK = z.enum(['only-ok'])
+const Z_UPPER_TRANSFORM = z.string().transform((s) => s.toUpperCase())
+const Z_PREPROCESS_REQ = z.preprocess((val) => val ?? 'from-val', z.string())
+
+function makeBudget10k(val: unknown, extra: boolean): Record<string, unknown> {
+    const out: Record<string, unknown> = {}
+    for (let i = 0; i < 9999; i++) out[`k${i}`] = val
+    if (extra) out.extra = val
+    return out
+}
+
+const BUDGET_NUM_OK = makeBudget10k(1, false)
+const BUDGET_NUM_OVER = makeBudget10k(1, true)
+const BUDGET_UNDEF_OK = makeBudget10k(undefined, false)
+const BUDGET_UNDEF_OVER = makeBudget10k(undefined, true)
+
+type JsonFieldShape =
     | 'valid-json-iso'
+    | 'null-optional-json'
+    | 'number-array-ok'
     | 'cyclic-json'
     | 'proto-json'
     | 'nan-json'
     | 'deep-json'
     | 'bad-output-validator'
     | 'resolve-throws'
-    | 'null-optional-json'
-    | 'number-array-ok'
     | 'transform-invalid'
-    | 'normalize-json-and-revisions-boundaries'
-    | 'validate-and-wrap-config-errors'
-    | 'prepare-and-present-branches'
-    | 'wrap-json-and-transforms-edge'
 
-interface FieldsHistory {
-    readonly testCase: FieldCase
-}
+type FieldsHistory =
+    | { readonly op: 'json-field'; readonly shape: JsonFieldShape }
+    | { readonly op: 'node-budget'; readonly withUndefined: boolean; readonly exceed: boolean }
+    | {
+          readonly op: 'normalize-primitives-and-revs'
+          readonly mode: 'plain-prim-containers' | 'arrays-objects-depth' | 'revisions-map'
+      }
+    | { readonly op: 'validate-wrap-config'; readonly mode: 'key-collisions' | 'storage-resolvers-transforms' }
+    | {
+          readonly op: 'prepare-present'
+          readonly mode: 'matches-and-limits' | 'defaults-and-validators' | 'resolve-and-present'
+      }
+    | { readonly op: 'wrap-json-and-transforms'; readonly mode: 'wrap-json-output' | 'transform-inputs' }
 
 const FIELD_STATES = [
-    'valid-json-iso',
-    'cyclic-json',
-    'proto-json',
-    'nan-json',
-    'deep-json',
-    'bad-output-validator',
-    'resolve-throws',
-    'null-optional-json',
-    'number-array-ok',
-    'transform-invalid',
-    'normalize-json-and-revisions-boundaries',
-    'validate-and-wrap-config-errors',
-    'prepare-and-present-branches',
-    'wrap-json-and-transforms-edge',
+    'json-field-ok',
+    'json-field-rejected',
+    'node-budget-ok',
+    'node-budget-exceeded',
+    'normalize-revs',
+    'validate-config-errors',
+    'prepare-present-matrix',
+    'wrap-json-transforms',
 ] as const
 
-const fieldsHistoryArb: fc.Arbitrary<FieldsHistory> = fc.record({
-    testCase: fc.constantFrom<FieldCase>(...FIELD_STATES),
-})
+type FieldState = (typeof FIELD_STATES)[number]
+
+const fieldsHistoryArb: fc.Arbitrary<FieldsHistory> = weighted(
+    [
+        4,
+        fc.record({
+            op: fc.constant('json-field' as const),
+            shape: fc.constantFrom<JsonFieldShape>(
+                'valid-json-iso',
+                'null-optional-json',
+                'number-array-ok',
+                'cyclic-json',
+                'proto-json',
+                'nan-json',
+                'deep-json',
+                'bad-output-validator',
+                'resolve-throws',
+                'transform-invalid',
+            ),
+        }),
+    ],
+    [
+        1,
+        fc.record({
+            op: fc.constant('node-budget' as const),
+            withUndefined: fc.boolean(),
+            exceed: fc.boolean(),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('normalize-primitives-and-revs' as const),
+            mode: fc.constantFrom<'plain-prim-containers' | 'arrays-objects-depth' | 'revisions-map'>(
+                'plain-prim-containers',
+                'arrays-objects-depth',
+                'revisions-map',
+            ),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('validate-wrap-config' as const),
+            mode: fc.constantFrom<'key-collisions' | 'storage-resolvers-transforms'>(
+                'key-collisions',
+                'storage-resolvers-transforms',
+            ),
+        }),
+    ],
+    [
+        4,
+        fc.record({
+            op: fc.constant('prepare-present' as const),
+            mode: fc.constantFrom<'matches-and-limits' | 'defaults-and-validators' | 'resolve-and-present'>(
+                'matches-and-limits',
+                'defaults-and-validators',
+                'resolve-and-present',
+            ),
+        }),
+    ],
+    [
+        3,
+        fc.record({
+            op: fc.constant('wrap-json-and-transforms' as const),
+            mode: fc.constantFrom<'wrap-json-output' | 'transform-inputs'>('wrap-json-output', 'transform-inputs'),
+        }),
+    ],
+)
 
 function invalidFields400(message: string) {
     return {
@@ -3861,22 +4105,20 @@ function invalidFields400(message: string) {
 }
 
 function modelFields(h: FieldsHistory): readonly Entry[] {
-    switch (h.testCase) {
-        case 'valid-json-iso':
+    if (h.op === 'json-field') {
+        if (h.shape === 'valid-json-iso')
             return [['res', { returned: { payload: { at: '2026-01-01T00:00:00.000Z' } } }]]
-        case 'null-optional-json':
-            return [['res', { returned: { wrappedNull: null } }]]
-        case 'number-array-ok':
-            return [['res', { returned: { nums: [1, 2, 3] } }]]
-        case 'cyclic-json':
+        if (h.shape === 'null-optional-json') return [['res', { returned: { wrappedNull: null } }]]
+        if (h.shape === 'number-array-ok') return [['res', { returned: { nums: [1, 2, 3] } }]]
+        if (h.shape === 'cyclic-json') {
             return [['res', invalidFields400('Consent fields payload is not serializable or exceeds size limit')]]
-        case 'proto-json':
-        case 'nan-json':
-        case 'deep-json':
+        }
+        if (h.shape === 'proto-json' || h.shape === 'nan-json' || h.shape === 'deep-json') {
             return [['res', invalidFields400('Invalid JSON consent field: payload')]]
-        case 'transform-invalid':
+        }
+        if (h.shape === 'transform-invalid')
             return [['res', invalidFields400('Invalid transformed consent field: count')]]
-        case 'bad-output-validator':
+        if (h.shape === 'bad-output-validator') {
             return [
                 [
                     'res',
@@ -3888,19 +4130,24 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                     },
                 ],
             ]
-        case 'resolve-throws':
-            return [
-                [
-                    'res',
-                    {
-                        threw: 'APIError',
-                        statusCode: 500,
-                        code: 'CONSENT_RESOLVE_FAILED',
-                        message: 'Failed to resolve managed consent field: computed',
-                    },
-                ],
-            ]
-        case 'normalize-json-and-revisions-boundaries':
+        }
+        return [
+            [
+                'res',
+                {
+                    threw: 'APIError',
+                    statusCode: 500,
+                    code: 'CONSENT_RESOLVE_FAILED',
+                    message: 'Failed to resolve managed consent field: computed',
+                },
+            ],
+        ]
+    }
+    if (h.op === 'node-budget') {
+        return [['res', { ok: !h.exceed }]]
+    }
+    if (h.op === 'normalize-primitives-and-revs') {
+        if (h.mode === 'plain-prim-containers') {
             return [
                 [
                     'res',
@@ -3919,6 +4166,16 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                             { ok: false },
                         ],
                         dagOk: { ok: true, value: { a: { x: 1 }, b: { x: 1 } } },
+                        containerChecks: [undefined, undefined, { x: 1 }, [1]],
+                    },
+                ],
+            ]
+        }
+        if (h.mode === 'arrays-objects-depth') {
+            return [
+                [
+                    'res',
+                    {
                         cyclicArrayOk: false,
                         cyclicObjectOk: false,
                         arrayBadCases: [false, false, false, false, false, false, false],
@@ -3927,27 +4184,32 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                         objectWithUndefinedProp: { ok: true, value: { kept: 1 } },
                         depth20Ok: true,
                         depth21Fail: false,
-                        nodeBudget10000Ok: true,
-                        nodeBudget10001Fail: false,
-                        nodeBudgetUndef10000Ok: true,
-                        nodeBudgetUndef10001Fail: false,
-                        containerChecks: [undefined, undefined, { x: 1 }, [1]],
-                        revisionsValid: [null, null, { en: 'r1', ['k'.repeat(64)]: 'v'.repeat(512) }],
-                        revisionsErrors: [
-                            'Invalid revisions map: expected a plain object',
-                            'Invalid revisions map: expected a plain object',
-                            'Invalid revisions map: cannot be empty',
-                            'Invalid revisions variant key: __proto__',
-                            'Invalid revisions variant key: ',
-                            `Invalid revisions variant key: ${'k'.repeat(65)}`,
-                            'Invalid revision value for variant: en',
-                            'Invalid revision value for variant: en',
-                            'Invalid revision value for variant: en',
-                        ],
                     },
                 ],
             ]
-        case 'validate-and-wrap-config-errors':
+        }
+        return [
+            [
+                'res',
+                {
+                    revisionsValid: [null, null, { en: 'r1', ['k'.repeat(64)]: 'v'.repeat(512) }],
+                    revisionsErrors: [
+                        'Invalid revisions map: expected a plain object',
+                        'Invalid revisions map: expected a plain object',
+                        'Invalid revisions map: cannot be empty',
+                        'Invalid revisions variant key: __proto__',
+                        'Invalid revisions variant key: ',
+                        `Invalid revisions variant key: ${'k'.repeat(65)}`,
+                        'Invalid revision value for variant: en',
+                        'Invalid revision value for variant: en',
+                        'Invalid revision value for variant: en',
+                    ],
+                },
+            ],
+        ]
+    }
+    if (h.op === 'validate-wrap-config') {
+        if (h.mode === 'key-collisions') {
             return [
                 [
                     'res',
@@ -3971,32 +4233,38 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                             'Unsafe or colliding consent field: f2',
                             'Unsafe or colliding consent field: CustomCol',
                         ],
-                        validatedSchemaMeta: {
-                            requiredIsTrue: true,
-                            hasValidatorInput: true,
-                            hasValidatorOutput: true,
-                        },
                         max48KeyOk: true,
-                        storageTypeErrors: [
-                            'Unsupported consent field storage type: big',
-                            'Unsupported consent field storage type: emptyEnum',
-                            'Unsupported consent field storage type: badEnum',
-                            'Unsupported consent field storage type: objType',
-                        ],
-                        validEnumOk: true,
-                        conflictingValidatorsErr: 'Conflicting consent input validators on field: clash',
-                        invalidResolveErr: 'Invalid resolve handler on consent field: badRes',
-                        resolveNeedsInputFalseErr: 'consent resolve requires input: false on field: clientRes',
-                        missingDefaultOrResolveErr:
-                            'Required non-input consent field needs a defaultValue or resolve: orphan',
-                        optionalNonInputNoDefaultOk: true,
-                        nonJsonOptionalOutputNullSkipsTransform: null,
-                        nonJsonOptionalOutputNonNullRuns: 'HI',
-                        validStringArray: true,
                     },
                 ],
             ]
-        case 'prepare-and-present-branches':
+        }
+        return [
+            [
+                'res',
+                {
+                    validatedSchemaMeta: { requiredIsTrue: true, hasValidatorInput: true, hasValidatorOutput: true },
+                    storageTypeErrors: [
+                        'Unsupported consent field storage type: big',
+                        'Unsupported consent field storage type: emptyEnum',
+                        'Unsupported consent field storage type: badEnum',
+                        'Unsupported consent field storage type: objType',
+                    ],
+                    validEnumOk: true,
+                    conflictingValidatorsErr: 'Conflicting consent input validators on field: clash',
+                    invalidResolveErr: 'Invalid resolve handler on consent field: badRes',
+                    resolveNeedsInputFalseErr: 'consent resolve requires input: false on field: clientRes',
+                    missingDefaultOrResolveErr:
+                        'Required non-input consent field needs a defaultValue or resolve: orphan',
+                    optionalNonInputNoDefaultOk: true,
+                    nonJsonOptionalOutputNullSkipsTransform: null,
+                    nonJsonOptionalOutputNonNullRuns: 'HI',
+                    validStringArray: true,
+                },
+            ],
+        ]
+    }
+    if (h.op === 'prepare-present') {
+        if (h.mode === 'matches-and-limits') {
             return [
                 [
                     'res',
@@ -4040,6 +4308,15 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                         utf8OverMaxBytesErr: invalidFields400(
                             'Consent fields payload is not serializable or exceeds size limit',
                         ),
+                    },
+                ],
+            ]
+        }
+        if (h.mode === 'defaults-and-validators') {
+            return [
+                [
+                    'res',
+                    {
                         spoofManagedRejected: invalidFields400(
                             'Managed consent field cannot be supplied by client: secret',
                         ),
@@ -4070,84 +4347,101 @@ function modelFields(h: FieldsHistory): readonly Entry[] {
                         invalidDateStringErr: invalidFields400('Invalid value for consent field: dateField'),
                         invalidScalarJsonErr: invalidFields400('Invalid JSON consent field: plainJson'),
                         invalidNumberTypeErr: invalidFields400('Invalid value for consent field: optNum'),
-                        resolveExecution: {
-                            returned: {
-                                base: 'in',
-                                seenFrozen: true,
-                                seenBaseInChanges: 'in',
-                                optNull: null,
-                                resDateOk: true,
-                                resJson: { tag: 'ok' },
-                            },
-                        },
-                        resolveApiErrPassthrough: {
-                            threw: 'APIError',
-                            statusCode: 403,
-                            code: 'RES_DENY',
-                            message: 'denied in resolve',
-                        },
-                        resolveRequiredEmptyErr: invalidFields400('Resolved consent field cannot be empty: reqRes'),
-                        resolveInvalidJsonErr: invalidFields400('Invalid resolved JSON consent field: resJson'),
-                        resolveInvalidScalarErr: invalidFields400('Invalid resolved value for consent field: resNum'),
-                        resolveExceedsMaxBytesErr: invalidFields400(
-                            'Consent fields payload is not serializable or exceeds size limit',
-                        ),
-                        presentOk: {
-                            returned: {
-                                shown: 'VAL',
-                                missingCol: null,
-                                undefToNull: null,
-                                hasHidden: false,
-                            },
-                        },
-                        presentApiErrPassthrough: {
-                            threw: 'APIError',
-                            statusCode: 422,
-                            code: 'OUT_API',
-                            message: 'custom output api err',
-                        },
-                        presentThrownGenericErr: {
-                            threw: 'APIError',
-                            statusCode: 500,
-                            code: 'CONSENT_OUTPUT_ERROR',
-                            message: 'Stored consent field failed output validation: tag',
-                        },
                     },
                 ],
             ]
-        case 'wrap-json-and-transforms-edge':
-            return [
-                [
-                    'res',
-                    {
-                        stringUntouchedSameRef: true,
-                        reqJsonNullStringKept: 'null',
-                        reqJsonNullKept: null,
-                        optJsonExistingSkippedOnNullStr: null,
-                        optJsonWhitespaceNull: null,
-                        optJsonBadJsonRetained: '{bad',
-                        optJsonStringArrayParsed: ['a', 'b'],
-                        requiredArrNullStrRetained: 'null',
-                        requiredJsonExistingNullTransformed: 'null',
-                        optJsonExistingReturnsUndef: undefined,
-                        optJsonExistingReturnsObject: { k: 1 },
-                        existingObjWithToStringKept: 'keep',
-                        optTransformInputNull: { returned: null },
-                        optTransformInputNonNull: { returned: 'ran-hi' },
-                        strTransformOk: { returned: 'trimmed' },
-                        optJsonTransformNull: { returned: null },
-                        jsonTransformStripsUndefined: { returned: { ok: true, hasDropMe: false } },
-                        transformJsonValid: { returned: { ok: true } },
-                        transformJsonInvalid: invalidFields400('Invalid transformed consent field: j'),
-                        transformNumInvalid: invalidFields400('Invalid transformed consent field: n'),
-                    },
-                ],
-            ]
-        default: {
-            const impossible: never = h.testCase
-            throw new Error(`Unhandled field test case: ${String(impossible)}`)
         }
+        return [
+            [
+                'res',
+                {
+                    resolveExecution: {
+                        returned: {
+                            base: 'in',
+                            seenFrozen: true,
+                            seenBaseInChanges: 'in',
+                            optNull: null,
+                            resDateOk: true,
+                            resJson: { tag: 'ok' },
+                        },
+                    },
+                    resolveApiErrPassthrough: {
+                        threw: 'APIError',
+                        statusCode: 403,
+                        code: 'RES_DENY',
+                        message: 'denied in resolve',
+                    },
+                    resolveRequiredEmptyErr: invalidFields400('Resolved consent field cannot be empty: reqRes'),
+                    resolveInvalidJsonErr: invalidFields400('Invalid resolved JSON consent field: resJson'),
+                    resolveInvalidScalarErr: invalidFields400('Invalid resolved value for consent field: resNum'),
+                    resolveExceedsMaxBytesErr: invalidFields400(
+                        'Consent fields payload is not serializable or exceeds size limit',
+                    ),
+                    presentOk: { returned: { shown: 'VAL', missingCol: null, undefToNull: null, hasHidden: false } },
+                    presentApiErrPassthrough: {
+                        threw: 'APIError',
+                        statusCode: 422,
+                        code: 'OUT_API',
+                        message: 'custom output api err',
+                    },
+                    presentThrownGenericErr: {
+                        threw: 'APIError',
+                        statusCode: 500,
+                        code: 'CONSENT_OUTPUT_ERROR',
+                        message: 'Stored consent field failed output validation: tag',
+                    },
+                },
+            ],
+        ]
     }
+    if (h.mode === 'wrap-json-output') {
+        return [
+            [
+                'res',
+                {
+                    stringUntouchedSameRef: true,
+                    reqJsonNullStringKept: 'null',
+                    reqJsonNullKept: null,
+                    optJsonExistingSkippedOnNullStr: null,
+                    optJsonWhitespaceNull: null,
+                    optJsonBadJsonRetained: '{bad',
+                    optJsonStringArrayParsed: ['a', 'b'],
+                    requiredArrNullStrRetained: 'null',
+                    requiredJsonExistingNullTransformed: 'null',
+                    optJsonExistingReturnsUndef: undefined,
+                    optJsonExistingReturnsObject: { k: 1 },
+                    existingObjWithToStringKept: 'keep',
+                },
+            ],
+        ]
+    }
+    return [
+        [
+            'res',
+            {
+                optTransformInputNull: { returned: null },
+                optTransformInputNonNull: { returned: 'ran-hi' },
+                strTransformOk: { returned: 'trimmed' },
+                optJsonTransformNull: { returned: null },
+                jsonTransformStripsUndefined: { returned: { ok: true, hasDropMe: false } },
+                transformJsonValid: { returned: { ok: true } },
+                transformJsonInvalid: invalidFields400('Invalid transformed consent field: j'),
+                transformNumInvalid: invalidFields400('Invalid transformed consent field: n'),
+            },
+        ],
+    ]
+}
+
+function reachFields(h: FieldsHistory): readonly FieldState[] {
+    if (h.op === 'json-field') {
+        const isOk = h.shape === 'valid-json-iso' || h.shape === 'null-optional-json' || h.shape === 'number-array-ok'
+        return [isOk ? 'json-field-ok' : 'json-field-rejected']
+    }
+    if (h.op === 'node-budget') return [h.exceed ? 'node-budget-exceeded' : 'node-budget-ok']
+    if (h.op === 'normalize-primitives-and-revs') return ['normalize-revs']
+    if (h.op === 'validate-wrap-config') return ['validate-config-errors']
+    if (h.op === 'prepare-present') return ['prepare-present-matrix']
+    return ['wrap-json-transforms']
 }
 
 oracleProperty<FieldsHistory, readonly Entry[]>({
@@ -4164,13 +4458,50 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
         runs: 100,
         fixedSeeds: SEEDS,
         states: FIELD_STATES,
-        constructed: FIELD_STATES.map((testCase) => ({
-            name: testCase,
-            enters: [testCase],
-            build: () => ({ testCase }),
-        })),
+        constructed: [
+            {
+                name: 'valid-json-iso',
+                enters: ['json-field-ok'],
+                build: (): FieldsHistory => ({ op: 'json-field', shape: 'valid-json-iso' }),
+            },
+            {
+                name: 'cyclic-json',
+                enters: ['json-field-rejected'],
+                build: (): FieldsHistory => ({ op: 'json-field', shape: 'cyclic-json' }),
+            },
+            {
+                name: 'node-budget-ok',
+                enters: ['node-budget-ok'],
+                build: (): FieldsHistory => ({ op: 'node-budget', withUndefined: false, exceed: false }),
+            },
+            {
+                name: 'node-budget-exceeded',
+                enters: ['node-budget-exceeded'],
+                build: (): FieldsHistory => ({ op: 'node-budget', withUndefined: true, exceed: true }),
+            },
+            {
+                name: 'normalize-revs',
+                enters: ['normalize-revs'],
+                build: (): FieldsHistory => ({ op: 'normalize-primitives-and-revs', mode: 'revisions-map' }),
+            },
+            {
+                name: 'validate-config-errors',
+                enters: ['validate-config-errors'],
+                build: (): FieldsHistory => ({ op: 'validate-wrap-config', mode: 'key-collisions' }),
+            },
+            {
+                name: 'prepare-present-matrix',
+                enters: ['prepare-present-matrix'],
+                build: (): FieldsHistory => ({ op: 'prepare-present', mode: 'resolve-and-present' }),
+            },
+            {
+                name: 'wrap-json-transforms',
+                enters: ['wrap-json-transforms'],
+                build: (): FieldsHistory => ({ op: 'wrap-json-and-transforms', mode: 'wrap-json-output' }),
+            },
+        ],
     },
-    reached: (h) => [h.testCase],
+    reached: reachFields,
     model: modelFields,
     driver: async (h, observe) => {
         const mods = await loadModules(observe)
@@ -4178,419 +4509,379 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
         const { fields } = mods
 
         try {
-            if (h.testCase === 'valid-json-iso') {
-                const wrapped = fields.wrapJsonFieldOutput({ type: 'json', required: false })
-                const res = await settledField(async () => ({
-                    payload: await wrapped.transform!.output!(JSON.stringify({ at: '2026-01-01T00:00:00.000Z' })),
-                }))
-                observe('res', res)
-                return
-            }
-            if (h.testCase === 'null-optional-json') {
-                const wrapped = fields.wrapJsonFieldOutput({ type: 'json', required: false })
-                const res = await settledField(async () => ({ wrappedNull: await wrapped.transform!.output!('null') }))
-                observe('res', res)
-                return
-            }
-            if (h.testCase === 'number-array-ok') {
-                const built = fields.validateAndWrapCustomFields({ nums: { type: 'number[]' } }, {}, 'consent')
-                const res = await settledField(() => fields.prepareFields(built.logical, { nums: [1, 2, 3] }))
-                observe('res', res)
-                return
-            }
-            if (
-                h.testCase === 'cyclic-json' ||
-                h.testCase === 'proto-json' ||
-                h.testCase === 'nan-json' ||
-                h.testCase === 'deep-json'
-            ) {
-                const built = fields.validateAndWrapCustomFields({ payload: { type: 'json' } }, {}, 'consent')
-                let badPayload: unknown
-                if (h.testCase === 'cyclic-json') {
-                    const c: Record<string, unknown> = {}
-                    c.self = c
-                    badPayload = c
-                } else if (h.testCase === 'proto-json') {
-                    badPayload = JSON.parse('{"__proto__":{"admin":true}}')
-                } else if (h.testCase === 'nan-json') {
-                    badPayload = { n: Number.NaN }
-                } else {
-                    let d: Record<string, unknown> = {}
-                    for (let i = 0; i < 25; i++) d = { nested: d }
-                    badPayload = d
+            if (h.op === 'json-field') {
+                if (h.shape === 'valid-json-iso') {
+                    const wrapped = fields.wrapJsonFieldOutput({ type: 'json', required: false })
+                    observe(
+                        'res',
+                        await settledField(async () => ({
+                            payload: await wrapped.transform!.output!(
+                                JSON.stringify({ at: '2026-01-01T00:00:00.000Z' }),
+                            ),
+                        })),
+                    )
+                    return
                 }
-                const res = await settledField(() => fields.prepareFields(built.logical, { payload: badPayload }))
-                observe('res', res)
-                return
-            }
-            if (h.testCase === 'bad-output-validator') {
-                const built = fields.validateAndWrapCustomFields(
-                    { tag: { type: 'string', validator: { output: z.number() } } },
-                    {},
-                    'consent',
-                )
-                const res = await settledField(() => fields.presentFields(built.logical, { tag: 'not-a-number' }))
-                observe('res', res)
-                return
-            }
-            if (h.testCase === 'resolve-throws') {
-                const built = fields.validateAndWrapCustomFields(
-                    {
-                        computed: {
-                            type: 'string',
-                            input: false,
-                            resolve: () => {
-                                throw new Error('resolver failed')
+                if (h.shape === 'null-optional-json') {
+                    const wrapped = fields.wrapJsonFieldOutput({ type: 'json', required: false })
+                    observe(
+                        'res',
+                        await settledField(async () => ({ wrappedNull: await wrapped.transform!.output!('null') })),
+                    )
+                    return
+                }
+                if (h.shape === 'number-array-ok') {
+                    const built = fields.validateAndWrapCustomFields({ nums: { type: 'number[]' } }, {}, 'consent')
+                    observe('res', await settledField(() => fields.prepareFields(built.logical, { nums: [1, 2, 3] })))
+                    return
+                }
+                if (
+                    h.shape === 'cyclic-json' ||
+                    h.shape === 'proto-json' ||
+                    h.shape === 'nan-json' ||
+                    h.shape === 'deep-json'
+                ) {
+                    const built = fields.validateAndWrapCustomFields({ payload: { type: 'json' } }, {}, 'consent')
+                    let badPayload: unknown
+                    if (h.shape === 'cyclic-json') {
+                        const c: Record<string, unknown> = {}
+                        c.self = c
+                        badPayload = c
+                    } else if (h.shape === 'proto-json') {
+                        badPayload = JSON.parse('{"__proto__":{"admin":true}}')
+                    } else if (h.shape === 'nan-json') {
+                        badPayload = { n: Number.NaN }
+                    } else {
+                        let d: Record<string, unknown> = {}
+                        for (let i = 0; i < 25; i++) d = { nested: d }
+                        badPayload = d
+                    }
+                    observe(
+                        'res',
+                        await settledField(() => fields.prepareFields(built.logical, { payload: badPayload })),
+                    )
+                    return
+                }
+                if (h.shape === 'bad-output-validator') {
+                    const built = fields.validateAndWrapCustomFields(
+                        { tag: { type: 'string', validator: { output: Z_NUM } } },
+                        {},
+                        'consent',
+                    )
+                    observe(
+                        'res',
+                        await settledField(() => fields.presentFields(built.logical, { tag: 'not-a-number' })),
+                    )
+                    return
+                }
+                if (h.shape === 'resolve-throws') {
+                    const built = fields.validateAndWrapCustomFields(
+                        {
+                            computed: {
+                                type: 'string',
+                                input: false,
+                                resolve: () => {
+                                    throw new Error('resolver failed')
+                                },
                             },
                         },
-                    },
-                    {},
-                    'consent',
-                )
-                const res = await settledField(() =>
-                    fields.prepareFields(
-                        built.logical,
                         {},
-                        {
-                            document: 'terms',
-                            version: 'v1',
-                            action: 'accept',
-                            variant: null,
-                            revision: null,
-                            userId: 'u1',
-                            session: null,
-                            headers: new Headers(),
-                            context: undefined,
-                        },
-                    ),
-                )
-                observe('res', res)
-                return
-            }
-            if (h.testCase === 'transform-invalid') {
+                        'consent',
+                    )
+                    observe(
+                        'res',
+                        await settledField(() =>
+                            fields.prepareFields(
+                                built.logical,
+                                {},
+                                {
+                                    document: 'terms',
+                                    version: 'v1',
+                                    action: 'accept',
+                                    variant: null,
+                                    revision: null,
+                                    userId: 'u1',
+                                    session: null,
+                                    headers: new Headers(),
+                                    context: undefined,
+                                },
+                            ),
+                        ),
+                    )
+                    return
+                }
                 const built = fields.validateAndWrapCustomFields(
                     {
                         count: {
                             type: 'number',
-                            transform: {
-                                input: () => 'wrong-type',
-                                output: (val) => val,
-                            },
+                            transform: { input: () => 'wrong-type', output: (val) => val },
                         },
                     },
                     {},
                     'consent',
                 )
-                const res = await settledField(async () => {
-                    const prepared = await fields.prepareFields(built.logical, { count: 1 })
-                    return built.logical.count!.transform!.input!(prepared.count as ConsentRecord['version'])
-                })
-                observe('res', res)
+                observe(
+                    'res',
+                    await settledField(async () => {
+                        const prepared = await fields.prepareFields(built.logical, { count: 1 })
+                        return built.logical.count!.transform!.input!(prepared.count as ConsentRecord['version'])
+                    }),
+                )
                 return
             }
 
-            if (h.testCase === 'normalize-json-and-revisions-boundaries') {
-                const plainChecks = [
-                    fields.isPlainObject(null),
-                    fields.isPlainObject('abc'),
-                    fields.isPlainObject(123),
-                    fields.isPlainObject([]),
-                    fields.isPlainObject(Object.setPrototypeOf([], Object.prototype)),
-                    fields.isPlainObject(new Date()),
-                    fields.isPlainObject(Object.create(null)),
-                    fields.isPlainObject({}),
-                ]
-                const nonPlainJsonValChecks = [
-                    fields.normalizeJsonValue(new Date()),
-                    fields.normalizeJsonValue(Object.assign(new Date(), { x: 1 })),
-                ]
-                const rootDepth21Ok = fields.normalizeJsonValue(1, new Set(), 21)
-                const primitives = [
-                    null,
-                    'str',
-                    false,
-                    42,
-                    Number.NaN,
-                    Number.POSITIVE_INFINITY,
-                    undefined,
-                    () => 1,
-                ].map((val) => fields.normalizeJsonValue(val))
-                const shared = { x: 1 }
-                const dagOk = fields.normalizeJsonValue({ a: shared, b: shared })
-                const cycArr: unknown[] = []
-                cycArr.push(cycArr)
-                const cyclicArrayOk = fields.normalizeJsonValue(cycArr).ok
-                const cycObj: Record<string, unknown> = {}
-                cycObj.self = cycObj
-                const cyclicObjectOk = fields.normalizeJsonValue(cycObj).ok
+            if (h.op === 'node-budget') {
+                const target = h.withUndefined
+                    ? h.exceed
+                        ? BUDGET_UNDEF_OVER
+                        : BUDGET_UNDEF_OK
+                    : h.exceed
+                      ? BUDGET_NUM_OVER
+                      : BUDGET_NUM_OK
+                observe('res', { ok: fields.normalizeJsonValue(target).ok })
+                return
+            }
 
-                const sparse: unknown[] = []
-                sparse[1] = 1
-                const expando = Object.assign([1], { extra: 1 })
-                const symArr = [1]
-                Object.defineProperty(symArr, Symbol('s'), { value: 1, enumerable: true })
-                const holeArr: unknown[] = []
-                holeArr.length = 1
-                const holeExpando = Object.assign(holeArr, { foo: 1 })
-                const nonEnumArr = [1]
-                Object.defineProperty(nonEnumArr, '0', { value: 1, enumerable: false, configurable: true })
-                const getterArr = [1]
-                Object.defineProperty(getterArr, '0', { get: () => 1, enumerable: true, configurable: true })
-                const nonProtoArr = Object.setPrototypeOf([1], Object.prototype)
-                const arrayBadCases = [sparse, expando, symArr, holeExpando, nonEnumArr, getterArr, nonProtoArr].map(
-                    (val) => fields.normalizeJsonValue(val).ok,
-                )
-                const arrayOkDense = fields.normalizeJsonValue([1, 'a', true, null, [2]])
-
-                const nonEnumObj = {}
-                Object.defineProperty(nonEnumObj, 'k', { value: 1, enumerable: false })
-                const getterObj = {
-                    get k() {
-                        return 1
-                    },
+            if (h.op === 'normalize-primitives-and-revs') {
+                if (h.mode === 'plain-prim-containers') {
+                    const shared = { x: 1 }
+                    observe('res', {
+                        plainChecks: [
+                            fields.isPlainObject(null),
+                            fields.isPlainObject('abc'),
+                            fields.isPlainObject(123),
+                            fields.isPlainObject([]),
+                            fields.isPlainObject(Object.setPrototypeOf([], Object.prototype)),
+                            fields.isPlainObject(new Date()),
+                            fields.isPlainObject(Object.create(null)),
+                            fields.isPlainObject({}),
+                        ],
+                        nonPlainJsonValChecks: [
+                            fields.normalizeJsonValue(new Date()),
+                            fields.normalizeJsonValue(Object.assign(new Date(), { x: 1 })),
+                        ],
+                        rootDepth21Ok: fields.normalizeJsonValue(1, new Set(), 21),
+                        primitives: [
+                            null,
+                            'str',
+                            false,
+                            42,
+                            Number.NaN,
+                            Number.POSITIVE_INFINITY,
+                            undefined,
+                            () => 1,
+                        ].map((val) => fields.normalizeJsonValue(val)),
+                        dagOk: fields.normalizeJsonValue({ a: shared, b: shared }),
+                        containerChecks: [
+                            fields.normalizeJsonContainer(null),
+                            fields.normalizeJsonContainer('scalar'),
+                            fields.normalizeJsonContainer({ x: 1 }),
+                            fields.normalizeJsonContainer([1]),
+                        ],
+                    })
+                    return
                 }
-                const symObj = { [Symbol('s')]: 1 }
-                const proxyMissingDesc = new Proxy(
-                    {},
-                    {
-                        ownKeys: () => ['ghost'],
-                        getOwnPropertyDescriptor: () => undefined,
-                    },
-                )
-                const ctorObj: Record<string, unknown> = {}
-                Object.defineProperty(ctorObj, 'constructor', { value: 1, enumerable: true })
-                const protoObj: Record<string, unknown> = {}
-                Object.defineProperty(protoObj, 'prototype', { value: 1, enumerable: true })
-                const objectBadCases = [nonEnumObj, getterObj, symObj, proxyMissingDesc, ctorObj, protoObj].map(
-                    (val) => fields.normalizeJsonValue(val).ok,
-                )
-                const objectWithUndefinedProp = fields.normalizeJsonValue({ kept: 1, skipped: undefined })
-
-                let nested20: unknown = 1
-                for (let i = 0; i < 20; i++) nested20 = i % 2 === 0 ? [nested20] : { n: nested20 }
-                const depth20Ok = fields.normalizeJsonValue(nested20).ok
-                const depth21Fail = fields.normalizeJsonValue([nested20]).ok
-
-                const budget10k: Record<string, unknown> = {}
-                for (let i = 0; i < 9999; i++) budget10k[`k${i}`] = 1
-                const nodeBudget10000Ok = fields.normalizeJsonValue(budget10k).ok
-                const budget10001 = { ...budget10k, extra: 1 }
-                const nodeBudget10001Fail = fields.normalizeJsonValue(budget10001).ok
-
-                const budgetUndef10k: Record<string, unknown> = {}
-                for (let i = 0; i < 9999; i++) budgetUndef10k[`u${i}`] = undefined
-                const nodeBudgetUndef10000Ok = fields.normalizeJsonValue(budgetUndef10k).ok
-                const nodeBudgetUndef10001Fail = fields.normalizeJsonValue({ ...budgetUndef10k, last: undefined }).ok
-
-                const containerChecks = [
-                    fields.normalizeJsonContainer(null),
-                    fields.normalizeJsonContainer('scalar'),
-                    fields.normalizeJsonContainer({ x: 1 }),
-                    fields.normalizeJsonContainer([1]),
-                ]
-
-                const revisionsValid = [
-                    fields.normalizeRevisionsMap(undefined),
-                    fields.normalizeRevisionsMap(null),
-                    fields.normalizeRevisionsMap({ en: 'r1', ['k'.repeat(64)]: 'v'.repeat(512) }),
-                ]
+                if (h.mode === 'arrays-objects-depth') {
+                    const cycArr: unknown[] = []
+                    cycArr.push(cycArr)
+                    const cycObj: Record<string, unknown> = {}
+                    cycObj.self = cycObj
+                    const sparse: unknown[] = []
+                    sparse[1] = 1
+                    const expando = Object.assign([1], { extra: 1 })
+                    const symArr = [1]
+                    Object.defineProperty(symArr, Symbol('s'), { value: 1, enumerable: true })
+                    const holeArr: unknown[] = []
+                    holeArr.length = 1
+                    const holeExpando = Object.assign(holeArr, { foo: 1 })
+                    const nonEnumArr = [1]
+                    Object.defineProperty(nonEnumArr, '0', { value: 1, enumerable: false, configurable: true })
+                    const getterArr = [1]
+                    Object.defineProperty(getterArr, '0', { get: () => 1, enumerable: true, configurable: true })
+                    const nonProtoArr = Object.setPrototypeOf([1], Object.prototype)
+                    const nonEnumObj = {}
+                    Object.defineProperty(nonEnumObj, 'k', { value: 1, enumerable: false })
+                    const getterObj = {
+                        get k() {
+                            return 1
+                        },
+                    }
+                    const symObj = { [Symbol('s')]: 1 }
+                    const proxyMissingDesc = new Proxy(
+                        {},
+                        { ownKeys: () => ['ghost'], getOwnPropertyDescriptor: () => undefined },
+                    )
+                    const ctorObj: Record<string, unknown> = {}
+                    Object.defineProperty(ctorObj, 'constructor', { value: 1, enumerable: true })
+                    const protoObj: Record<string, unknown> = {}
+                    Object.defineProperty(protoObj, 'prototype', { value: 1, enumerable: true })
+                    let nested20: unknown = 1
+                    for (let i = 0; i < 20; i++) nested20 = i % 2 === 0 ? [nested20] : { n: nested20 }
+                    observe('res', {
+                        cyclicArrayOk: fields.normalizeJsonValue(cycArr).ok,
+                        cyclicObjectOk: fields.normalizeJsonValue(cycObj).ok,
+                        arrayBadCases: [sparse, expando, symArr, holeExpando, nonEnumArr, getterArr, nonProtoArr].map(
+                            (val) => fields.normalizeJsonValue(val).ok,
+                        ),
+                        arrayOkDense: fields.normalizeJsonValue([1, 'a', true, null, [2]]),
+                        objectBadCases: [nonEnumObj, getterObj, symObj, proxyMissingDesc, ctorObj, protoObj].map(
+                            (val) => fields.normalizeJsonValue(val).ok,
+                        ),
+                        objectWithUndefinedProp: fields.normalizeJsonValue({ kept: 1, skipped: undefined }),
+                        depth20Ok: fields.normalizeJsonValue(nested20).ok,
+                        depth21Fail: fields.normalizeJsonValue([nested20]).ok,
+                    })
+                    return
+                }
                 const protoRev = JSON.parse('{"__proto__":"r1"}') as unknown
-                const revisionsErrors = [
-                    'not-obj',
-                    { [Symbol('s')]: 'r1' },
-                    {},
-                    protoRev,
-                    { '': 'r1' },
-                    { ['k'.repeat(65)]: 'r1' },
-                    { en: 123 },
-                    { en: '' },
-                    { en: 'v'.repeat(513) },
-                ].map((bad) => captureSyncError(() => fields.normalizeRevisionsMap(bad)))
-
                 observe('res', {
-                    plainChecks,
-                    nonPlainJsonValChecks,
-                    rootDepth21Ok,
-                    primitives,
-                    dagOk,
-                    cyclicArrayOk,
-                    cyclicObjectOk,
-                    arrayBadCases,
-                    arrayOkDense,
-                    objectBadCases,
-                    objectWithUndefinedProp,
-                    depth20Ok,
-                    depth21Fail,
-                    nodeBudget10000Ok,
-                    nodeBudget10001Fail,
-                    nodeBudgetUndef10000Ok,
-                    nodeBudgetUndef10001Fail,
-                    containerChecks,
-                    revisionsValid,
-                    revisionsErrors,
+                    revisionsValid: [
+                        fields.normalizeRevisionsMap(undefined),
+                        fields.normalizeRevisionsMap(null),
+                        fields.normalizeRevisionsMap({ en: 'r1', ['k'.repeat(64)]: 'v'.repeat(512) }),
+                    ],
+                    revisionsErrors: [
+                        'not-obj',
+                        { [Symbol('s')]: 'r1' },
+                        {},
+                        protoRev,
+                        { '': 'r1' },
+                        { ['k'.repeat(65)]: 'r1' },
+                        { en: 123 },
+                        { en: '' },
+                        { en: 'v'.repeat(513) },
+                    ].map((bad) => captureSyncError(() => fields.normalizeRevisionsMap(bad))),
                 })
                 return
             }
 
-            if (h.testCase === 'validate-and-wrap-config-errors') {
-                const baseCollisionErr = captureSyncError(() =>
-                    fields.validateAndWrapCustomFields(
-                        {},
-                        { fooBar: { type: 'string' }, foo_bar: { type: 'string' } },
+            if (h.op === 'validate-wrap-config') {
+                if (h.mode === 'key-collisions') {
+                    const undefRes = fields.validateAndWrapCustomFields(
+                        undefined,
+                        { document: { type: 'string' } },
                         'consent',
-                    ),
-                )
-                const undefRes = fields.validateAndWrapCustomFields(
-                    undefined,
-                    { document: { type: 'string' } },
-                    'consent',
-                )
-                const nonPlainFieldsErr = captureSyncError(() =>
-                    fields.validateAndWrapCustomFields('bad' as never, {}, 'consent'),
-                )
-                const nonPlainDefErr = captureSyncError(() =>
-                    fields.validateAndWrapCustomFields({ bad: 'bad' as never }, {}, 'consent'),
-                )
-                const unsafeKeyErrors = [
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields({ id: { type: 'string' } }, {}, 'consent'),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            { document: { type: 'string' } },
-                            { document: { type: 'string' } },
-                            'consent',
+                    )
+                    const max48 = fields.validateAndWrapCustomFields(
+                        { ['a'.repeat(48)]: { type: 'string' } },
+                        {},
+                        'consent',
+                    )
+                    observe('res', {
+                        baseCollisionErr: captureSyncError(() =>
+                            fields.validateAndWrapCustomFields(
+                                {},
+                                { fooBar: { type: 'string' }, foo_bar: { type: 'string' } },
+                                'consent',
+                            ),
                         ),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            JSON.parse('{"toString":{"type":"string"}}') as never,
-                            {},
-                            'consent',
+                        undefFieldsEmpty: {
+                            logicalKeys: Object.keys(undefRes.logical),
+                            schemaKeys: Object.keys(undefRes.schemaFields),
+                        },
+                        nonPlainFieldsErr: captureSyncError(() =>
+                            fields.validateAndWrapCustomFields('bad' as never, {}, 'consent'),
                         ),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields({ prototype: { type: 'string' } }, {}, 'consent'),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields({ '1bad': { type: 'string' } }, {}, 'consent'),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields({ ['a'.repeat(49)]: { type: 'string' } }, {}, 'consent'),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            { badCol: { type: 'string', fieldName: 'bad-col' } },
-                            {},
-                            'consent',
+                        nonPlainDefErr: captureSyncError(() =>
+                            fields.validateAndWrapCustomFields({ bad: 'bad' as never }, {}, 'consent'),
                         ),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            { sameCol: { type: 'string', fieldName: 'DOCUMENT' } },
-                            { document: { type: 'string' } },
-                            'consent',
-                        ),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            { myProp: { type: 'string', fieldName: 'myCol' } },
-                            { my_col: { type: 'string' } },
-                            'consent',
-                        ),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            {
-                                aOne: { type: 'string' },
-                                myPropSnake: { type: 'string', fieldName: 'a_one' },
-                            },
-                            {},
-                            'consent',
-                        ),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            { customTwo: { type: 'string', fieldName: 'ab' } },
-                            { colOne: { type: 'string', fieldName: 'aB' } },
-                            'consent',
-                        ),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            {
-                                f1: { type: 'string', fieldName: 'cD' },
-                                f2: { type: 'string', fieldName: 'cd' },
-                            },
-                            {},
-                            'consent',
-                        ),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields(
-                            {
-                                customCol: { type: 'string', fieldName: 'c1' },
-                                CustomCol: { type: 'string', fieldName: 'c2' },
-                            },
-                            {},
-                            'consent',
-                        ),
-                    ),
-                ]
-                const validatedSchemaRes = fields.validateAndWrapCustomFields(
-                    { f: { type: 'string', validate: z.string(), validator: { output: z.string() } } },
-                    {},
-                    'consent',
-                )
-                const validatedSchemaMeta = {
-                    requiredIsTrue: validatedSchemaRes.schemaFields.f!.required === true,
-                    hasValidatorInput: Boolean(validatedSchemaRes.schemaFields.f!.validator?.input),
-                    hasValidatorOutput: Boolean(validatedSchemaRes.schemaFields.f!.validator?.output),
+                        unsafeKeyErrors: [
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields({ id: { type: 'string' } }, {}, 'consent'),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    { document: { type: 'string' } },
+                                    { document: { type: 'string' } },
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    JSON.parse('{"toString":{"type":"string"}}') as never,
+                                    {},
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields({ prototype: { type: 'string' } }, {}, 'consent'),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields({ '1bad': { type: 'string' } }, {}, 'consent'),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    { ['a'.repeat(49)]: { type: 'string' } },
+                                    {},
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    { badCol: { type: 'string', fieldName: 'bad-col' } },
+                                    {},
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    { sameCol: { type: 'string', fieldName: 'DOCUMENT' } },
+                                    { document: { type: 'string' } },
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    { myProp: { type: 'string', fieldName: 'myCol' } },
+                                    { my_col: { type: 'string' } },
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    { aOne: { type: 'string' }, myPropSnake: { type: 'string', fieldName: 'a_one' } },
+                                    {},
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    { customTwo: { type: 'string', fieldName: 'ab' } },
+                                    { colOne: { type: 'string', fieldName: 'aB' } },
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    {
+                                        f1: { type: 'string', fieldName: 'cD' },
+                                        f2: { type: 'string', fieldName: 'cd' },
+                                    },
+                                    {},
+                                    'consent',
+                                ),
+                            ),
+                            captureSyncError(() =>
+                                fields.validateAndWrapCustomFields(
+                                    {
+                                        customCol: { type: 'string', fieldName: 'c1' },
+                                        CustomCol: { type: 'string', fieldName: 'c2' },
+                                    },
+                                    {},
+                                    'consent',
+                                ),
+                            ),
+                        ],
+                        max48KeyOk: Object.hasOwn(max48.logical, 'a'.repeat(48)),
+                    })
+                    return
                 }
-                const max48 = fields.validateAndWrapCustomFields(
-                    { ['a'.repeat(48)]: { type: 'string' } },
+                const validatedSchemaRes = fields.validateAndWrapCustomFields(
+                    { f: { type: 'string', validate: Z_STR, validator: { output: Z_STR } } },
                     {},
                     'consent',
                 )
-                const storageTypeErrors = [
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields({ big: { type: 'number', bigint: true } }, {}, 'consent'),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields({ emptyEnum: { type: [] } }, {}, 'consent'),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields({ badEnum: { type: [123 as never] } }, {}, 'consent'),
-                    ),
-                    captureSyncError(() =>
-                        fields.validateAndWrapCustomFields({ objType: { type: 'weird' as never } }, {}, 'consent'),
-                    ),
-                ]
                 const validEnum = fields.validateAndWrapCustomFields({ kind: { type: ['a', 'b'] } }, {}, 'consent')
-                const conflictingValidatorsErr = captureSyncError(() =>
-                    fields.validateAndWrapCustomFields(
-                        { clash: { type: 'string', validate: z.string(), validator: { input: z.string() } } },
-                        {},
-                        'consent',
-                    ),
-                )
-                const invalidResolveErr = captureSyncError(() =>
-                    fields.validateAndWrapCustomFields(
-                        { badRes: { type: 'string', input: false, resolve: 'nope' as never } },
-                        {},
-                        'consent',
-                    ),
-                )
-                const resolveNeedsInputFalseErr = captureSyncError(() =>
-                    fields.validateAndWrapCustomFields(
-                        { clientRes: { type: 'string', resolve: () => 'x' } },
-                        {},
-                        'consent',
-                    ),
-                )
-                const missingDefaultOrResolveErr = captureSyncError(() =>
-                    fields.validateAndWrapCustomFields({ orphan: { type: 'string', input: false } }, {}, 'consent'),
-                )
                 const optNonInput = fields.validateAndWrapCustomFields(
                     {
                         opt: { type: 'string', input: false, required: false },
@@ -4607,193 +4898,227 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                     {},
                     'consent',
                 )
-                const nonJsonOptionalOutputNullSkipsTransform =
-                    await optNonInput.schemaFields.txt!.transform!.output!(null)
-                const nonJsonOptionalOutputNonNullRuns = await optNonInput.schemaFields.txt!.transform!.output!('hi')
-
                 observe('res', {
-                    baseCollisionErr,
-                    undefFieldsEmpty: {
-                        logicalKeys: Object.keys(undefRes.logical),
-                        schemaKeys: Object.keys(undefRes.schemaFields),
+                    validatedSchemaMeta: {
+                        requiredIsTrue: validatedSchemaRes.schemaFields.f!.required === true,
+                        hasValidatorInput: Boolean(validatedSchemaRes.schemaFields.f!.validator?.input),
+                        hasValidatorOutput: Boolean(validatedSchemaRes.schemaFields.f!.validator?.output),
                     },
-                    nonPlainFieldsErr,
-                    nonPlainDefErr,
-                    unsafeKeyErrors,
-                    max48KeyOk: Object.hasOwn(max48.logical, 'a'.repeat(48)),
-                    validatedSchemaMeta,
-                    storageTypeErrors,
+                    storageTypeErrors: [
+                        captureSyncError(() =>
+                            fields.validateAndWrapCustomFields(
+                                { big: { type: 'number', bigint: true } },
+                                {},
+                                'consent',
+                            ),
+                        ),
+                        captureSyncError(() =>
+                            fields.validateAndWrapCustomFields({ emptyEnum: { type: [] } }, {}, 'consent'),
+                        ),
+                        captureSyncError(() =>
+                            fields.validateAndWrapCustomFields({ badEnum: { type: [123 as never] } }, {}, 'consent'),
+                        ),
+                        captureSyncError(() =>
+                            fields.validateAndWrapCustomFields({ objType: { type: 'weird' as never } }, {}, 'consent'),
+                        ),
+                    ],
                     validEnumOk: Object.hasOwn(validEnum.logical, 'kind'),
-                    conflictingValidatorsErr,
-                    invalidResolveErr,
-                    resolveNeedsInputFalseErr,
-                    missingDefaultOrResolveErr,
+                    conflictingValidatorsErr: captureSyncError(() =>
+                        fields.validateAndWrapCustomFields(
+                            { clash: { type: 'string', validate: Z_STR, validator: { input: Z_STR } } },
+                            {},
+                            'consent',
+                        ),
+                    ),
+                    invalidResolveErr: captureSyncError(() =>
+                        fields.validateAndWrapCustomFields(
+                            { badRes: { type: 'string', input: false, resolve: 'nope' as never } },
+                            {},
+                            'consent',
+                        ),
+                    ),
+                    resolveNeedsInputFalseErr: captureSyncError(() =>
+                        fields.validateAndWrapCustomFields(
+                            { clientRes: { type: 'string', resolve: () => 'x' } },
+                            {},
+                            'consent',
+                        ),
+                    ),
+                    missingDefaultOrResolveErr: captureSyncError(() =>
+                        fields.validateAndWrapCustomFields({ orphan: { type: 'string', input: false } }, {}, 'consent'),
+                    ),
                     optionalNonInputNoDefaultOk: Object.hasOwn(optNonInput.logical, 'opt'),
-                    nonJsonOptionalOutputNullSkipsTransform,
-                    nonJsonOptionalOutputNonNullRuns,
+                    nonJsonOptionalOutputNullSkipsTransform:
+                        await optNonInput.schemaFields.txt!.transform!.output!(null),
+                    nonJsonOptionalOutputNonNullRuns: await optNonInput.schemaFields.txt!.transform!.output!('hi'),
                     validStringArray: Object.hasOwn(optNonInput.logical, 'tags'),
                 })
                 return
             }
 
-            if (h.testCase === 'prepare-and-present-branches') {
-                const matchesMatrix = {
-                    nullRequiredFalse: fields.matchesFieldType(null, { type: 'string', required: true }),
-                    nullOptionalTrue: fields.matchesFieldType(null, { type: 'string', required: false }),
-                    undefOptionalTrue: fields.matchesFieldType(undefined, { type: 'string', required: false }),
-                    enumValid: fields.matchesFieldType('a', { type: ['a', 'b'] }),
-                    enumMissing: fields.matchesFieldType('c', { type: ['a', 'b'] }),
-                    enumNonString: fields.matchesFieldType(123, { type: ['a', 'b'] }),
-                    strOk: fields.matchesFieldType('hi', { type: 'string' }),
-                    strBad: fields.matchesFieldType(123, { type: 'string' }),
-                    numOk: fields.matchesFieldType(42, { type: 'number' }),
-                    numNaN: fields.matchesFieldType(Number.NaN, { type: 'number' }),
-                    boolOk: fields.matchesFieldType(true, { type: 'boolean' }),
-                    boolBad: fields.matchesFieldType('true', { type: 'boolean' }),
-                    dateOk: fields.matchesFieldType(new Date(1000), { type: 'date' }),
-                    dateInvalid: fields.matchesFieldType(new Date(Number.NaN), { type: 'date' }),
-                    jsonOk: fields.matchesFieldType({ k: 1 }, { type: 'json' }),
-                    jsonScalarBad: fields.matchesFieldType('scalar', { type: 'json' }),
-                    strArrOk: fields.matchesFieldType(['x'], { type: 'string[]' }),
-                    strArrSparseBad: fields.matchesFieldType(Object.assign(['x'], { p: 1 }), { type: 'string[]' }),
-                    strArrBadElem: fields.matchesFieldType([1], { type: 'string[]' }),
-                    numArrOk: fields.matchesFieldType([1, 2], { type: 'number[]' }),
-                    numArrNaNBad: fields.matchesFieldType([1, Number.NaN], { type: 'number[]' }),
-                    numArrSparseBad: fields.matchesFieldType(Object.assign([1], { p: 1 }), { type: 'number[]' }),
-                    unknownTypeFalse: fields.matchesFieldType('x', { type: 'weird' as never }),
-                }
-
-                const emptyFieldsEmptyObj = await settledField(() => fields.prepareFields({}, undefined))
-                const emptyFieldsUnknownRejected = await settledField(() => fields.prepareFields({}, { extra: 1 }))
-
-                const simple = fields.validateAndWrapCustomFields({ text: { type: 'string' } }, {}, 'consent').logical
-                const nonPlainInputErr = await settledField(() => fields.prepareFields(simple, ['bad']))
-                const symbolInputErr = await settledField(() => fields.prepareFields(simple, { [Symbol('k')]: 'v' }))
-                const cyc: Record<string, unknown> = {}
-                cyc.self = cyc
-                const nonSerializableInputErr = await settledField(() =>
-                    fields.prepareFields({ j: { type: 'json' } }, { j: cyc }),
-                )
-                const exactMax = JSON.stringify({ text: 'aaa' }).length
-                const exactMaxBytesOk = await settledField(() =>
-                    fields.prepareFields(simple, { text: 'aaa' }, undefined, { maxBytes: exactMax }),
-                )
-                const overMaxBytesErr = await settledField(() =>
-                    fields.prepareFields(simple, { text: 'aaaa' }, undefined, { maxBytes: exactMax }),
-                )
-                const utf8OverMaxBytesErr = await settledField(() =>
-                    fields.prepareFields(simple, { text: 'あ'.repeat(5) }, undefined, { maxBytes: 15 }),
-                )
-
-                const managed = fields.validateAndWrapCustomFields(
-                    { secret: { type: 'string', input: false, defaultValue: 'def' } },
-                    {},
-                    'consent',
-                ).logical
-                const spoofManagedRejected = await settledField(() =>
-                    fields.prepareFields(managed, { secret: 'manual' }),
-                )
-                const allowManagedAccepted = await settledField(() =>
-                    fields.prepareFields(managed, { secret: 'manual' }, undefined, { allowManaged: true }),
-                )
-
-                const rich = fields.validateAndWrapCustomFields(
-                    {
-                        staticDef: { type: 'string', defaultValue: 'INVALID_STATIC', validate: z.enum(['OK']) },
-                        explicitUndefDef: { type: 'string', defaultValue: 'INVALID_STATIC' },
-                        fnDef: { type: 'string', defaultValue: () => 'fn-ok' },
-                        optValidated: { type: 'string', required: false, validator: { input: z.string() } },
-                        dateField: { type: 'date' },
-                        plainJson: { type: 'json' },
-                        jsonTransformed: {
-                            type: 'json',
-                            transform: { input: (val) => val, output: (val) => val },
+            if (h.op === 'prepare-present') {
+                if (h.mode === 'matches-and-limits') {
+                    const simple = fields.validateAndWrapCustomFields(
+                        { text: { type: 'string' } },
+                        {},
+                        'consent',
+                    ).logical
+                    const cyc: Record<string, unknown> = {}
+                    cyc.self = cyc
+                    const exactMax = JSON.stringify({ text: 'aaa' }).length
+                    observe('res', {
+                        matchesMatrix: {
+                            nullRequiredFalse: fields.matchesFieldType(null, { type: 'string', required: true }),
+                            nullOptionalTrue: fields.matchesFieldType(null, { type: 'string', required: false }),
+                            undefOptionalTrue: fields.matchesFieldType(undefined, { type: 'string', required: false }),
+                            enumValid: fields.matchesFieldType('a', { type: ['a', 'b'] }),
+                            enumMissing: fields.matchesFieldType('c', { type: ['a', 'b'] }),
+                            enumNonString: fields.matchesFieldType(123, { type: ['a', 'b'] }),
+                            strOk: fields.matchesFieldType('hi', { type: 'string' }),
+                            strBad: fields.matchesFieldType(123, { type: 'string' }),
+                            numOk: fields.matchesFieldType(42, { type: 'number' }),
+                            numNaN: fields.matchesFieldType(Number.NaN, { type: 'number' }),
+                            boolOk: fields.matchesFieldType(true, { type: 'boolean' }),
+                            boolBad: fields.matchesFieldType('true', { type: 'boolean' }),
+                            dateOk: fields.matchesFieldType(new Date(1000), { type: 'date' }),
+                            dateInvalid: fields.matchesFieldType(new Date(Number.NaN), { type: 'date' }),
+                            jsonOk: fields.matchesFieldType({ k: 1 }, { type: 'json' }),
+                            jsonScalarBad: fields.matchesFieldType('scalar', { type: 'json' }),
+                            strArrOk: fields.matchesFieldType(['x'], { type: 'string[]' }),
+                            strArrSparseBad: fields.matchesFieldType(Object.assign(['x'], { p: 1 }), {
+                                type: 'string[]',
+                            }),
+                            strArrBadElem: fields.matchesFieldType([1], { type: 'string[]' }),
+                            numArrOk: fields.matchesFieldType([1, 2], { type: 'number[]' }),
+                            numArrNaNBad: fields.matchesFieldType([1, Number.NaN], { type: 'number[]' }),
+                            numArrSparseBad: fields.matchesFieldType(Object.assign([1], { p: 1 }), {
+                                type: 'number[]',
+                            }),
+                            unknownTypeFalse: fields.matchesFieldType('x', { type: 'weird' as never }),
                         },
-                        resField: { type: 'string', input: false, resolve: () => 'resolved' },
-                    },
-                    {},
-                    'consent',
-                ).logical
-                const defaultsAndValidators = await settledField(async () => {
-                    const out = await fields.prepareFields(rich, {
-                        explicitUndefDef: undefined,
-                        optValidated: null,
-                        dateField: '2026-01-01T00:00:00.000Z',
-                        plainJson: { ok: 1, dropped: undefined },
-                        jsonTransformed: { a: 1 },
+                        emptyFieldsEmptyObj: await settledField(() => fields.prepareFields({}, undefined)),
+                        emptyFieldsUnknownRejected: await settledField(() => fields.prepareFields({}, { extra: 1 })),
+                        nonPlainInputErr: await settledField(() => fields.prepareFields(simple, ['bad'])),
+                        symbolInputErr: await settledField(() => fields.prepareFields(simple, { [Symbol('k')]: 'v' })),
+                        nonSerializableInputErr: await settledField(() =>
+                            fields.prepareFields({ j: { type: 'json' } }, { j: cyc }),
+                        ),
+                        exactMaxBytesOk: await settledField(() =>
+                            fields.prepareFields(simple, { text: 'aaa' }, undefined, { maxBytes: exactMax }),
+                        ),
+                        overMaxBytesErr: await settledField(() =>
+                            fields.prepareFields(simple, { text: 'aaaa' }, undefined, { maxBytes: exactMax }),
+                        ),
+                        utf8OverMaxBytesErr: await settledField(() =>
+                            fields.prepareFields(simple, { text: 'あ'.repeat(5) }, undefined, { maxBytes: 15 }),
+                        ),
                     })
-                    return {
-                        staticDef: out.staticDef,
-                        explicitUndefDef: out.explicitUndefDef,
-                        fnDef: out.fnDef,
-                        optValidated: out.optValidated,
-                        dateFieldIsDate:
-                            out.dateField instanceof Date && out.dateField.toISOString() === '2026-01-01T00:00:00.000Z',
-                        plainJson: out.plainJson,
-                        plainJsonHasDropped: Object.hasOwn(out.plainJson as Record<string, unknown>, 'dropped'),
-                        jsonTransformed: out.jsonTransformed,
-                        skippedResolve: Object.hasOwn(out, 'resField'),
-                    }
-                })
-                const onlyValidatorInputRejected = await settledField(() =>
-                    fields.prepareFields(
-                        { vOnly: { type: 'string', validator: { input: z.enum(['OK']) } } },
-                        { vOnly: 'BAD' },
-                    ),
-                )
-                const reqValidatorOnUndef = await settledField(() =>
-                    fields.prepareFields(
+                    return
+                }
+                if (h.mode === 'defaults-and-validators') {
+                    const managed = fields.validateAndWrapCustomFields(
+                        { secret: { type: 'string', input: false, defaultValue: 'def' } },
+                        {},
+                        'consent',
+                    ).logical
+                    const rich = fields.validateAndWrapCustomFields(
                         {
-                            reqPre: {
-                                type: 'string',
-                                validator: { input: z.preprocess((val) => val ?? 'from-val', z.string()) },
-                            },
+                            staticDef: { type: 'string', defaultValue: 'INVALID_STATIC', validate: Z_ENUM_OK },
+                            explicitUndefDef: { type: 'string', defaultValue: 'INVALID_STATIC' },
+                            fnDef: { type: 'string', defaultValue: () => 'fn-ok' },
+                            optValidated: { type: 'string', required: false, validator: { input: Z_STR } },
+                            dateField: { type: 'date' },
+                            plainJson: { type: 'json' },
+                            jsonTransformed: { type: 'json', transform: { input: (val) => val, output: (val) => val } },
+                            resField: { type: 'string', input: false, resolve: () => 'resolved' },
                         },
                         {},
-                    ),
-                )
-
-                const reqCheck = fields.validateAndWrapCustomFields(
-                    {
-                        reqStr: { type: 'string' },
-                        throwsSchema: {
-                            type: 'string',
-                            required: false,
-                            validate: {
-                                '~standard': {
-                                    version: 1,
-                                    vendor: 'test',
-                                    validate: () => {
-                                        throw new Error('validator crashed')
+                        'consent',
+                    ).logical
+                    const reqCheck = fields.validateAndWrapCustomFields(
+                        {
+                            reqStr: { type: 'string' },
+                            throwsSchema: {
+                                type: 'string',
+                                required: false,
+                                validate: {
+                                    '~standard': {
+                                        version: 1,
+                                        vendor: 'test',
+                                        validate: () => {
+                                            throw new Error('validator crashed')
+                                        },
                                     },
                                 },
                             },
+                            issueSchema: { type: 'string', required: false, validate: Z_ENUM_ONLY_OK },
+                            dateField: { type: 'date', required: false },
+                            plainJson: { type: 'json', required: false },
+                            optNum: { type: 'number', required: false },
                         },
-                        issueSchema: { type: 'string', required: false, validate: z.enum(['only-ok']) },
-                        dateField: { type: 'date', required: false },
-                        plainJson: { type: 'json', required: false },
-                        optNum: { type: 'number', required: false },
-                    },
-                    {},
-                    'consent',
-                ).logical
-                const missingRequiredErr = await settledField(() => fields.prepareFields(reqCheck, {}))
-                const validatorThrowsSchemaErr = await settledField(() =>
-                    fields.prepareFields(reqCheck, { reqStr: 'ok', throwsSchema: 'x' }),
-                )
-                const validatorIssuesErr = await settledField(() =>
-                    fields.prepareFields(reqCheck, { reqStr: 'ok', issueSchema: 'bad' }),
-                )
-                const invalidDateStringErr = await settledField(() =>
-                    fields.prepareFields(reqCheck, { reqStr: 'ok', dateField: 'not-a-date' }),
-                )
-                const invalidScalarJsonErr = await settledField(() =>
-                    fields.prepareFields(reqCheck, { reqStr: 'ok', plainJson: 'not-an-obj' }),
-                )
-                const invalidNumberTypeErr = await settledField(() =>
-                    fields.prepareFields(reqCheck, { reqStr: 'ok', optNum: Number.NaN }),
-                )
-
+                        {},
+                        'consent',
+                    ).logical
+                    observe('res', {
+                        spoofManagedRejected: await settledField(() =>
+                            fields.prepareFields(managed, { secret: 'manual' }),
+                        ),
+                        allowManagedAccepted: await settledField(() =>
+                            fields.prepareFields(managed, { secret: 'manual' }, undefined, { allowManaged: true }),
+                        ),
+                        defaultsAndValidators: await settledField(async () => {
+                            const out = await fields.prepareFields(rich, {
+                                explicitUndefDef: undefined,
+                                optValidated: null,
+                                dateField: '2026-01-01T00:00:00.000Z',
+                                plainJson: { ok: 1, dropped: undefined },
+                                jsonTransformed: { a: 1 },
+                            })
+                            return {
+                                staticDef: out.staticDef,
+                                explicitUndefDef: out.explicitUndefDef,
+                                fnDef: out.fnDef,
+                                optValidated: out.optValidated,
+                                dateFieldIsDate:
+                                    out.dateField instanceof Date &&
+                                    out.dateField.toISOString() === '2026-01-01T00:00:00.000Z',
+                                plainJson: out.plainJson,
+                                plainJsonHasDropped: Object.hasOwn(out.plainJson as Record<string, unknown>, 'dropped'),
+                                jsonTransformed: out.jsonTransformed,
+                                skippedResolve: Object.hasOwn(out, 'resField'),
+                            }
+                        }),
+                        onlyValidatorInputRejected: await settledField(() =>
+                            fields.prepareFields(
+                                { vOnly: { type: 'string', validator: { input: Z_ENUM_OK } } },
+                                { vOnly: 'BAD' },
+                            ),
+                        ),
+                        reqValidatorOnUndef: await settledField(() =>
+                            fields.prepareFields(
+                                { reqPre: { type: 'string', validator: { input: Z_PREPROCESS_REQ } } },
+                                {},
+                            ),
+                        ),
+                        missingRequiredErr: await settledField(() => fields.prepareFields(reqCheck, {})),
+                        validatorThrowsSchemaErr: await settledField(() =>
+                            fields.prepareFields(reqCheck, { reqStr: 'ok', throwsSchema: 'x' }),
+                        ),
+                        validatorIssuesErr: await settledField(() =>
+                            fields.prepareFields(reqCheck, { reqStr: 'ok', issueSchema: 'bad' }),
+                        ),
+                        invalidDateStringErr: await settledField(() =>
+                            fields.prepareFields(reqCheck, { reqStr: 'ok', dateField: 'not-a-date' }),
+                        ),
+                        invalidScalarJsonErr: await settledField(() =>
+                            fields.prepareFields(reqCheck, { reqStr: 'ok', plainJson: 'not-an-obj' }),
+                        ),
+                        invalidNumberTypeErr: await settledField(() =>
+                            fields.prepareFields(reqCheck, { reqStr: 'ok', optNum: Number.NaN }),
+                        ),
+                    })
+                    return
+                }
                 const baseResolveCtx = {
                     document: 'terms',
                     version: 'v1',
@@ -4811,10 +5136,7 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                         seenInfo: {
                             type: 'json',
                             input: false,
-                            resolve: ({ changes }) => ({
-                                frozen: Object.isFrozen(changes),
-                                baseVal: changes.base,
-                            }),
+                            resolve: ({ changes }) => ({ frozen: Object.isFrozen(changes), baseVal: changes.base }),
                         },
                         optNull: { type: 'string', input: false, required: false, resolve: () => undefined },
                         resDate: { type: 'date', input: false, resolve: () => '2026-02-02T00:00:00.000Z' },
@@ -4823,70 +5145,9 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                     {},
                     'consent',
                 ).logical
-                const resolveExecution = await settledField(async () => {
-                    const out = await fields.prepareFields(resFields, { base: 'in' }, baseResolveCtx)
-                    const info = out.seenInfo as { frozen: boolean; baseVal: unknown }
-                    return {
-                        base: out.base,
-                        seenFrozen: info.frozen,
-                        seenBaseInChanges: info.baseVal,
-                        optNull: out.optNull,
-                        resDateOk:
-                            out.resDate instanceof Date && out.resDate.toISOString() === '2026-02-02T00:00:00.000Z',
-                        resJson: out.resJson,
-                    }
-                })
-                const resolveApiErrPassthrough = await settledField(() =>
-                    fields.prepareFields(
-                        {
-                            r: {
-                                type: 'string',
-                                input: false,
-                                resolve: () => {
-                                    throw new APIError('FORBIDDEN', { code: 'RES_DENY', message: 'denied in resolve' })
-                                },
-                            },
-                        },
-                        {},
-                        baseResolveCtx,
-                    ),
-                )
-                const resolveRequiredEmptyErr = await settledField(() =>
-                    fields.prepareFields(
-                        { reqRes: { type: 'string', input: false, resolve: () => null } },
-                        {},
-                        baseResolveCtx,
-                    ),
-                )
-                const resolveInvalidJsonErr = await settledField(() =>
-                    fields.prepareFields(
-                        { resJson: { type: 'json', input: false, resolve: () => 'scalar' } },
-                        {},
-                        baseResolveCtx,
-                    ),
-                )
-                const resolveInvalidScalarErr = await settledField(() =>
-                    fields.prepareFields(
-                        { resNum: { type: 'number', input: false, resolve: () => Number.NaN } },
-                        {},
-                        baseResolveCtx,
-                    ),
-                )
-                const resolveExceedsMaxBytesErr = await settledField(() =>
-                    fields.prepareFields(
-                        { bigRes: { type: 'string', input: false, resolve: () => 'x'.repeat(100) } },
-                        {},
-                        baseResolveCtx,
-                        { maxBytes: 20 },
-                    ),
-                )
-
                 const presentCfg = fields.validateAndWrapCustomFields(
                     {
-                        shown: {
-                            type: 'string',
-                            validator: { output: z.string().transform((s) => s.toUpperCase()) },
-                        },
+                        shown: { type: 'string', validator: { output: Z_UPPER_TRANSFORM } },
                         missingCol: { type: 'string', required: false },
                         undefToNull: {
                             type: 'string',
@@ -4902,164 +5163,191 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                     {},
                     'consent',
                 ).logical
-                const presentOk = await settledField(async () => {
-                    const row = await fields.presentFields(presentCfg, { shown: 'val', hidden: 'h' })
-                    return {
-                        shown: row.shown,
-                        missingCol: row.missingCol,
-                        undefToNull: row.undefToNull,
-                        hasHidden: Object.hasOwn(row, 'hidden'),
-                    }
-                })
-                const presentApiErrPassthrough = await settledField(() =>
-                    fields.presentFields(
-                        {
-                            tag: {
-                                type: 'string',
-                                validator: {
-                                    output: {
-                                        '~standard': {
-                                            version: 1,
-                                            vendor: 'test',
-                                            validate: () => {
-                                                throw new APIError('UNPROCESSABLE_ENTITY', {
-                                                    code: 'OUT_API',
-                                                    message: 'custom output api err',
-                                                })
-                                            },
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                        { tag: 'x' },
-                    ),
-                )
-                const presentThrownGenericErr = await settledField(() =>
-                    fields.presentFields(
-                        {
-                            tag: {
-                                type: 'string',
-                                validator: {
-                                    output: {
-                                        '~standard': {
-                                            version: 1,
-                                            vendor: 'test',
-                                            validate: () => {
-                                                throw new Error('output crashed')
-                                            },
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                        { tag: 'x' },
-                    ),
-                )
-
                 observe('res', {
-                    matchesMatrix,
-                    emptyFieldsEmptyObj,
-                    emptyFieldsUnknownRejected,
-                    nonPlainInputErr,
-                    symbolInputErr,
-                    nonSerializableInputErr,
-                    exactMaxBytesOk,
-                    overMaxBytesErr,
-                    utf8OverMaxBytesErr,
-                    spoofManagedRejected,
-                    allowManagedAccepted,
-                    defaultsAndValidators,
-                    onlyValidatorInputRejected,
-                    reqValidatorOnUndef,
-                    missingRequiredErr,
-                    validatorThrowsSchemaErr,
-                    validatorIssuesErr,
-                    invalidDateStringErr,
-                    invalidScalarJsonErr,
-                    invalidNumberTypeErr,
-                    resolveExecution,
-                    resolveApiErrPassthrough,
-                    resolveRequiredEmptyErr,
-                    resolveInvalidJsonErr,
-                    resolveInvalidScalarErr,
-                    resolveExceedsMaxBytesErr,
-                    presentOk,
-                    presentApiErrPassthrough,
-                    presentThrownGenericErr,
+                    resolveExecution: await settledField(async () => {
+                        const out = await fields.prepareFields(resFields, { base: 'in' }, baseResolveCtx)
+                        const info = out.seenInfo as { frozen: boolean; baseVal: unknown }
+                        return {
+                            base: out.base,
+                            seenFrozen: info.frozen,
+                            seenBaseInChanges: info.baseVal,
+                            optNull: out.optNull,
+                            resDateOk:
+                                out.resDate instanceof Date && out.resDate.toISOString() === '2026-02-02T00:00:00.000Z',
+                            resJson: out.resJson,
+                        }
+                    }),
+                    resolveApiErrPassthrough: await settledField(() =>
+                        fields.prepareFields(
+                            {
+                                r: {
+                                    type: 'string',
+                                    input: false,
+                                    resolve: () => {
+                                        throw new APIError('FORBIDDEN', {
+                                            code: 'RES_DENY',
+                                            message: 'denied in resolve',
+                                        })
+                                    },
+                                },
+                            },
+                            {},
+                            baseResolveCtx,
+                        ),
+                    ),
+                    resolveRequiredEmptyErr: await settledField(() =>
+                        fields.prepareFields(
+                            { reqRes: { type: 'string', input: false, resolve: () => null } },
+                            {},
+                            baseResolveCtx,
+                        ),
+                    ),
+                    resolveInvalidJsonErr: await settledField(() =>
+                        fields.prepareFields(
+                            { resJson: { type: 'json', input: false, resolve: () => 'scalar' } },
+                            {},
+                            baseResolveCtx,
+                        ),
+                    ),
+                    resolveInvalidScalarErr: await settledField(() =>
+                        fields.prepareFields(
+                            { resNum: { type: 'number', input: false, resolve: () => Number.NaN } },
+                            {},
+                            baseResolveCtx,
+                        ),
+                    ),
+                    resolveExceedsMaxBytesErr: await settledField(() =>
+                        fields.prepareFields(
+                            { bigRes: { type: 'string', input: false, resolve: () => 'x'.repeat(100) } },
+                            {},
+                            baseResolveCtx,
+                            { maxBytes: 20 },
+                        ),
+                    ),
+                    presentOk: await settledField(async () => {
+                        const row = await fields.presentFields(presentCfg, { shown: 'val', hidden: 'h' })
+                        return {
+                            shown: row.shown,
+                            missingCol: row.missingCol,
+                            undefToNull: row.undefToNull,
+                            hasHidden: Object.hasOwn(row, 'hidden'),
+                        }
+                    }),
+                    presentApiErrPassthrough: await settledField(() =>
+                        fields.presentFields(
+                            {
+                                tag: {
+                                    type: 'string',
+                                    validator: {
+                                        output: {
+                                            '~standard': {
+                                                version: 1,
+                                                vendor: 'test',
+                                                validate: () => {
+                                                    throw new APIError('UNPROCESSABLE_ENTITY', {
+                                                        code: 'OUT_API',
+                                                        message: 'custom output api err',
+                                                    })
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                            { tag: 'x' },
+                        ),
+                    ),
+                    presentThrownGenericErr: await settledField(() =>
+                        fields.presentFields(
+                            {
+                                tag: {
+                                    type: 'string',
+                                    validator: {
+                                        output: {
+                                            '~standard': {
+                                                version: 1,
+                                                vendor: 'test',
+                                                validate: () => {
+                                                    throw new Error('output crashed')
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                            { tag: 'x' },
+                        ),
+                    ),
                 })
                 return
             }
 
-            // wrap-json-and-transforms-edge
-            const plainStringAttr = { type: 'string' as const }
-            const stringUntouchedSameRef = fields.wrapJsonFieldOutput(plainStringAttr) === plainStringAttr
-
-            const reqJson = fields.wrapJsonFieldOutput({ type: 'json', required: true })
-            const reqJsonNullStringKept = await reqJson.transform!.output!('null')
-            const reqJsonNullKept = await reqJson.transform!.output!(null)
-
-            let existingSawNullStr = false
-            const optJsonExisting = fields.wrapJsonFieldOutput({
-                type: 'json',
-                required: false,
-                transform: {
-                    input: (val) => val,
-                    output: (val) => {
-                        if (val === 'null') existingSawNullStr = true
-                        return val === 'null' ? null : ' null '
+            if (h.mode === 'wrap-json-output') {
+                const plainStringAttr = { type: 'string' as const }
+                const reqJson = fields.wrapJsonFieldOutput({ type: 'json', required: true })
+                let existingSawNullStr = false
+                const optJsonExisting = fields.wrapJsonFieldOutput({
+                    type: 'json',
+                    required: false,
+                    transform: {
+                        input: (val) => val,
+                        output: (val) => {
+                            if (val === 'null') existingSawNullStr = true
+                            return val === 'null' ? null : ' null '
+                        },
                     },
-                },
-            })
-            const optJsonExistingSkippedOnNullStr =
-                (await optJsonExisting.transform!.output!('null')) === null && !existingSawNullStr ? null : 'RAN'
-            const optJsonWhitespaceNull = await optJsonExisting.transform!.output!('something')
-
-            const optJsonSimple = fields.wrapJsonFieldOutput({ type: 'json', required: false })
-            const optJsonBadJsonRetained = await optJsonSimple.transform!.output!('{bad')
-            const strArrWrapped = fields.wrapJsonFieldOutput({ type: 'string[]', required: false })
-            const optJsonStringArrayParsed = await strArrWrapped.transform!.output!('["a","b"]')
-            const requiredArrNullStrRetained = await fields.wrapJsonFieldOutput({
-                type: 'string[]',
-                required: true,
-            }).transform!.output!('null')
-
-            const reqJsonWithExisting = fields.wrapJsonFieldOutput({
-                type: 'json',
-                required: true,
-                transform: { input: (val) => val, output: (val) => val },
-            })
-            const requiredJsonExistingNullTransformed = await reqJsonWithExisting.transform!.output!('null')
-
-            const optJsonReturnsUndef = fields.wrapJsonFieldOutput({
-                type: 'json',
-                required: false,
-                transform: { input: (val) => val, output: () => undefined },
-            })
-            const optJsonExistingReturnsUndef = await optJsonReturnsUndef.transform!.output!('anything')
-
-            const optJsonReturnsObj = fields.wrapJsonFieldOutput({
-                type: 'json',
-                required: false,
-                transform: { input: (val) => val, output: () => ({ k: 1 }) },
-            })
-            const optJsonExistingReturnsObject = await optJsonReturnsObj.transform!.output!('anything')
-
-            const objWithCustomToString = fields.wrapJsonFieldOutput({
-                type: 'json',
-                required: false,
-                transform: {
-                    input: (val) => val,
-                    output: () => ({ marker: 'keep', toString: () => '{"corrupt":1}' }),
-                },
-            })
-            const keptCustomObj = await objWithCustomToString.transform!.output!('anything')
-            const existingObjWithToStringKept =
-                typeof keptCustomObj === 'object' &&
-                keptCustomObj !== null &&
-                Reflect.get(keptCustomObj, 'marker') === 'keep'
-                    ? 'keep'
-                    : 'CORRUPTED'
+                })
+                const optJsonSimple = fields.wrapJsonFieldOutput({ type: 'json', required: false })
+                const strArrWrapped = fields.wrapJsonFieldOutput({ type: 'string[]', required: false })
+                const reqJsonWithExisting = fields.wrapJsonFieldOutput({
+                    type: 'json',
+                    required: true,
+                    transform: { input: (val) => val, output: (val) => val },
+                })
+                const optJsonReturnsUndef = fields.wrapJsonFieldOutput({
+                    type: 'json',
+                    required: false,
+                    transform: { input: (val) => val, output: () => undefined },
+                })
+                const optJsonReturnsObj = fields.wrapJsonFieldOutput({
+                    type: 'json',
+                    required: false,
+                    transform: { input: (val) => val, output: () => ({ k: 1 }) },
+                })
+                const objWithCustomToString = fields.wrapJsonFieldOutput({
+                    type: 'json',
+                    required: false,
+                    transform: {
+                        input: (val) => val,
+                        output: () => ({ marker: 'keep', toString: () => '{"corrupt":1}' }),
+                    },
+                })
+                const keptCustomObj = await objWithCustomToString.transform!.output!('anything')
+                observe('res', {
+                    stringUntouchedSameRef: fields.wrapJsonFieldOutput(plainStringAttr) === plainStringAttr,
+                    reqJsonNullStringKept: await reqJson.transform!.output!('null'),
+                    reqJsonNullKept: await reqJson.transform!.output!(null),
+                    optJsonExistingSkippedOnNullStr:
+                        (await optJsonExisting.transform!.output!('null')) === null && !existingSawNullStr
+                            ? null
+                            : 'RAN',
+                    optJsonWhitespaceNull: await optJsonExisting.transform!.output!('something'),
+                    optJsonBadJsonRetained: await optJsonSimple.transform!.output!('{bad'),
+                    optJsonStringArrayParsed: await strArrWrapped.transform!.output!('["a","b"]'),
+                    requiredArrNullStrRetained: await fields.wrapJsonFieldOutput({ type: 'string[]', required: true })
+                        .transform!.output!('null'),
+                    requiredJsonExistingNullTransformed: await reqJsonWithExisting.transform!.output!('null'),
+                    optJsonExistingReturnsUndef: await optJsonReturnsUndef.transform!.output!('anything'),
+                    optJsonExistingReturnsObject: await optJsonReturnsObj.transform!.output!('anything'),
+                    existingObjWithToStringKept:
+                        typeof keptCustomObj === 'object' &&
+                        keptCustomObj !== null &&
+                        Reflect.get(keptCustomObj, 'marker') === 'keep'
+                            ? 'keep'
+                            : 'CORRUPTED',
+                })
+                return
+            }
 
             const tfBuilt = fields.validateAndWrapCustomFields(
                 {
@@ -5081,11 +5369,7 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                             output: (val) => val,
                         },
                     },
-                    jOpt: {
-                        type: 'json',
-                        required: false,
-                        transform: { input: (val) => val, output: (val) => val },
-                    },
+                    jOpt: { type: 'json', required: false, transform: { input: (val) => val, output: (val) => val } },
                     jOk: { type: 'json', transform: { input: (val) => val, output: (val) => val } },
                     j: { type: 'json', transform: { input: () => 'bad-json', output: (val) => val } },
                     n: { type: 'number', transform: { input: () => Number.NaN, output: (val) => val } },
@@ -5093,40 +5377,19 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                 {},
                 'consent',
             )
-            const optTransformInputNull = await settledField(() => tfBuilt.logical.opt!.transform!.input!(null))
-            const optTransformInputNonNull = await settledField(() => tfBuilt.logical.opt!.transform!.input!('hi'))
-            const strTransformOk = await settledField(() => tfBuilt.logical.sOk!.transform!.input!(' trimmed '))
-            const optJsonTransformNull = await settledField(() => tfBuilt.logical.jOpt!.transform!.input!(null))
-            const jsonTransformStripsUndefined = await settledField(async () => {
-                const res = await tfBuilt.logical.jOk!.transform!.input!({ ok: true, dropMe: undefined })
-                const obj = res as unknown as Record<string, unknown>
-                return { ok: obj.ok, hasDropMe: Object.hasOwn(obj, 'dropMe') }
-            })
-            const transformJsonValid = await settledField(() => tfBuilt.logical.jOk!.transform!.input!({ ok: true }))
-            const transformJsonInvalid = await settledField(() => tfBuilt.logical.j!.transform!.input!('{}'))
-            const transformNumInvalid = await settledField(() => tfBuilt.logical.n!.transform!.input!(1))
-
             observe('res', {
-                stringUntouchedSameRef,
-                reqJsonNullStringKept,
-                reqJsonNullKept,
-                optJsonExistingSkippedOnNullStr,
-                optJsonWhitespaceNull,
-                optJsonBadJsonRetained,
-                optJsonStringArrayParsed,
-                requiredArrNullStrRetained,
-                requiredJsonExistingNullTransformed,
-                optJsonExistingReturnsUndef,
-                optJsonExistingReturnsObject,
-                existingObjWithToStringKept,
-                optTransformInputNull,
-                optTransformInputNonNull,
-                strTransformOk,
-                optJsonTransformNull,
-                jsonTransformStripsUndefined,
-                transformJsonValid,
-                transformJsonInvalid,
-                transformNumInvalid,
+                optTransformInputNull: await settledField(() => tfBuilt.logical.opt!.transform!.input!(null)),
+                optTransformInputNonNull: await settledField(() => tfBuilt.logical.opt!.transform!.input!('hi')),
+                strTransformOk: await settledField(() => tfBuilt.logical.sOk!.transform!.input!(' trimmed ')),
+                optJsonTransformNull: await settledField(() => tfBuilt.logical.jOpt!.transform!.input!(null)),
+                jsonTransformStripsUndefined: await settledField(async () => {
+                    const res = await tfBuilt.logical.jOk!.transform!.input!({ ok: true, dropMe: undefined })
+                    const obj = res as unknown as Record<string, unknown>
+                    return { ok: obj.ok, hasDropMe: Object.hasOwn(obj, 'dropMe') }
+                }),
+                transformJsonValid: await settledField(() => tfBuilt.logical.jOk!.transform!.input!({ ok: true })),
+                transformJsonInvalid: await settledField(() => tfBuilt.logical.j!.transform!.input!('{}')),
+                transformNumInvalid: await settledField(() => tfBuilt.logical.n!.transform!.input!(1)),
             })
         } catch (error) {
             observe('res', { unexpectedError: errorClass(error) })
