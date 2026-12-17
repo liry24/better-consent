@@ -32,6 +32,18 @@ interface PreparedSignupState {
     context: unknown
     headers: [string, string][]
     now: Date
+    expectedEmail: string | null
+    expectedPhone: string | null
+}
+
+function matchesPreparedUser(prepared: PreparedSignupState, user: ConsentUser): boolean {
+    const emailOk =
+        prepared.expectedEmail === null ||
+        (typeof user.email === 'string' && user.email.trim().toLowerCase() === prepared.expectedEmail)
+    const phoneOk =
+        prepared.expectedPhone === null ||
+        (typeof user['phoneNumber'] === 'string' && user['phoneNumber'].trim() === prepared.expectedPhone)
+    return emailOk && phoneOk
 }
 
 function extractSignupConsentItems(raw: unknown): unknown[] {
@@ -66,7 +78,7 @@ export function createSignupIntegration(
     signup: ConsentSignupOptions | undefined,
 ) {
     if (!signup?.mode || signup.mode === 'off') {
-        return { beforeHook: null, createAfterDatabaseHook: undefined }
+        return { beforeHook: null, afterHook: null, createAfterDatabaseHook: undefined }
     }
 
     const mode = signup.mode
@@ -75,9 +87,11 @@ export function createSignupIntegration(
     const maxBytes = options.limits?.maxBytes ?? DEFAULT_MAX_FIELD_BYTES
     const maxBatch = options.limits?.maxBatch ?? 50
     const requestState = defineRequestState<PreparedSignupState | null>(() => null)
+    const matchesSignupPath = (ctx: { path?: string | undefined }) =>
+        Boolean(ctx.path && targetPaths.has(normalizeAuthPath(ctx.path)))
 
     const beforeHook: NonNullable<NonNullable<BetterAuthPlugin['hooks']>['before']>[number] = {
-        matcher: (ctx) => Boolean(ctx.path && targetPaths.has(normalizeAuthPath(ctx.path))),
+        matcher: matchesSignupPath,
         handler: createAuthMiddleware(async (ctx) => {
             if (await hasRequestState()) {
                 await requestState.set(null)
@@ -251,13 +265,29 @@ export function createSignupIntegration(
                 items: hookItems,
             })
 
+            const rawEmail = typeof bodyObj!.email === 'string' ? bodyObj!.email.trim() : ''
+            const rawPhone = typeof bodyObj!.phoneNumber === 'string' ? bodyObj!.phoneNumber.trim() : ''
+            const expectedEmail = rawEmail ? rawEmail.toLowerCase() : null
+            const expectedPhone = rawPhone || null
+
             await requestState.set({
                 planned,
                 evaluatedDocs,
                 context,
                 headers: [...headers.entries()],
                 now,
+                expectedEmail,
+                expectedPhone,
             })
+        }),
+    }
+
+    const afterHook: NonNullable<NonNullable<BetterAuthPlugin['hooks']>['after']>[number] = {
+        matcher: matchesSignupPath,
+        handler: createAuthMiddleware(async () => {
+            if (await hasRequestState()) {
+                await requestState.set(null)
+            }
         }),
     }
 
@@ -270,6 +300,7 @@ export function createSignupIntegration(
             const prepared = await requestState.get()
             if (!prepared) return
             await requestState.set(null)
+            if (!matchesPreparedUser(prepared, user)) return
 
             const insertedRows = await runWithTransaction(authContext.adapter, async () => {
                 const tx = await getCurrentAdapter(authContext.adapter)
@@ -322,5 +353,5 @@ export function createSignupIntegration(
         }
     }
 
-    return { beforeHook, createAfterDatabaseHook }
+    return { beforeHook, afterHook, createAfterDatabaseHook }
 }
