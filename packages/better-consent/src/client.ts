@@ -18,6 +18,7 @@ export type {
     ConsentFieldInput,
     ConsentFieldOutput,
     ConsentFields,
+    ConsentFieldTransform,
     ConsentHookResult,
     ConsentHookStatus,
     ConsentJsonValue,

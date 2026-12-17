@@ -42,7 +42,6 @@ Custom DB columns, pagination cursors, and post-commit hook isolation live in `l
 import type { DBAdapter } from '@better-auth/core/db/adapter'
 import { oracleProperty } from '@tanstack/oracles'
 import { APIError } from 'better-auth/api'
-import * as fc from 'fast-check'
 
 import { buildConsentConfig } from '../../packages/better-consent/src/schema'
 import type {
@@ -54,11 +53,13 @@ import {
     createMemoryDb,
     createTestLogger,
     errorClass,
+    fc,
     replaceAt,
     SEEDS,
     serializeValue,
     traceCheck,
     weighted,
+    type Arbitrary,
     type Entry,
     type Observe,
 } from './support'
@@ -139,7 +140,7 @@ interface StateHistory {
     readonly serialTie: boolean
 }
 
-const docSpecArb = (id: (typeof DOC_IDS)[number]): fc.Arbitrary<DocSpec> =>
+const docSpecArb = (id: (typeof DOC_IDS)[number]): Arbitrary<DocSpec> =>
     fc.record({
         id: fc.constant(id),
         version: fc.constantFrom(...VERSIONS),
@@ -154,7 +155,7 @@ const docSpecArb = (id: (typeof DOC_IDS)[number]): fc.Arbitrary<DocSpec> =>
         scopes: fc.constantFrom<readonly string[]>([], ['app'], ['app', 'seller']),
     })
 
-const eventSpecArb: fc.Arbitrary<EventSpec> = fc.record({
+const eventSpecArb: Arbitrary<EventSpec> = fc.record({
     document: fc.constantFrom(...DOC_IDS),
     version: fc.constantFrom(...VERSIONS),
     action: fc.constantFrom<ConsentAction>('accept', 'revoke'),
@@ -169,7 +170,7 @@ const eventSpecArb: fc.Arbitrary<EventSpec> = fc.record({
     ),
 })
 
-const stateHistoryArb: fc.Arbitrary<StateHistory> = fc.record({
+const stateHistoryArb: Arbitrary<StateHistory> = fc.record({
     docs: fc.tuple(docSpecArb('terms'), docSpecArb('privacy'), docSpecArb('marketing')),
     events: fc.array(eventSpecArb, { minLength: 0, maxLength: 8 }),
     nowMs: fc.integer({ min: 500, max: 7500 }),
@@ -758,7 +759,7 @@ interface RevisionHistory {
     readonly revision: string | null | undefined
 }
 
-const revisionHistoryArb: fc.Arbitrary<RevisionHistory> = fc.record({
+const revisionHistoryArb: Arbitrary<RevisionHistory> = fc.record({
     mode: fc.constantFrom<RevisionMode>('none', 'single', 'unique-map', 'shared-map'),
     variant: weighted(
         [2, fc.constant<string | null | undefined>(null)],

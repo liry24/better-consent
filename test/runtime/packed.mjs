@@ -133,6 +133,7 @@ const auth = betterAuth({
   baseURL: 'http://localhost:3000',
   secret: 'runtime-consent-secret-more-than-thirty-two-characters',
   emailAndPassword: { enabled: true },
+  advanced: { disableOriginCheck: false, disableCSRFCheck: false },
   logger: { disabled: true },
   plugins: [
     consent({

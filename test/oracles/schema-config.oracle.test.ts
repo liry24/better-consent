@@ -30,10 +30,19 @@ Limits.
 Runtime query execution against real SQLite/D1 schemas is covered in `test/integration/*.test.ts`.
 */
 import { oracleProperty } from '@tanstack/oracles'
-import * as fc from 'fast-check'
 
 import type { ConsentRuntimeOptions, UserDeleteAction } from '../../packages/better-consent/src/types'
-import { errorClass, replaceAt, SEEDS, traceCheck, weighted, type Entry, type Observe } from './support'
+import {
+    errorClass,
+    fc,
+    replaceAt,
+    SEEDS,
+    traceCheck,
+    weighted,
+    type Arbitrary,
+    type Entry,
+    type Observe,
+} from './support'
 
 type SchemaModule = typeof import('../../packages/better-consent/src/schema')
 async function loadSchema(observe: Observe): Promise<SchemaModule | undefined> {
@@ -219,7 +228,7 @@ const docIdString = (k: DocIdKind): string => {
     }
 }
 
-const docAndRefArb: fc.Arbitrary<DocAndRefHistory> = weighted(
+const docAndRefArb: Arbitrary<DocAndRefHistory> = weighted(
     [
         1,
         fc.record({
@@ -887,7 +896,7 @@ const checkModelName = (name: string | undefined, def: string): string | Error =
     return out
 }
 
-const tableAndOptionsArb: fc.Arbitrary<TableAndOptionsHistory> = weighted(
+const tableAndOptionsArb: Arbitrary<TableAndOptionsHistory> = weighted(
     [
         2,
         fc.record({

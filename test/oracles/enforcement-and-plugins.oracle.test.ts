@@ -33,10 +33,20 @@ Limits.
 Real Better Auth request dispatch is also covered in `test/integration/enforce.test.ts`.
 */
 import { oracleProperty } from '@tanstack/oracles'
-import * as fc from 'fast-check'
 
 import type { ConsentEnforceOptions, ConsentSession } from '../../packages/better-consent/src/types'
-import { createMemoryDb, outcome, replaceAt, SEEDS, settled, traceCheck, type Entry, type Observe } from './support'
+import {
+    createMemoryDb,
+    fc,
+    outcome,
+    replaceAt,
+    SEEDS,
+    settled,
+    traceCheck,
+    type Arbitrary,
+    type Entry,
+    type Observe,
+} from './support'
 
 type EnforceModule = typeof import('../../packages/better-consent/src/enforce')
 async function loadEnforce(observe: Observe): Promise<EnforceModule | undefined> {
@@ -131,7 +141,7 @@ const RAW_PATHS: readonly (string | undefined)[] = [
     '/sign-in/a%00b',
 ]
 
-const patternSpecArb: fc.Arbitrary<PatternSpec> = fc.oneof(
+const patternSpecArb: Arbitrary<PatternSpec> = fc.oneof(
     fc.record({
         kind: fc.constant<'exact'>('exact'),
         value: fc.constantFrom('/update-user', '/billing/checkout', '/admin', '//bad-exact'),
@@ -151,7 +161,7 @@ const patternSpecArb: fc.Arbitrary<PatternSpec> = fc.oneof(
     }),
 )
 
-const enforcePathHistoryArb: fc.Arbitrary<EnforcePathHistory> = fc.record({
+const enforcePathHistoryArb: Arbitrary<EnforcePathHistory> = fc.record({
     rawPath: fc.constantFrom(...RAW_PATHS),
     enforceMode: fc.constantFrom<EnforceMode>('undefined', 'disabled', 'enabled'),
     hasExclude: fc.boolean(),
@@ -808,7 +818,7 @@ const pluginOrderArb = fc.shuffledSubarray(['consent', 'bearer', 'admin', 'unnam
     maxLength: 4,
 })
 
-const pluginAndHookHistoryArb: fc.Arbitrary<PluginAndHookHistory> = fc.record({
+const pluginAndHookHistoryArb: Arbitrary<PluginAndHookHistory> = fc.record({
     pluginsUndefined: fc.boolean(),
     pluginOrder: pluginOrderArb,
     enforceMode: fc.constantFrom<EnforceMode>('undefined', 'disabled', 'enabled'),

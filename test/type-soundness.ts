@@ -430,5 +430,114 @@ async function soundnessChecks() {
     await inferredClient.consent.refetch()
     void inferredClient.useConsentStatus.get().refetch({ query: { locale: 'ja' } })
     void validFieldInput
+
+    // Standalone transform: { input, output } inference without contravariance or DecodedOutput override
+    const standaloneTransformAuth = betterAuth({
+        plugins: [
+            consent({
+                documents: { terms: { version: '1' } },
+                releases: {
+                    enabled: true,
+                    fields: {
+                        releaseCode: {
+                            type: 'string',
+                            transform: {
+                                input: (value: number) => String(value),
+                                output: (value: string) => Number(value),
+                            },
+                        },
+                    },
+                },
+                fields: {
+                    narrowInputOnly: {
+                        type: 'string',
+                        transform: {
+                            input: (value: number) => String(value),
+                        },
+                    },
+                    jsonStringOutput: {
+                        type: 'json',
+                        transform: {
+                            output: (value: unknown) => JSON.stringify(value),
+                        },
+                    },
+                    asyncDateOutput: {
+                        type: 'date',
+                        transform: {
+                            output: async (value: unknown) => ({ raw: String(value) }),
+                        },
+                    },
+                    optionalTransformed: {
+                        type: 'string',
+                        required: false,
+                        transform: {
+                            input: (value: { code: number }) => String(value.code),
+                            output: (value: string) => Number(value),
+                        },
+                    },
+                },
+            }),
+        ],
+    })
+
+    const standaloneClient = createAuthClient({ plugins: [consentClient<typeof standaloneTransformAuth>()] })
+    const standaloneAcceptRes = await standaloneClient.consent.accept({
+        documents: [
+            {
+                document: 'terms',
+                version: '1',
+                fields: {
+                    narrowInputOnly: 123,
+                    jsonStringOutput: { ok: true },
+                    asyncDateOutput: new Date(),
+                    optionalTransformed: { code: 7 },
+                },
+            },
+        ],
+    })
+    if (standaloneAcceptRes.data?.records?.[0]) {
+        const rec = standaloneAcceptRes.data.records[0]
+        assertType<Equal<typeof rec.narrowInputOnly, string>>()
+        assertType<Equal<typeof rec.jsonStringOutput, string>>()
+        assertType<Equal<typeof rec.asyncDateOutput, { raw: string }>>()
+        assertType<Equal<typeof rec.optionalTransformed, number | null>>()
+    }
+
+    void standaloneClient.consent.accept({
+        documents: [
+            {
+                document: 'terms',
+                version: '1',
+                fields: {
+                    // @ts-expect-error -- narrowed transform.input rejects mismatched string type
+                    narrowInputOnly: 'wrong-type',
+                    jsonStringOutput: { ok: true },
+                    asyncDateOutput: new Date(),
+                },
+            },
+        ],
+    })
+
+    const standaloneRelease = await standaloneTransformAuth.api.publishConsentRelease({
+        body: {
+            document: 'terms',
+            version: '2',
+            effectiveAt: new Date(),
+            fields: {
+                releaseCode: 404,
+            },
+        },
+    })
+    assertType<Equal<typeof standaloneRelease.release.releaseCode, number>>()
+
+    void standaloneTransformAuth.api.publishConsentRelease({
+        body: {
+            document: 'terms',
+            version: '2',
+            effectiveAt: new Date(),
+            // @ts-expect-error -- release field narrowed transform.input rejects mismatched string type
+            fields: { releaseCode: 'bad' },
+        },
+    })
 }
 void soundnessChecks
