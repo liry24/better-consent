@@ -509,7 +509,8 @@ export interface ConsentMutationAfterContext<
     session: ConsentSession
     headers: Headers
     context: TContext
-    records: readonly ConsentRecord<F, TDoc, TUserId>[]
+    records: readonly ConsentRecord<F, TDoc, TUserId>[] | null
+    output: 'ok' | 'failed'
     status: ConsentStatus<TDoc>
 }
 

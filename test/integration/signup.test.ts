@@ -153,4 +153,62 @@ describe('signup simultaneous consent integration', () => {
             false,
         )
     })
+
+    it('completes signup and runs accept.after hook with degraded output when post-commit output presentation fails', async () => {
+        let failOutput = false
+        const hookEvents: { userId: string; output: string; recordsNull: boolean; hasConsent: boolean }[] = []
+
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '1', required: true },
+            },
+            fields: {
+                channel: {
+                    type: 'string',
+                    defaultValue: 'web',
+                    validator: {
+                        output: z.string().refine(() => !failOutput, 'post-commit output error'),
+                    },
+                },
+            },
+            signup: { mode: 'require' },
+            hooks: {
+                accept: {
+                    after: (event) => {
+                        hookEvents.push({
+                            userId: event.userId,
+                            output: event.output,
+                            recordsNull: event.records === null,
+                            hasConsent: event.status.documents.every((d) => d.accepted),
+                        })
+                    },
+                },
+            },
+        })
+        cleanups.push(app.close)
+
+        failOutput = true
+        const res = await app.request('/sign-up/email', {
+            body: {
+                name: 'Graceful Signup',
+                email: 'degraded-signup@example.com',
+                password: 'password1234',
+                consent: [{ document: 'terms', version: '1' }],
+            },
+        })
+        expect(res.status).toBe(200)
+        const payload = (await res.json()) as { user: { id: string } }
+        expect(hookEvents).toEqual([
+            {
+                userId: payload.user.id,
+                output: 'failed',
+                recordsNull: true,
+                hasConsent: true,
+            },
+        ])
+        expect((await app.auth.api.getUserConsentStatus({ body: { userId: payload.user.id } })).needsConsent).toBe(
+            false,
+        )
+        failOutput = false
+    })
 })

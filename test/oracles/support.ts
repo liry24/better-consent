@@ -312,8 +312,24 @@ export function createMemoryDb(options: MemoryAdapterOptions = {}) {
         async count(params: { model: string; where?: Where[] }): Promise<number> {
             return filterRows(params.model, params.where).length
         },
-        async transaction<R>(callback: (trx: DBAdapter) => Promise<R>): Promise<R> {
-            return callback(adapter as unknown as DBAdapter)
+        async transaction<R>(this: DBAdapter, callback: (trx: DBAdapter) => Promise<R>): Promise<R> {
+            const tablesSnapshot = new Map<string, Record<string, unknown>[]>()
+            for (const [model, rows] of tables) {
+                tablesSnapshot.set(model, structuredClone(rows))
+            }
+            const seqSnapshot = nextSeq
+            const mutationsLen = mutations.length
+            try {
+                return await callback(this)
+            } catch (error) {
+                tables.clear()
+                for (const [model, rows] of tablesSnapshot) {
+                    tables.set(model, rows)
+                }
+                nextSeq = seqSnapshot
+                mutations.length = mutationsLen
+                throw error
+            }
         },
     }
 

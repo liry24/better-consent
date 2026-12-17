@@ -1,5 +1,6 @@
 /* oxlint-disable no-await-in-loop -- Prepared signup consent records are appended in deterministic declaration order. */
-import { defineRequestState, getCurrentAdapter, hasRequestState } from '@better-auth/core/context'
+import { defineRequestState, getCurrentAdapter, hasRequestState, runWithTransaction } from '@better-auth/core/context'
+import type { DBAdapter } from '@better-auth/core/db/adapter'
 import type { BetterAuthPlugin } from 'better-auth'
 import { APIError, createAuthMiddleware } from 'better-auth/api'
 
@@ -9,7 +10,7 @@ import { DEFAULT_MAX_FIELD_BYTES, isPlainObject, prepareFields } from './fields'
 import { runAfterHook, runBeforeHook } from './lifecycle'
 import type { buildConsentConfig } from './schema'
 import type { createConsentService } from './service'
-import { evaluateConsentStatus, presentConsentRecord, resolveRevisionAndVariant, toLedgerEvents } from './service'
+import { evaluateConsentStatus, resolveRevisionAndVariant, toLedgerEvents, tryPresentConsentRecords } from './service'
 import type {
     ConsentHookBeforeItem,
     ConsentRuntimeOptions,
@@ -261,7 +262,7 @@ export function createSignupIntegration(
     }
 
     const createAfterDatabaseHook = (authContext: {
-        adapter: Parameters<typeof getCurrentAdapter>[0]
+        adapter: DBAdapter
         logger: Parameters<typeof runAfterHook>[0]
     }) => {
         return async (user: ConsentUser) => {
@@ -270,24 +271,27 @@ export function createSignupIntegration(
             if (!prepared) return
             await requestState.set(null)
 
-            const adapter = await getCurrentAdapter(authContext.adapter)
-            const insertedRows: StoredConsentRecord[] = []
-            for (const item of prepared.planned) {
-                const created = await adapter.create<Record<string, unknown>, StoredConsentRecord>({
-                    model: 'consent',
-                    data: {
-                        userId: user.id,
-                        document: item.document,
-                        version: item.version,
-                        action: 'accept',
-                        variant: item.variant,
-                        revision: item.revision,
-                        createdAt: prepared.now,
-                        ...item.fields,
-                    },
-                })
-                insertedRows.push(created)
-            }
+            const insertedRows = await runWithTransaction(authContext.adapter, async () => {
+                const tx = await getCurrentAdapter(authContext.adapter)
+                const rows: StoredConsentRecord[] = []
+                for (const item of prepared.planned) {
+                    const created = await tx.create<Record<string, unknown>, StoredConsentRecord>({
+                        model: 'consent',
+                        data: {
+                            userId: user.id,
+                            document: item.document,
+                            version: item.version,
+                            action: 'accept',
+                            variant: item.variant,
+                            revision: item.revision,
+                            createdAt: prepared.now,
+                            ...item.fields,
+                        },
+                    })
+                    rows.push(created)
+                }
+                return rows
+            })
 
             const status = evaluateConsentStatus(
                 prepared.evaluatedDocs,
@@ -295,9 +299,7 @@ export function createSignupIntegration(
                 prepared.now,
                 null,
             )
-            const records = await Promise.all(
-                insertedRows.map((row) => presentConsentRecord(config.consentFields, row)),
-            )
+            const { records, output } = await tryPresentConsentRecords(config.consentFields, insertedRows)
 
             await runAfterHook(
                 authContext.logger,
@@ -309,6 +311,7 @@ export function createSignupIntegration(
                     headers: new Headers(prepared.headers),
                     context: prepared.context,
                     records,
+                    output,
                     status,
                 },
                 'accept',
