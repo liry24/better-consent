@@ -1384,7 +1384,11 @@ type RaceMode =
     | 'epoch-stale-error'
     | 'epoch-stale-throw'
     | 'settle-reset-clear'
-type LifecyclePhase = 'unmounted-signal' | 'mount-switch-signout-refresh' | 'unmount-cleanup'
+type LifecyclePhase =
+    | 'unmounted-signal'
+    | 'mount-switch-signout-refresh'
+    | 'unmount-cleanup'
+    | 'unmount-no-signal-switch'
 
 type ControllerTransitionHistory =
     | {
@@ -1485,6 +1489,7 @@ const controllerTransitionArb: fc.Arbitrary<ControllerTransitionHistory> = weigh
                 'unmounted-signal',
                 'mount-switch-signout-refresh',
                 'unmount-cleanup',
+                'unmount-no-signal-switch',
             ),
             useRootExempt: fc.boolean(),
         }),
@@ -1593,7 +1598,21 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
                         nullRefreshClearsBackToNotPending: true,
                         refreshIgnoresRefetchingThenCompletes: true,
                     }
-                  : { unmountCleansUpSync: true },
+                  : h.phase === 'unmount-no-signal-switch'
+                    ? {
+                          firstUnmountedUnauthRefetchKeepsEpochZero: true,
+                          firstUnmountedAuthRefetchKeepsEpochZero: true,
+                          sameUserUnmountedRefetchDoesNotReset: true,
+                          pendingRefetchKeepsCachedUser: true,
+                          unmountedExemptForSameUser: true,
+                          remountSameUserNoReset: true,
+                          unmountedSwitchBlocksExemptLeak: true,
+                          unmountedRefetchSwitchResetsMidFlightAndDropsOn503: true,
+                          remountAfterSwitchWithoutSignalResets: true,
+                          unmountedSignoutRefetchClearsWithoutFetch: true,
+                          unauthNullDoesNotMatchNullCacheExempt: true,
+                      }
+                    : { unmountCleansUpSync: true },
         ],
     ]
 }
@@ -1728,6 +1747,15 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 build: (): ControllerTransitionHistory => ({
                     op: 'store-lifecycle',
                     phase: 'mount-switch-signout-refresh',
+                    useRootExempt: false,
+                }),
+            },
+            {
+                name: 'lifecycle-unmount-no-signal-switch',
+                enters: ['lifecycle-transitions'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'store-lifecycle',
+                    phase: 'unmount-no-signal-switch',
                     useRootExempt: false,
                 }),
             },
@@ -2367,6 +2395,210 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 unsub2()
                 cleanStores(lifeAtoms.$consentSignal)
                 observe('lifecycle', { unmountCleansUpSync })
+                return
+            }
+
+            if (h.phase === 'unmount-no-signal-switch') {
+                unsub1()
+                cleanStores(lifeAtoms.$consentSignal)
+
+                let fetchCalls = 0
+                let failFetch = false
+                let holdNext = false
+                let notifyEntered: (() => void) | null = null
+                let waitRelease: Promise<void> = Promise.resolve()
+                const switchFetch = (async (_url: string, opts?: BetterFetchOption) => {
+                    fetchCalls++
+                    if (holdNext) {
+                        holdNext = false
+                        notifyEntered?.()
+                        await waitRelease
+                    }
+                    if (failFetch) {
+                        await opts?.onError?.({
+                            request: makeRequest(),
+                            error: makeError(503, 'unavailable'),
+                            response: new Response(null, { status: 503 }),
+                        })
+                        return { data: null, error: makeError(503, 'unavailable') }
+                    }
+                    await opts?.onSuccess?.({
+                        data: sampleTermsStatus,
+                    } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                    return { data: sampleTermsStatus, error: null }
+                }) as unknown as FetchFn
+
+                // First unmounted refetch when unauthenticated -> switched=false, epoch stays 0
+                const coldUnauthSession = atom<MockSessionState>({
+                    data: null,
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const coldUnauthAtoms = plugin.getAtoms(switchFetch)
+                const coldUnauthActions = plugin.getActions(switchFetch, {
+                    atoms: { ...coldUnauthAtoms, session: coldUnauthSession, $sessionSignal: atom(false) },
+                    notify: () => {},
+                    listen: () => {},
+                })
+                const epBeforeColdUnauth = coldUnauthAtoms.$consentEpoch?.get() ?? -1
+                await coldUnauthActions.consent.refetch()
+                const firstUnmountedUnauthRefetchKeepsEpochZero =
+                    (coldUnauthAtoms.$consentEpoch?.get() ?? -1) === epBeforeColdUnauth
+                coldUnauthAtoms.consentStatus.set({ ...coldUnauthAtoms.consentStatus.get(), data: sampleTermsStatus })
+                const unauthNullDoesNotMatchNullCacheExempt = !coldUnauthActions.consent.isExemptPath('/terms')
+                cleanStores(coldUnauthAtoms.$consentSignal)
+
+                // First unmounted refetch when authenticated -> switched=false, epoch stays 0
+                const swAtoms = plugin.getAtoms(switchFetch)
+                const swSession = atom<MockSessionState>({
+                    data: { user: { id: 'u1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const swActions = plugin.getActions(switchFetch, {
+                    atoms: { ...swAtoms, session: swSession, $sessionSignal: atom(false) },
+                    notify: () => {},
+                    listen: () => {},
+                })
+                const swEp = () => swAtoms.$consentEpoch?.get() ?? -1
+                await swActions.consent.refetch()
+                const firstUnmountedAuthRefetchKeepsEpochZero = swEp() === 0
+
+                // Same user unmounted refetch does not reset epoch
+                const epBeforeSameRefetch = swEp()
+                await swActions.consent.refetch()
+                const sameUserUnmountedRefetchDoesNotReset = swEp() === epBeforeSameRefetch
+
+                // Pending session during manual refetch preserves cachedUserId (subsequent u1 refetch does not reset)
+                swSession.set({
+                    data: null,
+                    error: null,
+                    isPending: true,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const epBeforePendingRefetch = swEp()
+                await swActions.consent.refetch()
+                swSession.set({
+                    data: { user: { id: 'u1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const epBeforeAfterPendingSameUser = swEp()
+                await swActions.consent.refetch()
+                const pendingRefetchKeepsCachedUser =
+                    epBeforePendingRefetch === epBeforeAfterPendingSameUser && swEp() === epBeforeAfterPendingSameUser
+
+                let unsubSw = swAtoms.$consentSignal.subscribe(() => {})
+                const unmountedExemptForSameUser = (() => {
+                    unsubSw()
+                    cleanStores(swAtoms.$consentSignal)
+                    return swActions.consent.isExemptPath('/terms')
+                })()
+                const epBeforeSameRemount = swEp()
+                unsubSw = swAtoms.$consentSignal.subscribe(() => {})
+                const remountSameUserNoReset =
+                    swEp() === epBeforeSameRemount && swAtoms.consentStatus.get().data !== null
+                unsubSw()
+                cleanStores(swAtoms.$consentSignal)
+
+                // Switch to u2 while unmounted without $sessionSignal -> isExemptPath blocks u1 leak
+                swSession.set({
+                    data: { user: { id: 'u2' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const unmountedSwitchBlocksExemptLeak = !swActions.consent.isExemptPath('/terms')
+
+                // Held + failing 503 refetch while unmounted after silent switch -> mid-flight isPending=true & data=null, post-503 data=null
+                failFetch = true
+                holdNext = true
+                const enteredPromise = new Promise<void>((res) => {
+                    notifyEntered = res
+                })
+                let resolveRelease!: () => void
+                waitRelease = new Promise<void>((res) => {
+                    resolveRelease = res
+                })
+                const epBeforeUnmRefetch = swEp()
+                const refetchPromise = swActions.consent.refetch().catch(() => {})
+                await enteredPromise
+                const midFlightResetPending =
+                    swAtoms.consentStatus.get().isPending && swAtoms.consentStatus.get().data === null
+                resolveRelease()
+                await refetchPromise
+                const unmountedRefetchSwitchResetsMidFlightAndDropsOn503 =
+                    midFlightResetPending &&
+                    swEp() === epBeforeUnmRefetch + 1 &&
+                    swAtoms.consentStatus.get().data === null &&
+                    !swActions.consent.isExemptPath('/terms')
+
+                // Restore sample data for u2, unmount, silent switch to u3, remount clears data & bumps epoch
+                failFetch = false
+                unsubSw = swAtoms.$consentSignal.subscribe(() => {})
+                await swActions.consent.refetch()
+                const loadedU2 = swAtoms.consentStatus.get().data !== null
+                unsubSw()
+                cleanStores(swAtoms.$consentSignal)
+                swSession.set({
+                    data: { user: { id: 'u3' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const epBeforeU3Remount = swEp()
+                unsubSw = swAtoms.$consentSignal.subscribe(() => {})
+                const remountAfterSwitchWithoutSignalResets =
+                    loadedU2 && swEp() === epBeforeU3Remount + 1 && swAtoms.consentStatus.get().data === null
+                await swActions.consent.refetch()
+                unsubSw()
+                cleanStores(swAtoms.$consentSignal)
+
+                // Silent sign-out while unmounted followed by manual refetch clears without issuing HTTP fetch
+                swSession.set({
+                    data: null,
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const fetchesBeforeSignout = fetchCalls
+                const epBeforeUnmSignout = swEp()
+                let signoutSawPendingFlash = false
+                const unsubFlash = swAtoms.consentStatus.listen((s) => {
+                    if (s.isPending) signoutSawPendingFlash = true
+                })
+                await swActions.consent.refetch()
+                unsubFlash()
+                const unmountedSignoutRefetchClearsWithoutFetch =
+                    !signoutSawPendingFlash &&
+                    fetchCalls === fetchesBeforeSignout &&
+                    swEp() === epBeforeUnmSignout + 1 &&
+                    !swAtoms.consentStatus.get().isPending &&
+                    swAtoms.consentStatus.get().data === null
+
+                observe('lifecycle', {
+                    firstUnmountedUnauthRefetchKeepsEpochZero,
+                    firstUnmountedAuthRefetchKeepsEpochZero,
+                    sameUserUnmountedRefetchDoesNotReset,
+                    pendingRefetchKeepsCachedUser,
+                    unmountedExemptForSameUser,
+                    remountSameUserNoReset,
+                    unmountedSwitchBlocksExemptLeak,
+                    unmountedRefetchSwitchResetsMidFlightAndDropsOn503,
+                    remountAfterSwitchWithoutSignalResets,
+                    unmountedSignoutRefetchClearsWithoutFetch,
+                    unauthNullDoesNotMatchNullCacheExempt,
+                })
                 return
             }
 
