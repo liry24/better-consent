@@ -1,0 +1,26 @@
+[
+    {
+        "id": "index-accept-drops-is-mutation",
+        "source": "packages/better-consent/src/index.ts",
+        "find": "                return respond(ctx, result as ConsentAcceptResult<TDoc, F, TUserId>, { isMutation: true })",
+        "replace": "                return respond(ctx, result as ConsentAcceptResult<TDoc, F, TUserId>, { isMutation: false })",
+        "intent": "acceptConsent stops degrading oversized date metadata as a committed mutation",
+        "author": "better-consent oracle suite"
+    },
+    {
+        "id": "index-accept-uses-non-authoritative-session",
+        "source": "packages/better-consent/src/index.ts",
+        "find": "                body: typed<ConsentAcceptBody<TDoc, F>>(acceptBodySchema),\n            },\n            async (ctx) => {\n                const session = await getAuthoritativeSessionFromCtx(ctx)",
+        "replace": "                body: typed<ConsentAcceptBody<TDoc, F>>(acceptBodySchema),\n            },\n            async (ctx) => {\n                const session = await getSessionFromCtx(ctx)",
+        "intent": "acceptConsent uses cached session instead of authoritative session lookup",
+        "author": "better-consent oracle suite"
+    },
+    {
+        "id": "index-assert-skips-legacy-user-lookup",
+        "source": "packages/better-consent/src/index.ts",
+        "find": "                let user: ConsentUser | null = body.user ?? session?.user ?? null\n                if (\n                    !user &&\n                    ((!hasExplicitContext && options.context !== undefined) || options.legacyAcceptedAt !== undefined)\n                ) {",
+        "replace": "                let user: ConsentUser | null = body.user ?? session?.user ?? null\n                if (!user && !hasExplicitContext && options.context !== undefined) {",
+        "intent": "assertConsent skips loading user row when legacyAcceptedAt is configured without context",
+        "author": "better-consent oracle suite"
+    }
+]

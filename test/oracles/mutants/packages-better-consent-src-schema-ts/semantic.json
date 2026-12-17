@@ -1,0 +1,18 @@
+[
+    {
+        "id": "schema-user-reference-set-null-keeps-required",
+        "source": "packages/better-consent/src/schema.ts",
+        "find": "                ...(onDelete === 'set null' ? { required: false } : {}),",
+        "replace": "                ...(false && onDelete === 'set null' ? { required: false } : {}),",
+        "intent": "userReference('set null') forgets to set required: false on userId",
+        "author": "better-consent oracle suite"
+    },
+    {
+        "id": "schema-allow-resolve-cache-without-key",
+        "source": "packages/better-consent/src/schema.ts",
+        "find": "        if (\n            typeof options.context === 'function' &&\n            typeof options.resolve === 'function' &&\n            typeof options.resolveCache.key !== 'function'\n        ) {",
+        "replace": "        if (\n            false &&\n            typeof options.context === 'function' &&\n            typeof options.resolve === 'function' &&\n            typeof options.resolveCache.key !== 'function'\n        ) {",
+        "intent": "buildConsentConfig allows resolveCache without key when context and resolve are configured",
+        "author": "better-consent oracle suite"
+    }
+]

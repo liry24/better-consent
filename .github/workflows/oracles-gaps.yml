@@ -35,9 +35,11 @@ env:
         packages/better-consent/src/lifecycle.ts
         packages/better-consent/src/context.ts
         packages/better-consent/src/releases.ts
+        packages/better-consent/src/schema.ts
         packages/better-consent/src/service.ts
         packages/better-consent/src/enforce.ts
         packages/better-consent/src/signup.ts
+        packages/better-consent/src/index.ts
         packages/better-consent/src/client-transport.ts
         packages/better-consent/src/client.ts
 
