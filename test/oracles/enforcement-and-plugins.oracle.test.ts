@@ -10,15 +10,20 @@ validatePluginOrder([{ id: 'consent' }, { id: 'bearer' }]) // throws BetterAuthE
 
 The laws.
 1. `enforce/safelist-and-matching`: For every raw path and `ConsentEnforceOptions`, `normalizeAuthPath` strips queries
-   and hashes, decodes valid percent-escapes once without crashing on malformed escapes, and collapses `.`/`..` segments.
-   Hardcoded deadlock-prevention paths (`/get-session`, `/sign-out`, `/revoke-session*`, `/delete-user*`,
-   `/delete-anonymous-user`, `/admin/stop-impersonating`, `/sign-in/*`, `/sign-up/*`, `/callback/*`, `/oauth2/*`,
-   `/verify-email`, `/two-factor/*`, `/error`, `/ok`, `/consent/*`) are NEVER blocked when `shouldEnforcePath` runs.
-   `excludePaths` overrides `paths`, and `/*` matches exact prefix or nested segments without false prefix matching on
-   sibling names like `/admin-extra`.
+   and hashes, rejects non-leading-slash / protocol-relative (`//`) / backslash / null-byte / encoded separator or dot
+   traversal paths with `null`, decodes valid percent-escapes per segment without crashing on malformed escapes, and
+   collapses literal `.`/`..` segments. Hardcoded deadlock-prevention paths (`/get-session`, `/sign-out`,
+   `/revoke-session`, `/revoke-session/*`, `/revoke-sessions`, `/revoke-other-sessions`, `/delete-user`,
+   `/delete-user/*`, `/delete-anonymous-user`, `/admin/stop-impersonating`, `/sign-in/*`, `/sign-up/*`, `/callback/*`,
+   `/oauth2/*`, `/verify-email`, `/send-verification-email`, `/request-password-reset`, `/reset-password`,
+   `/reset-password/*`, `/magic-link/verify`, `/email-otp/*`, `/phone-number/*`, `/one-time-token/verify`,
+   `/multi-session/*`, `/two-factor/*`, `/error`, `/ok`, `/consent`, `/consent/*`) are NEVER blocked when
+   `shouldEnforcePath` runs, whereas sibling names and fail-closed `null` paths ARE blocked. `excludePaths` overrides
+   `paths`, and `/*` matches exact prefix or nested segments without false prefix matching on siblings.
 2. `enforce/plugin-order-and-hook`: `validatePluginOrder` throws `BetterAuthError` iff any header-transform plugin
-   (`bearer`) appears after `consent`. `createEnforceHook` returns null when `!enforce?.enabled`, matches iff
-   `shouldEnforcePath` is true, and blocks only when a valid session exists and consent assertion rejects.
+   (`bearer`) appears after `consent`. `createEnforceHook` returns null when `!enforce?.enabled`, evaluates both
+   route template (`ctx.path`) and concrete request pathname (`ctx.request.url` minus `baseURL` pathname), and blocks
+   only when a valid session exists and consent assertion rejects.
 
 How the oracle knows.
 An independent path normalizer and pattern matcher predicts normalization, safelist exemption, enforcement decisions,
@@ -69,9 +74,12 @@ const RAW_PATHS: readonly (string | undefined)[] = [
     '/sign-out',
     '/revoke-session',
     '/revoke-session/all',
+    '/revoke-session-extra',
     '/revoke-sessions',
+    '/revoke-other-sessions',
     '/delete-user',
     '/delete-user/callback',
+    '/delete-user-extra',
     '/delete-anonymous-user',
     '/admin/stop-impersonating',
     '/sign-in/email',
@@ -79,12 +87,27 @@ const RAW_PATHS: readonly (string | undefined)[] = [
     '/callback/github',
     '/oauth2/authorize',
     '/verify-email',
+    '/send-verification-email',
+    '/request-password-reset',
+    '/reset-password',
+    '/reset-password/tok123',
+    '/reset-password-extra',
+    '/magic-link/verify',
+    '/email-otp/verify-email',
+    '/phone-number/verify',
+    '/one-time-token/verify',
+    '/multi-session/list-device-sessions',
+    '/multi-session-extra',
     '/two-factor/verify',
     '/error',
     '/ok',
+    '/consent',
     '/consent/status',
+    '/consent/status/',
+    '/./consent/status',
     '/consent/accept',
     '/consent/revoke',
+    '/consent-extra',
     '/profile/../consent/%61ccept',
     '/consent/../profile',
     '/update-user',
@@ -96,20 +119,30 @@ const RAW_PATHS: readonly (string | undefined)[] = [
     '/admin-extra',
     '/get-session-extra',
     '/bad/%E0%A4%A/route',
+    'get-session',
+    '//get-session',
+    '//evil.com/../get-session',
+    '/sign-in/a\\b',
+    '/sign-in/a\0b',
+    '/items/foo%2F..%2F..%2Fget-session',
+    '/sign-in/%2e%2e/update-user',
+    '/sign-in/%2e',
+    '/sign-in/a%5Cb',
+    '/sign-in/a%00b',
 ]
 
 const patternSpecArb: fc.Arbitrary<PatternSpec> = fc.oneof(
     fc.record({
         kind: fc.constant<'exact'>('exact'),
-        value: fc.constantFrom('/update-user', '/billing/checkout', '/admin'),
+        value: fc.constantFrom('/update-user', '/billing/checkout', '/admin', '//bad-exact'),
     }),
     fc.record({
         kind: fc.constant<'slash-star'>('slash-star'),
-        value: fc.constantFrom('/billing/*', '/*', '/admin/*'),
+        value: fc.constantFrom('/billing/*', '/*', '/a/../*', '/admin/*', '//bad/*'),
     }),
     fc.record({
         kind: fc.constant<'star'>('star'),
-        value: fc.constantFrom('/admin*'),
+        value: fc.constantFrom('/admin*', '//bad*'),
     }),
     fc.record({
         kind: fc.constant<'regex'>('regex'),
@@ -132,19 +165,34 @@ function compileSpec(spec: PatternSpec): string | RegExp {
     return spec.value
 }
 
-function modelNormalize(raw: string): string {
-    const base = raw.split('?')[0]?.split('#')[0] ?? '/'
-    let decoded = base
-    try {
-        decoded = decodeURIComponent(base)
-    } catch {
-        // Ignore malformed escape sequences.
+function modelNormalize(raw: string): string | null {
+    const base = raw.replace(/[?#].*$/su, '')
+    if (!base.startsWith('/') || base.includes('//') || base.includes('\\') || base.includes('\0')) {
+        return null
     }
     const out: string[] = []
-    for (const seg of decoded.split('/')) {
+    for (const seg of base.split('/')) {
         if (!seg || seg === '.') continue
-        if (seg === '..') out.pop()
-        else out.push(seg)
+        if (seg === '..') {
+            out.pop()
+            continue
+        }
+        let decoded = seg
+        try {
+            decoded = decodeURIComponent(seg)
+        } catch {
+            // Ignore malformed escape sequences.
+        }
+        if (
+            decoded.includes('/') ||
+            decoded.includes('\\') ||
+            decoded.includes('\0') ||
+            decoded === '.' ||
+            decoded === '..'
+        ) {
+            return null
+        }
+        out.push(decoded)
     }
     return `/${out.join('/')}`
 }
@@ -152,49 +200,99 @@ function modelNormalize(raw: string): string {
 const EXACT_SAFE = new Set([
     '/get-session',
     '/sign-out',
-    '/delete-user',
+    '/revoke-sessions',
+    '/revoke-other-sessions',
     '/delete-anonymous-user',
     '/admin/stop-impersonating',
     '/verify-email',
+    '/send-verification-email',
+    '/request-password-reset',
+    '/magic-link/verify',
+    '/one-time-token/verify',
     '/error',
     '/ok',
 ])
-const PREFIX_SAFE = ['/delete-user', '/sign-in', '/sign-up', '/callback', '/oauth2', '/two-factor', '/consent']
+const PREFIX_SAFE = [
+    '/revoke-session',
+    '/delete-user',
+    '/sign-in',
+    '/sign-up',
+    '/callback',
+    '/oauth2',
+    '/two-factor',
+    '/multi-session',
+    '/reset-password',
+    '/email-otp',
+    '/phone-number',
+    '/consent',
+]
+
+function isModelNormalizedSafelist(n: string): boolean {
+    if (EXACT_SAFE.has(n)) return true
+    return PREFIX_SAFE.some((p) => n === p || n.startsWith(`${p}/`))
+}
 
 function modelSafelist(raw: string): boolean {
     const n = modelNormalize(raw)
-    if (EXACT_SAFE.has(n)) return true
-    if (n.startsWith('/revoke-session')) return true
-    return PREFIX_SAFE.some((p) => n === p || n.startsWith(`${p}/`))
+    return n !== null && isModelNormalizedSafelist(n)
 }
 
 function modelMatches(normalized: string, spec: PatternSpec): boolean {
     if (spec.kind === 'regex') return new RegExp(`^/${spec.prefix}(?:/.*)?$`, 'u').test(normalized)
     if (spec.kind === 'slash-star') {
+        if (spec.value === '/*') return true
         const prefix = modelNormalize(spec.value.slice(0, -2))
         if (prefix === '/') return true
-        return normalized === prefix || normalized.startsWith(`${prefix}/`)
+        return prefix !== null && (normalized === prefix || normalized.startsWith(`${prefix}/`))
     }
     if (spec.kind === 'star') {
         const prefix = modelNormalize(spec.value.slice(0, -1))
-        return normalized.startsWith(prefix)
+        return prefix !== null && normalized.startsWith(prefix)
     }
     return normalized === modelNormalize(spec.value)
+}
+
+function modelEnforceCandidates(
+    candidates: readonly string[],
+    enforceEnabled: boolean,
+    hasExclude: boolean,
+    exclude: PatternSpec | null,
+    includeMode: IncludeMode,
+    include: PatternSpec | null,
+): boolean {
+    if (!enforceEnabled || candidates.length === 0) return false
+    const norms: string[] = []
+    for (const c of candidates) {
+        const n = modelNormalize(c)
+        if (n === null) return true
+        norms.push(n)
+    }
+    if (norms.every(isModelNormalizedSafelist)) return false
+    if (hasExclude && exclude && norms.some((n) => modelMatches(n, exclude))) return false
+    if (includeMode === 'pattern' && include) return norms.some((n) => modelMatches(n, include))
+    return true
 }
 
 function modelEnforcePaths(h: EnforcePathHistory): readonly Entry[] {
     const normalized = h.rawPath !== undefined ? modelNormalize(h.rawPath) : null
     const safelist = h.rawPath !== undefined ? modelSafelist(h.rawPath) : null
-    const shouldEnforce = (() => {
-        if (h.enforceMode !== 'enabled' || !h.rawPath || normalized === null || safelist) return false
-        if (h.hasExclude && modelMatches(normalized, h.exclude)) return false
-        if (h.includeMode === 'pattern') return modelMatches(normalized, h.include)
-        return true
-    })()
+    const shouldEnforce = modelEnforceCandidates(
+        h.rawPath ? [h.rawPath] : [],
+        h.enforceMode === 'enabled',
+        h.hasExclude,
+        h.exclude,
+        h.includeMode,
+        h.include,
+    )
+    const nullPathProbes =
+        h.include.kind === 'slash-star' || h.include.kind === 'star' || h.include.kind === 'exact'
+            ? { returned: modelMatches('null/x', h.include) }
+            : null
     return [
         ['normalized', normalized === null ? null : { returned: normalized }],
         ['safelist', safelist === null ? null : { returned: safelist }],
         ['shouldEnforce', { returned: shouldEnforce }],
+        ['nullPathProbes', nullPathProbes],
     ]
 }
 
@@ -207,6 +305,7 @@ const PATH_STATES = [
     'safelist-exempt',
     'traversal-to-safelist',
     'traversal-escaped-safelist',
+    'unsafe-path-enforced',
     'malformed-escape',
     'excluded',
     'include-matched',
@@ -219,13 +318,13 @@ oracleProperty<EnforcePathHistory, readonly Entry[]>({
     owns: ['packages/better-consent/src/enforce.ts'],
     law: {
         statement:
-            'For every raw request path and enforce option set, hardcoded auth and consent safelist paths (including normalized traversals and percent-escapes) are never enforced, excludePaths take precedence over paths, and stateful global RegExp patterns match reproducibly.',
-        authority: 'Spec §5.3 deadlock prevention safelist and path normalization.',
+            'For every raw request path and enforce option set, unsafe traversal/separator paths normalize to null and fail closed, hardcoded auth and consent safelist paths (including segment-bounded routes and literal traversals) are never enforced, excludePaths take precedence over paths, and stateful global RegExp patterns match reproducibly.',
+        authority: 'Spec §5.3 deadlock prevention safelist and hardened path normalization.',
         limits: 'Plugin ordering and middleware invocation are checked in enforce/plugin-order-and-hook.',
     },
     histories: {
         arbitrary: enforcePathHistoryArb,
-        runs: 300,
+        runs: 400,
         fixedSeeds: SEEDS,
         states: PATH_STATES,
         constructed: [
@@ -290,6 +389,18 @@ oracleProperty<EnforcePathHistory, readonly Entry[]>({
                 }),
             },
             {
+                name: 'unsafe-encoded-traversal',
+                enters: ['unsafe-path-enforced'],
+                build: (b) => ({
+                    ...b,
+                    enforceMode: 'enabled',
+                    rawPath: '/items/foo%2F..%2F..%2Fget-session',
+                    hasExclude: false,
+                    includeMode: 'pattern',
+                    include: { kind: 'exact', value: '/update-user' },
+                }),
+            },
+            {
                 name: 'malformed',
                 enters: ['malformed-escape'],
                 build: (b) => ({
@@ -337,6 +448,57 @@ oracleProperty<EnforcePathHistory, readonly Entry[]>({
                     include: { kind: 'slash-star', value: '/admin/*' },
                 }),
             },
+            {
+                name: 'root-traversal-slash-star',
+                enters: ['include-matched'],
+                build: (b) => ({
+                    ...b,
+                    enforceMode: 'enabled',
+                    rawPath: '/update-user',
+                    hasExclude: false,
+                    includeMode: 'pattern',
+                    include: { kind: 'slash-star', value: '/a/../*' },
+                }),
+            },
+            ...(
+                [
+                    '//get-session',
+                    '//evil.com/../get-session',
+                    'get-session',
+                    '/sign-in/a\\b',
+                    '/sign-in/a\0b',
+                    '/sign-in/a%5Cb',
+                    '/sign-in/a%00b',
+                    '/sign-in/%2e',
+                    '/sign-in/%2e%2e/update-user',
+                    '/./consent/status',
+                    '/consent/status/',
+                    '/revoke-session-extra',
+                    '/reset-password-extra',
+                    '/multi-session-extra',
+                    '/consent-extra',
+                    '/revoke-other-sessions',
+                    '/send-verification-email',
+                    '/request-password-reset',
+                    '/reset-password',
+                    '/magic-link/verify',
+                    '/email-otp/verify-email',
+                    '/phone-number/verify',
+                    '/one-time-token/verify',
+                    '/multi-session/list-device-sessions',
+                ] as const
+            ).map((routePath, index) => ({
+                name: `route-${index}-${routePath.replace(/[^a-z0-9]+/giu, '_')}`,
+                enters: [] as const,
+                build: (b: EnforcePathHistory): EnforcePathHistory => ({
+                    ...b,
+                    enforceMode: 'enabled',
+                    rawPath: routePath,
+                    hasExclude: false,
+                    includeMode: 'pattern',
+                    include: { kind: 'slash-star', value: '//bad/*' },
+                }),
+            })),
         ],
     },
     reached: (h) => {
@@ -347,16 +509,24 @@ oracleProperty<EnforcePathHistory, readonly Entry[]>({
         if (h.rawPath && modelSafelist(h.rawPath)) states.push('safelist-exempt')
         if (h.rawPath === '/profile/../consent/%61ccept') states.push('traversal-to-safelist')
         if (h.rawPath === '/consent/../profile') states.push('traversal-escaped-safelist')
+        if (h.rawPath && modelNormalize(h.rawPath) === null) states.push('unsafe-path-enforced')
         if (h.rawPath === '/bad/%E0%A4%A/route') states.push('malformed-escape')
         if (h.enforceMode === 'enabled' && h.rawPath && !modelSafelist(h.rawPath)) {
             const norm = modelNormalize(h.rawPath)
-            if (h.hasExclude && modelMatches(norm, h.exclude)) states.push('excluded')
-            else if (h.includeMode === 'empty') states.push('empty-include')
-            else if (h.includeMode === 'pattern') {
-                const matched = modelMatches(norm, h.include)
-                states.push(matched ? 'include-matched' : 'include-missed')
-                if (!matched && h.include.kind === 'exact' && h.include.value === '/admin' && norm === '/admin-extra') {
-                    states.push('exact-prefix-miss')
+            if (norm !== null) {
+                if (h.hasExclude && modelMatches(norm, h.exclude)) states.push('excluded')
+                else if (h.includeMode === 'empty') states.push('empty-include')
+                else if (h.includeMode === 'pattern') {
+                    const matched = modelMatches(norm, h.include)
+                    states.push(matched ? 'include-matched' : 'include-missed')
+                    if (
+                        !matched &&
+                        h.include.kind === 'exact' &&
+                        h.include.value === '/admin' &&
+                        norm === '/admin-extra'
+                    ) {
+                        states.push('exact-prefix-miss')
+                    }
                 }
             }
             if (
@@ -386,13 +556,30 @@ oracleProperty<EnforcePathHistory, readonly Entry[]>({
                   }
         // Call twice when a regex pattern is active to catch stateful lastIndex bugs on /g regexes.
         if (h.enforceMode === 'enabled' && options?.paths?.[0] instanceof RegExp && h.rawPath) {
-            outcome(() => mod.matchesPathPattern(mod.normalizeAuthPath(h.rawPath!), options.paths![0]!))
+            const normForRegex = mod.normalizeAuthPath(h.rawPath)
+            if (normForRegex !== null) {
+                outcome(() => mod.matchesPathPattern(normForRegex, options.paths![0]!))
+            }
         }
-        observe('normalized', h.rawPath !== undefined ? outcome(() => mod.normalizeAuthPath(h.rawPath!)) : null)
+        observe(
+            'normalized',
+            h.rawPath !== undefined
+                ? (() => {
+                      const res = outcome(() => mod.normalizeAuthPath(h.rawPath!))
+                      return 'returned' in res && res.returned === null ? null : res
+                  })()
+                : null,
+        )
         observe('safelist', h.rawPath !== undefined ? outcome(() => mod.isHardcodedSafelistPath(h.rawPath!)) : null)
         observe(
             'shouldEnforce',
             outcome(() => mod.shouldEnforcePath(h.rawPath, options)),
+        )
+        observe(
+            'nullPathProbes',
+            h.include.kind === 'slash-star' || h.include.kind === 'star' || h.include.kind === 'exact'
+                ? outcome(() => mod.matchesPathPattern('null/x', compileSpec(h.include)))
+                : null,
         )
     },
     check: traceCheck('enforce/safelist-and-matching'),
@@ -414,11 +601,142 @@ oracleProperty<EnforcePathHistory, readonly Entry[]>({
 
 type HookSessionKind = 'none' | 'empty-id' | 'valid'
 
+interface RequestScenario {
+    readonly name: string
+    readonly ctxPath: string | undefined
+    readonly reqKind: 'omitted' | 'empty-url' | 'url'
+    readonly reqUrl?: string | undefined
+    readonly baseUrl?: string | undefined
+    readonly includePaths?: readonly string[] | undefined
+    readonly excludePaths?: readonly string[] | undefined
+}
+
+const REQUEST_SCENARIOS: readonly RequestScenario[] = [
+    { name: 'plain-update', ctxPath: '/update-user', reqKind: 'omitted' },
+    { name: 'consent-status', ctxPath: '/consent/status', reqKind: 'omitted' },
+    { name: 'get-session', ctxPath: '/get-session', reqKind: 'omitted' },
+    { name: 'billing-pay', ctxPath: '/billing/pay', reqKind: 'omitted' },
+    {
+        name: 'template-match-paths',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/secret?x=1',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'template-miss-paths',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/public',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'template-excluded',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/public',
+        excludePaths: ['/workspace/public'],
+    },
+    {
+        name: 'custom-trailing-base',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'HTTP://localhost:3000/custom/auth/workspace/secret?q=1#frag',
+        baseUrl: 'http://localhost:3000/custom/auth//',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'relative-custom-base',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: '/custom/auth/workspace/secret',
+        baseUrl: '/custom/auth',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'empty-base-fallback',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/secret',
+        baseUrl: '',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'root-base-no-path',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'my+scheme-1.0://localhost:3000',
+        baseUrl: 'http://localhost:3000/',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'root-base-query-no-path',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000?a/b=1#frag',
+        baseUrl: 'http://localhost:3000/',
+        includePaths: ['/'],
+    },
+    {
+        name: 'bad-base-fallback',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/secret',
+        baseUrl: 'http://[bad',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'exact-base-url-root',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth?x=1',
+        includePaths: ['/'],
+    },
+    {
+        name: 'mismatched-base-prefix',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth-evil/workspace/secret',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'empty-request-url',
+        ctxPath: '/update-user',
+        reqKind: 'empty-url',
+        reqUrl: '',
+    },
+    {
+        name: 'both-safelisted',
+        ctxPath: '/callback/:id',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/callback/github',
+    },
+    {
+        name: 'template-not-safelist-url-safe',
+        ctxPath: '/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/ok',
+    },
+    {
+        name: 'ctx-safe-url-unsafe',
+        ctxPath: '/consent/:action',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/secret',
+    },
+    {
+        name: 'encoded-traversal-fail-closed',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/a%2F..%2F..%2Fget-session',
+        includePaths: ['/other'],
+    },
+]
+
 interface PluginAndHookHistory {
     readonly pluginsUndefined: boolean
     readonly pluginOrder: readonly ('consent' | 'bearer' | 'admin' | 'unnamed')[]
     readonly enforceMode: EnforceMode
-    readonly path: string
+    readonly scenario: RequestScenario
     readonly sessionKind: HookSessionKind
     readonly assertRejects: boolean
     readonly serialMode: boolean | 'no-options' | 'no-database'
@@ -433,11 +751,35 @@ const pluginAndHookHistoryArb: fc.Arbitrary<PluginAndHookHistory> = fc.record({
     pluginsUndefined: fc.boolean(),
     pluginOrder: pluginOrderArb,
     enforceMode: fc.constantFrom<EnforceMode>('undefined', 'disabled', 'enabled'),
-    path: fc.constantFrom('/update-user', '/consent/status', '/get-session', '/billing/pay'),
+    scenario: fc.constantFrom(...REQUEST_SCENARIOS),
     sessionKind: fc.constantFrom<HookSessionKind>('none', 'empty-id', 'valid'),
     assertRejects: fc.boolean(),
     serialMode: fc.constantFrom<boolean | 'no-options' | 'no-database'>(false, true, 'no-options', 'no-database'),
 })
+
+function modelExtractRawUrlPathname(url: string): string {
+    const withoutQuery = url.replace(/[?#].*$/su, '')
+    const m = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/iu.exec(withoutQuery)
+    return m ? withoutQuery.slice(m[0].length) || '/' : withoutQuery
+}
+
+function modelExtractReqAuthPath(scenario: RequestScenario): string | null {
+    if (scenario.reqKind !== 'url' || !scenario.reqUrl) return null
+    const rawPathname = modelExtractRawUrlPathname(scenario.reqUrl)
+    let basePath = '/api/auth'
+    if (scenario.baseUrl) {
+        try {
+            basePath = new URL(scenario.baseUrl, 'http://consent.invalid').pathname
+        } catch {
+            // Fall back to /api/auth.
+        }
+    }
+    const cleanBase = basePath.replace(/\/+$/u, '')
+    if (!cleanBase) return rawPathname
+    if (rawPathname === cleanBase) return '/'
+    if (rawPathname.startsWith(`${cleanBase}/`)) return rawPathname.slice(cleanBase.length)
+    return null
+}
 
 function modelOrderAndHook(h: PluginAndHookHistory): readonly Entry[] {
     const consentIdx = h.pluginsUndefined ? -1 : h.pluginOrder.indexOf('consent')
@@ -451,7 +793,19 @@ function modelOrderAndHook(h: PluginAndHookHistory): readonly Entry[] {
             ['hookCreated', { returned: false }],
         ]
     }
-    const matched = !modelSafelist(h.path)
+    const candidates: string[] = []
+    if (h.scenario.ctxPath) candidates.push(h.scenario.ctxPath)
+    const reqAuthPath = modelExtractReqAuthPath(h.scenario)
+    if (reqAuthPath) candidates.push(reqAuthPath)
+
+    const matched = modelEnforceCandidates(
+        candidates,
+        true,
+        Boolean(h.scenario.excludePaths?.length),
+        h.scenario.excludePaths?.[0] ? { kind: 'exact', value: h.scenario.excludePaths[0] } : null,
+        h.scenario.includePaths?.length ? 'pattern' : 'none',
+        h.scenario.includePaths?.[0] ? { kind: 'exact', value: h.scenario.includePaths[0] } : null,
+    )
     const hookOutcome =
         h.sessionKind !== 'valid'
             ? { returned: null }
@@ -500,13 +854,13 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
     owns: ['packages/better-consent/src/enforce.ts'],
     law: {
         statement:
-            'For every plugin list, validatePluginOrder throws BetterAuthError iff bearer is ordered after consent. createEnforceHook returns null unless enforce.enabled is true, skips unauthenticated contexts, and invokes assertConsentForActor only when matched.',
+            'For every plugin list, validatePluginOrder throws BetterAuthError iff bearer is ordered after consent. createEnforceHook returns null unless enforce.enabled is true, evaluates both ctx.path and concrete request URL path, skips unauthenticated contexts, and invokes assertConsentForActor only when matched.',
         authority: 'Spec §5.3 Better Auth bearer plugin collision defense and enforce middleware.',
         limits: 'Auth middleware execution uses a stubbed session reader and service assertion double.',
     },
     histories: {
         arbitrary: pluginAndHookHistoryArb,
-        runs: 200,
+        runs: 260,
         fixedSeeds: SEEDS,
         states: HOOK_STATES,
         constructed: [
@@ -517,7 +871,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['consent', 'bearer'],
                     enforceMode: 'enabled',
-                    path: '/update-user',
+                    scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: true,
                     serialMode: true,
@@ -530,7 +884,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer', 'consent', 'admin'],
                     enforceMode: 'enabled',
-                    path: '/update-user',
+                    scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: false,
                     serialMode: false,
@@ -543,7 +897,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer'],
                     enforceMode: 'enabled',
-                    path: '/update-user',
+                    scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'none',
                     assertRejects: true,
                     serialMode: 'no-options',
@@ -556,7 +910,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: true,
                     pluginOrder: [],
                     enforceMode: 'undefined',
-                    path: '/update-user',
+                    scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'empty-id',
                     assertRejects: true,
                     serialMode: false,
@@ -569,7 +923,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['consent'],
                     enforceMode: 'enabled',
-                    path: '/update-user',
+                    scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'empty-id',
                     assertRejects: true,
                     serialMode: false,
@@ -582,7 +936,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer', 'consent'],
                     enforceMode: 'enabled',
-                    path: '/update-user',
+                    scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: false,
                     serialMode: 'no-options',
@@ -595,7 +949,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['bearer', 'consent'],
                     enforceMode: 'enabled',
-                    path: '/update-user',
+                    scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: false,
                     serialMode: 'no-database',
@@ -608,12 +962,25 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                     pluginsUndefined: false,
                     pluginOrder: ['consent'],
                     enforceMode: 'disabled',
-                    path: '/update-user',
+                    scenario: REQUEST_SCENARIOS[0]!,
                     sessionKind: 'valid',
                     assertRejects: true,
                     serialMode: false,
                 }),
             },
+            ...REQUEST_SCENARIOS.slice(4).map((scenario) => ({
+                name: `req-${scenario.name}`,
+                enters: [] as const,
+                build: (): PluginAndHookHistory => ({
+                    pluginsUndefined: false,
+                    pluginOrder: ['bearer', 'consent'],
+                    enforceMode: 'enabled',
+                    scenario,
+                    sessionKind: 'valid',
+                    assertRejects: false,
+                    serialMode: false,
+                }),
+            })),
         ],
     },
     reached: (h) => {
@@ -653,7 +1020,13 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
         let capturedInput: Record<string, unknown> | null = null
         let hook: ReturnType<typeof mod.createEnforceHook> | undefined
         const enforceArg: ConsentEnforceOptions | undefined =
-            h.enforceMode === 'undefined' ? undefined : { enabled: h.enforceMode === 'enabled' }
+            h.enforceMode === 'undefined'
+                ? undefined
+                : {
+                      enabled: h.enforceMode === 'enabled',
+                      ...(h.scenario.includePaths ? { paths: h.scenario.includePaths } : {}),
+                      ...(h.scenario.excludePaths ? { excludePaths: h.scenario.excludePaths } : {}),
+                  }
         const hookOutcome = outcome(() => {
             hook = mod.createEnforceHook(enforceArg, {
                 async assertConsentForActor(_adapter, input) {
@@ -683,9 +1056,21 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
         observe('hookCreated', hookOutcome)
         if (!hook) return
         const createdHook = hook
+        const requestObj =
+            h.scenario.reqKind === 'omitted'
+                ? undefined
+                : h.scenario.reqKind === 'empty-url'
+                  ? { url: h.scenario.reqUrl }
+                  : { url: h.scenario.reqUrl }
         observe(
             'matched',
-            outcome(() => createdHook.matcher({ path: h.path } as Parameters<typeof createdHook.matcher>[0])),
+            outcome(() =>
+                createdHook.matcher({
+                    path: h.scenario.ctxPath,
+                    ...(requestObj !== undefined ? { request: requestObj } : {}),
+                    context: h.scenario.baseUrl !== undefined ? { baseURL: h.scenario.baseUrl } : undefined,
+                } as Parameters<typeof createdHook.matcher>[0]),
+            ),
         )
 
         const session: ConsentSession =
@@ -702,7 +1087,7 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                   : null
         const handlerResult = await settled(async () => {
             await createdHook.handler({
-                path: h.path,
+                path: h.scenario.ctxPath,
                 headers: reqHeaders,
                 context: {
                     adapter: db.adapter,

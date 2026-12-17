@@ -1,3 +1,5 @@
+import type { BetterAuthPlugin } from 'better-auth'
+import { createAuthEndpoint } from 'better-auth/api'
 import { bearer } from 'better-auth/plugins'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -71,5 +73,92 @@ describe('enforce middleware, hardcoded safelist & plugin ordering', () => {
         await expect(
             setupConsent({ documents: { terms: { version: '1' } } }, { extraPlugins: [bearer()] }),
         ).rejects.toThrow(/better-consent must be registered AFTER "bearer"/u)
+    })
+
+    it('matches enforce.paths and excludePaths against concrete request URLs on parameterized routes and keeps recovery routes open', async () => {
+        const workspacePlugin: BetterAuthPlugin = {
+            id: 'workspace-test',
+            endpoints: {
+                workspace: createAuthEndpoint('/workspace/:slug', { method: 'GET' }, async (ctx) => ({
+                    slug: ctx.params.slug,
+                })),
+            },
+        }
+
+        const app = await setupConsent(
+            {
+                documents: { terms: { version: '1' } },
+                enforce: {
+                    enabled: true,
+                    paths: ['/workspace/secret'],
+                },
+            },
+            {
+                pluginsBefore: [workspacePlugin],
+            },
+        )
+        cleanups.push(app.close)
+
+        const actor = await app.createUserSession('workspace-user')
+
+        // Concrete URL matches enforce.paths even though ctx.path is "/workspace/:slug"
+        const secretBlocked = await app.request('/workspace/secret', { headers: actor.headers })
+        expect(secretBlocked.status).toBe(403)
+        expect(await secretBlocked.json()).toMatchObject({
+            code: 'CONSENT_REQUIRED',
+            missingDocuments: ['terms'],
+        })
+
+        // Sibling param value not listed in enforce.paths passes through
+        const publicOk = await app.request('/workspace/public', { headers: actor.headers })
+        expect(publicOk.status).toBe(200)
+        expect(await publicOk.json()).toEqual({ slug: 'public' })
+
+        // Expanded deadlock-prevention safelist keeps session-management routes open
+        const revokeOther = await app.request('/revoke-other-sessions', {
+            method: 'POST',
+            headers: actor.headers,
+            body: {},
+        })
+        expect(revokeOther.status).toBe(200)
+
+        // Accepting terms unblocks /workspace/secret
+        const accepted = await app.request('/consent/accept', {
+            headers: actor.headers,
+            body: { documents: [{ document: 'terms', version: '1' }] },
+        })
+        expect(accepted.status).toBe(200)
+
+        const secretOk = await app.request('/workspace/secret', { headers: actor.headers })
+        expect(secretOk.status).toBe(200)
+        expect(await secretOk.json()).toEqual({ slug: 'secret' })
+
+        // excludePaths also matches concrete request URLs on parameterized routes
+        const excludedApp = await setupConsent(
+            {
+                documents: { terms: { version: '1' } },
+                enforce: {
+                    enabled: true,
+                    excludePaths: ['/workspace/public'],
+                },
+            },
+            {
+                pluginsBefore: [workspacePlugin],
+            },
+        )
+        cleanups.push(excludedApp.close)
+        const excludedActor = await excludedApp.createUserSession('exclude-user')
+        expect((await excludedApp.request('/workspace/public', { headers: excludedActor.headers })).status).toBe(200)
+        expect((await excludedApp.request('/workspace/secret', { headers: excludedActor.headers })).status).toBe(403)
+    })
+
+    it('rejects protocol-relative or unsafe document path at startup', async () => {
+        await expect(
+            setupConsent({
+                documents: {
+                    terms: { version: '1', path: '//evil.com' },
+                },
+            }),
+        ).rejects.toThrow(/valid relative path/u)
     })
 })

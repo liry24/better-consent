@@ -35,7 +35,7 @@ import type {
 } from './types'
 import { consentDateHeader, encodeConsentResponse } from './wire'
 
-export { isHardcodedSafelistPath, validatePluginOrder } from './enforce'
+export { isHardcodedSafelistPath, shouldEnforcePath, validatePluginOrder } from './enforce'
 export { userReference } from './schema'
 export { consentDateHeader } from './wire'
 export type {

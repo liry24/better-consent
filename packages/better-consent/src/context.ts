@@ -1,6 +1,7 @@
 import type { DBAdapter } from '@better-auth/core/db/adapter'
 import { APIError } from 'better-auth/api'
 
+import { normalizeAuthPath } from './enforce'
 import { isPlainObject, normalizeRevisionsMap } from './fields'
 import { parseStoredRevisions, resolveReleasesFromDb, toDate } from './releases'
 import type {
@@ -158,7 +159,7 @@ function validateResolvedOverrides(raw: unknown, documentIds: ReadonlySet<string
         let path: string | null | undefined = undefined
         if (entry.path === null) path = null
         else if (entry.path !== undefined) {
-            if (typeof entry.path !== 'string' || !entry.path.startsWith('/')) {
+            if (typeof entry.path !== 'string' || normalizeAuthPath(entry.path) === null) {
                 throw new APIError('SERVICE_UNAVAILABLE', {
                     code: 'CONSENT_SOURCE_UNAVAILABLE',
                     message: `Consent resolve() returned invalid path for "${docId}"`,

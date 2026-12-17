@@ -61,22 +61,34 @@ export function hasConsent<TDoc extends string>(
     return Boolean(status?.documents.some((doc) => doc.document === documentId && doc.accepted))
 }
 
-function normalizePathname(rawPathname: string): string {
+function normalizePathname(rawPathname: string): string | null {
     const base = rawPathname.replace(/[?#].*$/su, '')
-    let decoded = base
-    try {
-        decoded = decodeURIComponent(base)
-    } catch {
-        // Leave malformed percent escapes untouched rather than throwing on user routes.
+    if (!base.startsWith('/') || base.includes('//')) {
+        return null
     }
     const segments: string[] = []
-    for (const segment of decoded.split('/')) {
-        if (!segment || segment === '.') continue
-        if (segment === '..') {
+    for (const rawSegment of base.split('/')) {
+        if (!rawSegment || rawSegment === '.') continue
+        if (rawSegment === '..') {
             segments.pop()
             continue
         }
-        segments.push(segment)
+        let decoded = rawSegment
+        try {
+            decoded = decodeURIComponent(rawSegment)
+        } catch {
+            // Leave malformed percent escapes untouched rather than throwing on user routes.
+        }
+        if (
+            decoded.includes('/') ||
+            decoded.includes('\\') ||
+            decoded.includes('\0') ||
+            decoded === '.' ||
+            decoded === '..'
+        ) {
+            return null
+        }
+        segments.push(decoded)
     }
     return `/${segments.join('/')}`
 }
@@ -120,8 +132,9 @@ function isValidBcp47Locale(segment: string): boolean {
     )
 }
 
-function candidatePathnames(pathname: string, locales: readonly string[] | undefined): string[] {
+function candidatePathnames(pathname: string, locales: readonly string[] | undefined): string[] | null {
     const normalized = normalizePathname(pathname)
+    if (normalized === null) return null
     const parts = normalized.slice(1).split('/').filter(Boolean)
     if (parts.length < 2) return [normalized]
     const first = parts[0]!
@@ -138,6 +151,7 @@ function matchesExemptEntry(candidates: readonly string[], pattern: string | Reg
         })
     }
     if (pattern.endsWith('/*')) {
+        if (pattern === '/*') return true
         const prefix = normalizePathname(pattern.slice(0, -2))
         if (prefix === '/') return true
         return candidates.some((candidate) => candidate === prefix || candidate.startsWith(`${prefix}/`))
@@ -152,6 +166,7 @@ export function isConsentExemptPath<TDoc extends string = string>(
     options?: ConsentExemptPathOptions,
 ): boolean {
     const candidates = candidatePathnames(pathname, options?.locales)
+    if (candidates === null) return false
     for (const doc of status?.documents ?? []) {
         if (doc.path && matchesExemptEntry(candidates, doc.path)) return true
     }

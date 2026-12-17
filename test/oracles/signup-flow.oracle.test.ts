@@ -1378,7 +1378,7 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
                     hasAfterHook: true,
                     afterHookNull: !hooksActive,
                     afterMatcher: hooksActive
-                        ? { signupMatched: true, otherMatched: false, undefMatched: false }
+                        ? { signupMatched: true, otherMatched: false, undefMatched: false, unsafeMatched: false }
                         : null,
                     hasAfter: true,
                     afterUndef: !hooksActive,
@@ -1616,7 +1616,7 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                           ? { mode: 'off' as const }
                           : h.signupConfigKind === 'empty-object'
                             ? {}
-                            : { mode: 'require' as const }
+                            : { mode: 'require' as const, paths: ['/sign-up/email', '//bad'] }
                 const integration = mods.signupMod.createSignupIntegration(rt, cfg, svc, integrationInput)
                 const undefPathMatched = integration.beforeHook
                     ? integration.beforeHook.matcher({ path: undefined } as unknown as Parameters<
@@ -1632,6 +1632,9 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                               NonNullable<typeof integration.afterHook>['matcher']
                           >[0]),
                           undefMatched: integration.afterHook.matcher({ path: undefined } as unknown as Parameters<
+                              NonNullable<typeof integration.afterHook>['matcher']
+                          >[0]),
+                          unsafeMatched: integration.afterHook.matcher({ path: '//bad' } as unknown as Parameters<
                               NonNullable<typeof integration.afterHook>['matcher']
                           >[0]),
                       }
