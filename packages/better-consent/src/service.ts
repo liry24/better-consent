@@ -286,8 +286,8 @@ function validateRevision(rawRevision: unknown, docId: string): string | null {
 
 export function resolveRevisionAndVariant(
     doc: EvaluatedDocumentState,
-    rawVariant: string | null | undefined,
-    rawRevision: string | null | undefined,
+    rawVariant: unknown,
+    rawRevision: unknown,
 ): { variant: string | null; revision: string | null } {
     const variant = validateVariant(rawVariant, doc.id)
     const revision = validateRevision(rawRevision, doc.id)
