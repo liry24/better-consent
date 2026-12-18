@@ -970,4 +970,114 @@ describe('consent lifecycle, ledger, hooks & server APIs', () => {
         })
         expect(expiredBanAccept.status).toBe(200)
     })
+
+    it('preserves same-ms 3-step toggles and avoids overtaking target T0+1ms events across serial and UUID adapters', async () => {
+        const appDefault = await setupConsent({
+            documents: {
+                terms: { version: '1.0', required: true, revocable: true },
+                marketing: { version: '1.0', required: false, revocable: true },
+            },
+        })
+        cleanups.push(appDefault.close)
+
+        const srcToggle = await appDefault.createUserSession('src-3toggle')
+        const dstEmpty = await appDefault.createUserSession('dst-empty')
+        const dstNewer = await appDefault.createUserSession('dst-newer')
+        const t0 = Date.UTC(2026, 6, 1, 0, 0, 0)
+
+        const insertStmt = appDefault.database.prepare(
+            'INSERT INTO consent (id, userId, document, version, action, variant, revision, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        insertStmt.run('a_01', srcToggle.id, 'marketing', '1.0', 'accept', null, null, t0)
+        insertStmt.run('a_02', srcToggle.id, 'marketing', '1.0', 'revoke', null, null, t0)
+        insertStmt.run('a_03', srcToggle.id, 'marketing', '1.0', 'accept', null, null, t0)
+
+        const trEmpty = await appDefault.auth.api.transferUserConsents({
+            body: { fromUserId: srcToggle.id, toUserId: dstEmpty.id, documents: ['marketing'] },
+        })
+        expect(trEmpty.transferred).toBe(3)
+        const dstEmptyStatus = await appDefault.auth.api.getUserConsentStatus({ body: { userId: dstEmpty.id } })
+        expect(dstEmptyStatus.documents.find((d) => d.document === 'marketing')).toMatchObject({
+            accepted: true,
+            lastAction: 'accept',
+        })
+
+        // Target has a strictly newer accept at T0 + 1ms; source also has 2-step [accept@T0, revoke@T0] on terms.
+        insertStmt.run('b_01', srcToggle.id, 'terms', '1.0', 'accept', null, null, t0)
+        insertStmt.run('b_02', srcToggle.id, 'terms', '1.0', 'revoke', null, null, t0)
+        insertStmt.run('target_t1', dstNewer.id, 'terms', '1.0', 'accept', null, null, t0 + 1)
+        insertStmt.run('target_mkt_t1', dstNewer.id, 'marketing', '1.0', 'accept', null, null, t0 + 1)
+
+        const trNewer1 = await appDefault.auth.api.transferUserConsents({
+            body: { fromUserId: srcToggle.id, toUserId: dstNewer.id },
+        })
+        expect(trNewer1.transferred).toBe(4)
+        const dstNewerStatus = await appDefault.auth.api.getUserConsentStatus({ body: { userId: dstNewer.id } })
+        expect(dstNewerStatus.documents.find((d) => d.document === 'terms')).toMatchObject({
+            accepted: true,
+            lastAction: 'accept',
+        })
+        expect(dstNewerStatus.documents.find((d) => d.document === 'marketing')).toMatchObject({
+            accepted: true,
+            lastAction: 'accept',
+        })
+        const trNewerRetry = await appDefault.auth.api.transferUserConsents({
+            body: { fromUserId: srcToggle.id, toUserId: dstNewer.id },
+        })
+        expect(trNewerRetry.transferred).toBe(0)
+
+        const appSerial = await setupConsent(
+            {
+                documents: {
+                    marketing: { version: '1.0', required: false, revocable: true },
+                },
+            },
+            { advanced: { database: { generateId: 'serial' } } },
+        )
+        cleanups.push(appSerial.close)
+
+        const sUser = await appSerial.createUserSession('serial-src-3')
+        const dUser = await appSerial.createUserSession('serial-dst-3')
+        const serialInsert = appSerial.database.prepare(
+            'INSERT INTO consent (userId, document, version, action, variant, revision, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        )
+        for (let i = 1; i <= 7; i++) {
+            serialInsert.run(sUser.id, 'marketing', '0.1', 'accept', null, null, t0 - 1000)
+        }
+        serialInsert.run(sUser.id, 'marketing', '1.0', 'accept', null, null, t0)
+        serialInsert.run(sUser.id, 'marketing', '1.0', 'revoke', null, null, t0)
+        serialInsert.run(sUser.id, 'marketing', '1.0', 'accept', null, null, t0)
+        serialInsert.run(dUser.id, 'marketing', '1.0', 'revoke', null, null, t0 + 1)
+
+        const trSerial = await appSerial.auth.api.transferUserConsents({
+            body: { fromUserId: sUser.id, toUserId: dUser.id },
+        })
+        expect(trSerial.transferred).toBe(3)
+        const dStatus = await appSerial.auth.api.getUserConsentStatus({ body: { userId: dUser.id } })
+        expect(dStatus.documents.find((d) => d.document === 'marketing')).toMatchObject({
+            accepted: false,
+            lastAction: 'revoke',
+        })
+
+        // Verify target serial ID ordering (id 9 accept@t0, id 10 revoke@t0) matches [accept@t0, revoke@t0] idempotently.
+        const sTieUser = await appSerial.createUserSession('serial-src-tie')
+        const dTieUser = await appSerial.createUserSession('serial-dst-tie')
+        for (let i = 1; i <= 7; i++) {
+            serialInsert.run(dTieUser.id, 'marketing', '0.1', 'accept', null, null, t0 - 1000)
+        }
+        serialInsert.run(dTieUser.id, 'marketing', '1.0', 'accept', null, null, t0) // id '9'
+        serialInsert.run(dTieUser.id, 'marketing', '1.0', 'revoke', null, null, t0) // id '10'
+        serialInsert.run(sTieUser.id, 'marketing', '1.0', 'accept', null, null, t0)
+        serialInsert.run(sTieUser.id, 'marketing', '1.0', 'revoke', null, null, t0)
+
+        const trTie = await appSerial.auth.api.transferUserConsents({
+            body: { fromUserId: sTieUser.id, toUserId: dTieUser.id },
+        })
+        expect(trTie.transferred).toBe(0)
+        const dTieStatus = await appSerial.auth.api.getUserConsentStatus({ body: { userId: dTieUser.id } })
+        expect(dTieStatus.documents.find((d) => d.document === 'marketing')).toMatchObject({
+            accepted: false,
+            lastAction: 'revoke',
+        })
+    })
 })
