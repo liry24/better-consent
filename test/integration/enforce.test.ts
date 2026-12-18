@@ -1,8 +1,13 @@
+import { DatabaseSync } from 'node:sqlite'
+
 import type { BetterAuthPlugin } from 'better-auth'
+import { betterAuth } from 'better-auth'
 import { createAuthEndpoint } from 'better-auth/api'
-import { bearer } from 'better-auth/plugins'
+import { getMigrations } from 'better-auth/db/migration'
+import { bearer, testUtils } from 'better-auth/plugins'
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { consent } from '../../packages/better-consent/src/index'
 import { setupConsent } from '../utils'
 
 const cleanups: (() => void)[] = []
@@ -233,5 +238,80 @@ describe('enforce middleware, hardcoded safelist & plugin ordering', () => {
             code: 'CONSENT_REQUIRED',
             missingDocuments: ['euPolicy'],
         })
+    })
+
+    it('honors custom basePath when baseURL is omitted in Better Auth options', async () => {
+        const database = new DatabaseSync(':memory:')
+        cleanups.push(() => {
+            if (database.isOpen) database.close()
+        })
+        const fixtures = testUtils()
+        const dynamicPlugin: BetterAuthPlugin = {
+            id: 'custom-basepath-probe',
+            endpoints: {
+                workspacePublic: createAuthEndpoint('/workspace/:slug', { method: 'GET' }, async () => ({ ok: true })),
+            },
+        }
+        const auth = betterAuth({
+            database,
+            basePath: '/custom/auth',
+            secret: 'custom-basepath-secret-at-least-thirty-two-chars',
+            emailAndPassword: { enabled: true },
+            advanced: { disableOriginCheck: false, disableCSRFCheck: false },
+            logger: { disabled: true },
+            plugins: [
+                consent({
+                    documents: { terms: { version: '1.0', required: true } },
+                    enforce: {
+                        enabled: true,
+                        excludePaths: ['/workspace/public'],
+                    },
+                }),
+                dynamicPlugin,
+                {
+                    ...fixtures,
+                    init: (context) => {
+                        const initialized = fixtures.init(context)
+                        return { ...initialized, options: initialized.options ?? {} }
+                    },
+                },
+            ],
+        })
+        const ctx = await auth.$context
+        await (await getMigrations(auth.options)).runMigrations()
+        const saved = await ctx.test.saveUser(ctx.test.createUser({ name: 'Custom', email: 'custom@example.com' }))
+        const { headers } = await ctx.test.login({ userId: saved.id })
+        const authedHeaders = new Headers(headers)
+        authedHeaders.set('origin', 'http://localhost:3000')
+        authedHeaders.set('content-type', 'application/json')
+
+        const excludedRes = await auth.handler(
+            new Request('http://localhost:3000/custom/auth/workspace/public', { headers: authedHeaders }),
+        )
+        expect(excludedRes.status).toBe(200)
+
+        const protectedRes = await auth.handler(
+            new Request('http://localhost:3000/custom/auth/update-user', {
+                method: 'POST',
+                headers: authedHeaders,
+                body: JSON.stringify({ name: 'Blocked' }),
+            }),
+        )
+        expect(protectedRes.status).toBe(403)
+        expect(await protectedRes.json()).toMatchObject({ code: 'CONSENT_REQUIRED' })
+
+        const statusRes = await auth.handler(
+            new Request('http://localhost:3000/custom/auth/consent/status', { headers: authedHeaders }),
+        )
+        expect(statusRes.status).toBe(200)
+
+        const signOutRes = await auth.handler(
+            new Request('http://localhost:3000/custom/auth/sign-out', {
+                method: 'POST',
+                headers: authedHeaders,
+                body: JSON.stringify({}),
+            }),
+        )
+        expect(signOutRes.status).toBe(200)
     })
 })

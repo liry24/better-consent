@@ -1,4 +1,4 @@
-import { hasRequestState, runWithRequestState } from '@better-auth/core/context'
+import { hasRequestState, runWithEndpointContext, runWithRequestState } from '@better-auth/core/context'
 /*
 This oracle owns simultaneous sign-up consent integration in `packages/better-consent/src/signup.ts`
 driven through real Better Auth (`auth.handler` HTTP requests, direct `auth.api.signUpEmail` calls where
@@ -44,7 +44,6 @@ import { oracleProperty } from '@tanstack/oracles'
 import { betterAuth } from 'better-auth'
 import { memoryAdapter } from 'better-auth/adapters/memory'
 import { APIError } from 'better-auth/api'
-import * as fc from 'fast-check'
 import { vi } from 'vitest'
 import * as z from 'zod'
 
@@ -53,11 +52,13 @@ import {
     createMemoryDb,
     createTestLogger,
     errorClass,
+    fc,
     replaceAt,
     SEEDS,
     settled,
     traceCheck,
     weighted,
+    type Arbitrary,
     type Entry,
     type Observe,
 } from './support'
@@ -75,6 +76,113 @@ async function loadSignupModules(observe: Observe) {
         observe('module load', { threw: errorClass(error) })
         return undefined
     }
+}
+
+type LoadedSignupModules = NonNullable<Awaited<ReturnType<typeof loadSignupModules>>>
+
+async function runIsolatedEndpointCase(
+    bindDb: ReturnType<typeof createMemoryDb>,
+    bindBeforeFn: (input: unknown) => Promise<unknown>,
+    bindDbAfter: (user: { id: string; email?: string; phoneNumber?: string }) => Promise<void>,
+    consentList: readonly { document: string; version: string }[],
+    prepEndpoint: { context: Record<string, unknown>; path: string | undefined },
+    dbEndpoint: { context: Record<string, unknown>; path: string | undefined } | null,
+): Promise<number> {
+    const beforeLen = bindDb.snapshot('consent').length
+    await runWithRequestState(new WeakMap(), async () => {
+        await runWithEndpointContext(prepEndpoint as unknown as Parameters<typeof runWithEndpointContext>[0], () =>
+            bindBeforeFn({
+                path: prepEndpoint.path ?? '/sign-up/email',
+                headers: new Headers(),
+                body: { email: 'iso@example.com', consent: consentList },
+                context: { adapter: bindDb.adapter },
+            }),
+        )
+        const userPayload = { id: `u_${beforeLen}`, email: 'iso@example.com' }
+        if (dbEndpoint) {
+            await runWithEndpointContext(dbEndpoint as unknown as Parameters<typeof runWithEndpointContext>[0], () =>
+                bindDbAfter(userPayload),
+            )
+        } else {
+            await bindDbAfter(userPayload)
+        }
+    })
+    return bindDb.snapshot('consent').length - beforeLen
+}
+
+async function runSerialSignupStatusCase(
+    mods: LoadedSignupModules,
+    authOptions: { advanced?: { database?: { generateId?: unknown } | undefined } | undefined } | undefined,
+): Promise<{ lastAction: string | null; accepted: boolean } | null> {
+    let captured: { lastAction: string | null; accepted: boolean } | null = null
+    const sRt = {
+        documents: {
+            terms: { version: '1.0', required: true, revocable: true },
+            privacy: { version: '1.0', required: false, revocable: true },
+        },
+        hooks: {
+            accept: {
+                after: (ev: {
+                    status: {
+                        documents: {
+                            document: string
+                            lastAction: string | null
+                            accepted: boolean
+                        }[]
+                    }
+                }) => {
+                    const d = ev.status.documents.find((x) => x.document === 'terms')!
+                    captured = { lastAction: d.lastAction, accepted: d.accepted }
+                },
+            },
+        },
+    } as unknown as Parameters<typeof mods.schemaMod.buildConsentConfig>[0]
+    const sCfg = mods.schemaMod.buildConsentConfig(sRt)
+    const sSvc = mods.serviceMod.createConsentService(sRt, sCfg)
+    const sInt = mods.signupMod.createSignupIntegration(sRt, sCfg, sSvc, { mode: 'accept' })
+    const sDb = createMemoryDb()
+    let seq = 0
+    const sStubAdapter: DBAdapter = {
+        ...sDb.adapter,
+        create: async (args) => {
+            if (args.model === 'consent') {
+                const idx = seq++
+                return sDb.adapter.create({
+                    ...args,
+                    data: {
+                        ...args.data,
+                        id: idx === 0 ? '9' : '10',
+                        document: 'terms',
+                        action: idx === 0 ? 'accept' : 'revoke',
+                    },
+                })
+            }
+            return sDb.adapter.create(args)
+        },
+    }
+    const { logger: sLogger } = createTestLogger()
+    const sBefore = sInt.beforeHook!.handler as unknown as (input: unknown) => Promise<unknown>
+    const sAfterDb = sInt.createAfterDatabaseHook!({
+        adapter: sStubAdapter,
+        logger: sLogger,
+        ...(authOptions !== undefined ? { options: authOptions } : {}),
+    })
+    await runWithRequestState(new WeakMap(), async () => {
+        await sBefore({
+            path: '/sign-up/email',
+            headers: new Headers(),
+            body: {
+                email: 'ser@example.com',
+                consent: [
+                    { document: 'terms', version: '1.0' },
+                    { document: 'privacy', version: '1.0' },
+                ],
+            },
+            context: { adapter: sStubAdapter },
+        })
+        await sAfterDb({ id: 'u_ser', email: 'ser@example.com' })
+    })
+    return captured
 }
 
 function parseStoredJson(value: unknown): unknown {
@@ -149,7 +257,7 @@ const ALL_PAYLOADS: readonly PayloadKind[] = [
     'after-hook-fail',
 ]
 
-const signupHistoryArb: fc.Arbitrary<SignupHistory> = fc.record({
+const signupHistoryArb: Arbitrary<SignupHistory> = fc.record({
     mode: fc.constantFrom<SignupMode>('off', 'accept', 'require'),
     transport: fc.constantFrom<Transport>('http', 'direct-api'),
     emailState: fc.constantFrom<EmailState>('fresh', 'duplicate-synthetic'),
@@ -197,7 +305,14 @@ function buildPayloadValue(kind: PayloadKind, channel: string): unknown {
         case 'bad-revision':
             return [{ document: 'terms', version: '1.0', revision: 'wrong', fields: { source: 'signup' } }]
         case 'bad-revision-type':
-            return [{ document: 'marketing', version: '1.0', revision: 123, fields: { source: 'signup' } }]
+            return [
+                {
+                    document: channel === 'ios' ? 'terms' : 'marketing',
+                    version: '1.0',
+                    revision: 123,
+                    fields: { source: 'signup' },
+                },
+            ]
         case 'non-applicable':
             return [
                 { document: 'terms', version: '1.0', revision: 't1', fields: { source: 'signup' } },
@@ -411,15 +526,17 @@ function predictOutcome(h: SignupHistory): {
                 plannedDocs: [],
                 beforeHookRuns: false,
             }
-        case 'bad-revision-type':
+        case 'bad-revision-type': {
+            const docId = h.channel === 'ios' ? 'terms' : 'marketing'
             return {
-                status: 409,
-                code: 'CONSENT_REVISION_MISMATCH',
-                message: 'Revision mismatch for document "marketing"',
+                status: 400,
+                code: 'CONSENT_INVALID_REVISION',
+                message: `Invalid consent revision for document "${docId}"`,
                 missingDocuments: null,
                 plannedDocs: [],
                 beforeHookRuns: false,
             }
+        }
         case 'invalid-fields':
         case 'max-bytes-exceeded':
             return {
@@ -852,6 +969,18 @@ oracleProperty<SignupHistory, readonly Entry[]>({
                     emailState: 'fresh',
                     payload: 'bad-revision-type',
                     channel: 'web',
+                    customFieldName: false,
+                }),
+            },
+            {
+                name: 'bad-revision-type-hashed-case',
+                enters: ['bad-variant-and-revision-type'],
+                build: () => ({
+                    mode: 'accept',
+                    transport: 'direct-api',
+                    emailState: 'fresh',
+                    payload: 'bad-revision-type',
+                    channel: 'ios',
                     customFieldName: false,
                 }),
             },
@@ -1468,6 +1597,22 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
                                   code: 'CONSENT_INVALID_VARIANT',
                               },
                           },
+                          endpointContextIsolation: {
+                              outsideAfterNonApiThrow: 0,
+                              differentCtxSameEmail: 0,
+                              sameCtxDifferentPath: 0,
+                              sameCtxTrailingSlashPath: 1,
+                              sameCtxUndefinedPath: 1,
+                              realAuthNonApiErrorThenInternalCreate: 0,
+                          },
+                          serialStatusCheck: {
+                              serialTrue: { lastAction: 'revoke', accepted: false },
+                              serialUuid: { lastAction: 'accept', accepted: true },
+                              noGenerateId: { lastAction: 'accept', accepted: true },
+                              noDatabase: { lastAction: 'accept', accepted: true },
+                              noAdvanced: { lastAction: 'accept', accepted: true },
+                              noOptions: { lastAction: 'accept', accepted: true },
+                          },
                       }
                     : null,
             },
@@ -1475,7 +1620,7 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
     ]
 }
 
-const signupBoundaryArb: fc.Arbitrary<SignupBoundaryHistory> = weighted(
+const signupBoundaryArb: Arbitrary<SignupBoundaryHistory> = weighted(
     [
         3,
         fc.record({
@@ -2499,6 +2644,125 @@ oracleProperty<SignupBoundaryHistory, readonly Entry[]>({
                             variantBeforeRevisionOutcome,
                         }
                     })(),
+                    endpointContextIsolation: await (async () => {
+                        const ctxA = { id: 'ctxA' }
+                        const ctxB = { id: 'ctxB' }
+                        const outsideAfterNonApiThrow = await runIsolatedEndpointCase(
+                            bindDb,
+                            bindBeforeFn,
+                            bindDbAfter,
+                            consentList,
+                            { context: ctxA, path: '/sign-up/email' },
+                            null,
+                        )
+                        const differentCtxSameEmail = await runIsolatedEndpointCase(
+                            bindDb,
+                            bindBeforeFn,
+                            bindDbAfter,
+                            consentList,
+                            { context: ctxA, path: '/sign-up/email' },
+                            { context: ctxB, path: '/sign-up/email' },
+                        )
+                        const sameCtxDifferentPath = await runIsolatedEndpointCase(
+                            bindDb,
+                            bindBeforeFn,
+                            bindDbAfter,
+                            consentList,
+                            { context: ctxA, path: '/sign-up/email' },
+                            { context: ctxA, path: '/other-route' },
+                        )
+                        const sameCtxTrailingSlashPath = await runIsolatedEndpointCase(
+                            bindDb,
+                            bindBeforeFn,
+                            bindDbAfter,
+                            consentList,
+                            { context: ctxA, path: '/sign-up/email' },
+                            { context: ctxA, path: '/sign-up/email/' },
+                        )
+                        const sameCtxUndefinedPath = await runIsolatedEndpointCase(
+                            bindDb,
+                            bindBeforeFn,
+                            bindDbAfter,
+                            consentList,
+                            { context: ctxA, path: undefined },
+                            { context: ctxA, path: undefined },
+                        )
+
+                        // Real betterAuth: non-APIError inside password.hash skips hooks.after in dispatch.mjs;
+                        // subsequent internalAdapter.createUser in the same ALS scope must not inherit state.
+                        let shouldCrash = true
+                        const nonApiCondTables: Record<string, unknown[]> = {
+                            user: [],
+                            session: [],
+                            account: [],
+                            verification: [],
+                            consent: [],
+                        }
+                        const nonApiCondAuth = betterAuth({
+                            database: memoryAdapter(nonApiCondTables),
+                            baseURL: 'http://localhost:3000',
+                            secret: 'oracle-non-api-als-cond-32-chars!!',
+                            logger: { disabled: true },
+                            advanced: { disableOriginCheck: false, disableCSRFCheck: false },
+                            emailAndPassword: {
+                                enabled: true,
+                                password: {
+                                    hash: async (p) => {
+                                        if (shouldCrash) throw new Error('simulated password hasher crash')
+                                        return `plain:${p}`
+                                    },
+                                    verify: async ({ hash, password }) => hash === `plain:${password}`,
+                                },
+                            },
+                            plugins: [
+                                mods.pluginMod.consent({
+                                    documents: { terms: { version: '1.0', required: true } },
+                                    signup: { mode: 'require' },
+                                }),
+                            ],
+                        })
+                        const nonApiCondCtx = await nonApiCondAuth.$context
+                        await runWithRequestState(new WeakMap(), async () => {
+                            await settled(() =>
+                                nonApiCondAuth.api.signUpEmail({
+                                    body: {
+                                        name: 'Crash',
+                                        email: 'nonapi-victim@example.com',
+                                        password: 'password1234',
+                                        consent: [{ document: 'terms', version: '1.0' }],
+                                    } as unknown as NonNullable<
+                                        Parameters<typeof nonApiCondAuth.api.signUpEmail>[0]
+                                    >['body'],
+                                }),
+                            )
+                            shouldCrash = false
+                            await nonApiCondCtx.internalAdapter.createUser(
+                                { email: 'nonapi-victim@example.com', name: 'Victim After Non-API Error' },
+                                { method: 'test' },
+                            )
+                        })
+
+                        return {
+                            outsideAfterNonApiThrow,
+                            differentCtxSameEmail,
+                            sameCtxDifferentPath,
+                            sameCtxTrailingSlashPath,
+                            sameCtxUndefinedPath,
+                            realAuthNonApiErrorThenInternalCreate: nonApiCondTables.consent!.length,
+                        }
+                    })(),
+                    serialStatusCheck: {
+                        serialTrue: await runSerialSignupStatusCase(mods, {
+                            advanced: { database: { generateId: 'serial' } },
+                        }),
+                        serialUuid: await runSerialSignupStatusCase(mods, {
+                            advanced: { database: { generateId: 'uuid' } },
+                        }),
+                        noGenerateId: await runSerialSignupStatusCase(mods, { advanced: { database: {} } }),
+                        noDatabase: await runSerialSignupStatusCase(mods, { advanced: {} }),
+                        noAdvanced: await runSerialSignupStatusCase(mods, {}),
+                        noOptions: await runSerialSignupStatusCase(mods, undefined),
+                    },
                 }
             }
 

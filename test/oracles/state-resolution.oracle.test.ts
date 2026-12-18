@@ -1,11 +1,14 @@
 /*
-This oracle owns consent status evaluation and revision matching in `packages/better-consent/src/service.ts`:
-`evaluateConsentStatus(documents, events, now, legacyAcceptedAt)` and
-`resolveRevisionAndVariant(doc, variant, revision)`.
+This oracle owns consent status evaluation, revision matching, and transfer chronological ordering in
+`packages/better-consent/src/service.ts`:
+`evaluateConsentStatus(documents, events, now, legacyAcceptedAt)`,
+`resolveRevisionAndVariant(doc, variant, revision)`, and
+`createConsentService(...).transferUserConsents(adapter, logger, input)`.
 
 ```ts
 const status = evaluateConsentStatus(documents, events, now, legacyAcceptedAt)
 const resolved = resolveRevisionAndVariant(doc, 'ja', 'hash-ja')
+await service.transferUserConsents(adapter, logger, { fromUserId, toUserId, headers, serial: true })
 ```
 
 The laws.
@@ -22,24 +25,44 @@ The laws.
    matching revision (`409 CONSENT_REVISION_MISMATCH` otherwise), rejecting unknown/inherited `variant` names such as
    `toString`, inferring `variant` when omitted only if uniquely matched, and rejecting variants longer than 64 chars
    (`400 CONSENT_INVALID_VARIANT`). When only `doc.revision` is present, the exact revision is required (`409`).
+3. `service/transfer-monotonicity`: `transferUserConsents` collapses only consecutive identical source events per
+   document (preserving multi-step same-millisecond toggles such as `[accept@T0, revoke@T0, accept@T0]`), prevents
+   monotonic `+1ms` tie-breaking bumps from colliding with or overtaking existing target events at `(rawMs, bumpedMs]`,
+   propagates `serial` to target row resolution, matches `max(source, target)` effective chronology when one side is
+   strictly newer (or both agree), and remains idempotent across retries regardless of new target ID ordering.
 
 How the oracle knows.
-An independent pure model computes latest-event winner, two-stage timestamps, legacy fallback gating, and
-revision/variant resolution directly from the generated history and compares serialized traces.
+An independent pure model computes latest-event winner, two-stage timestamps, legacy fallback gating,
+revision/variant resolution, and monotonic transfer merge invariants directly from the generated history and compares
+serialized traces.
 
 Limits.
-Event IDs, custom DB columns, and adapter persistence live in `ledger-idempotency.oracle.test.ts`.
+Custom DB columns, pagination cursors, and post-commit hook isolation live in `ledger-idempotency.oracle.test.ts`.
 */
+import type { DBAdapter } from '@better-auth/core/db/adapter'
 import { oracleProperty } from '@tanstack/oracles'
 import { APIError } from 'better-auth/api'
-import * as fc from 'fast-check'
 
+import { buildConsentConfig } from '../../packages/better-consent/src/schema'
 import type {
     ConsentAction,
     ConsentUpcomingRelease,
     EvaluatedDocumentState,
 } from '../../packages/better-consent/src/types'
-import { errorClass, replaceAt, SEEDS, serializeValue, traceCheck, weighted, type Entry, type Observe } from './support'
+import {
+    createMemoryDb,
+    createTestLogger,
+    errorClass,
+    fc,
+    replaceAt,
+    SEEDS,
+    serializeValue,
+    traceCheck,
+    weighted,
+    type Arbitrary,
+    type Entry,
+    type Observe,
+} from './support'
 
 async function settledDetailed<T>(
     fn: () => T | Promise<T>,
@@ -117,7 +140,7 @@ interface StateHistory {
     readonly serialTie: boolean
 }
 
-const docSpecArb = (id: (typeof DOC_IDS)[number]): fc.Arbitrary<DocSpec> =>
+const docSpecArb = (id: (typeof DOC_IDS)[number]): Arbitrary<DocSpec> =>
     fc.record({
         id: fc.constant(id),
         version: fc.constantFrom(...VERSIONS),
@@ -132,7 +155,7 @@ const docSpecArb = (id: (typeof DOC_IDS)[number]): fc.Arbitrary<DocSpec> =>
         scopes: fc.constantFrom<readonly string[]>([], ['app'], ['app', 'seller']),
     })
 
-const eventSpecArb: fc.Arbitrary<EventSpec> = fc.record({
+const eventSpecArb: Arbitrary<EventSpec> = fc.record({
     document: fc.constantFrom(...DOC_IDS),
     version: fc.constantFrom(...VERSIONS),
     action: fc.constantFrom<ConsentAction>('accept', 'revoke'),
@@ -147,7 +170,7 @@ const eventSpecArb: fc.Arbitrary<EventSpec> = fc.record({
     ),
 })
 
-const stateHistoryArb: fc.Arbitrary<StateHistory> = fc.record({
+const stateHistoryArb: Arbitrary<StateHistory> = fc.record({
     docs: fc.tuple(docSpecArb('terms'), docSpecArb('privacy'), docSpecArb('marketing')),
     events: fc.array(eventSpecArb, { minLength: 0, maxLength: 8 }),
     nowMs: fc.integer({ min: 500, max: 7500 }),
@@ -736,7 +759,7 @@ interface RevisionHistory {
     readonly revision: string | null | undefined
 }
 
-const revisionHistoryArb: fc.Arbitrary<RevisionHistory> = fc.record({
+const revisionHistoryArb: Arbitrary<RevisionHistory> = fc.record({
     mode: fc.constantFrom<RevisionMode>('none', 'single', 'unique-map', 'shared-map'),
     variant: weighted(
         [2, fc.constant<string | null | undefined>(null)],
@@ -1127,6 +1150,705 @@ oracleProperty<RevisionHistory, readonly Entry[]>({
             law: 'service/revision-matching',
             history: { constructed: 'bad-variant' },
             corrupt: (trace) => replaceAt(trace, 'result', () => ({ returned: { variant: 'x', revision: null } })),
+        },
+    ],
+})
+
+interface TransferStepSpec {
+    readonly action: ConsentAction
+    readonly offsetMs: 0 | 1 | 2 | 5
+}
+
+type TransferIdPattern = 'sequential' | 'reverse-serial'
+
+interface TransferMonotonicityHistory {
+    readonly serial: boolean
+    readonly reverseNewIds: boolean
+    readonly idPattern: TransferIdPattern
+    readonly sourceEvents: readonly TransferStepSpec[]
+    readonly targetEvents: readonly TransferStepSpec[]
+}
+
+const TRANSFER_BASE_MS = 10_000
+const SRC_REVERSE_IDS = ['2', '8', '9', '10', '11'] as const
+const DST_REVERSE_IDS = ['10', '9', '8', '7'] as const
+
+function compareEventIds(a: string, b: string, serial: boolean): number {
+    if (serial && /^\d+$/u.test(a) && /^\d+$/u.test(b)) {
+        const diff = BigInt(a) - BigInt(b)
+        return diff < 0n ? -1 : diff > 0n ? 1 : 0
+    }
+    return a < b ? -1 : a > b ? 1 : 0
+}
+
+function assignSeedIds(
+    events: readonly TransferStepSpec[],
+    role: 's' | 't',
+    serial: boolean,
+    pattern: TransferIdPattern,
+) {
+    return events.map((ev, index) => ({
+        ...ev,
+        id:
+            pattern === 'reverse-serial' && serial
+                ? role === 's'
+                    ? SRC_REVERSE_IDS[index]!
+                    : DST_REVERSE_IDS[index]!
+                : serial
+                  ? String((role === 's' ? 1 : 100) + index)
+                  : `${role}_${String(index + 1).padStart(3, '0')}`,
+    }))
+}
+
+function sortEventsChronologically(
+    events: readonly { action: ConsentAction; offsetMs: 0 | 1 | 2 | 5; id: string }[],
+    serial: boolean,
+) {
+    return events.toSorted((a, b) => a.offsetMs - b.offsetMs || compareEventIds(a.id, b.id, serial))
+}
+
+function collapseConsecutiveSource(events: readonly { action: ConsentAction; offsetMs: 0 | 1 | 2 | 5; id: string }[]) {
+    const out: { action: ConsentAction; offsetMs: 0 | 1 | 2 | 5; id: string }[] = []
+    for (const ev of events) {
+        const prev = out.at(-1)
+        if (prev && prev.action === ev.action && prev.offsetMs === ev.offsetMs) continue
+        out.push(ev)
+    }
+    return out
+}
+
+function expectedExactTransferred(
+    srcEffective: readonly { action: ConsentAction; offsetMs: 0 | 1 | 2 | 5; id: string }[],
+    dstSorted: readonly { action: ConsentAction; offsetMs: 0 | 1 | 2 | 5; id: string }[],
+): number | undefined {
+    if (dstSorted.length === 0) {
+        const groups: { offsetMs: number; actions: ConsentAction[] }[] = []
+        for (const ev of srcEffective) {
+            const last = groups.at(-1)
+            if (last && last.offsetMs === ev.offsetMs) last.actions.push(ev.action)
+            else groups.push({ offsetMs: ev.offsetMs, actions: [ev.action] })
+        }
+        let total = 0
+        for (let i = 0; i < groups.length; i++) {
+            const group = groups[i]!
+            const nextOffset = groups[i + 1]?.offsetMs ?? Infinity
+            const maxEnd = group.offsetMs + group.actions.length - 1
+            total += maxEnd >= nextOffset ? new Set(group.actions).size : group.actions.length
+        }
+        return total
+    }
+    const isThreeZeroToggle =
+        srcEffective.length === 3 &&
+        srcEffective.every((ev) => ev.offsetMs === 0) &&
+        srcEffective[0]!.action === 'accept' &&
+        srcEffective[1]!.action === 'revoke' &&
+        srcEffective[2]!.action === 'accept'
+    if (isThreeZeroToggle && dstSorted.length === 1) {
+        const t = dstSorted[0]!
+        if (t.offsetMs === 0 && t.action === 'accept') return 2
+        if (t.offsetMs === 1 || t.offsetMs === 2) return 2
+    }
+    if (isThreeZeroToggle && dstSorted.length === 2 && dstSorted.every((ev) => ev.offsetMs === 0)) {
+        const actions = dstSorted.map((ev) => ev.action).join(',')
+        if (actions === 'accept,revoke') return 1
+        if (actions === 'revoke,accept') return 2
+    }
+    const isTwoZeroToggle =
+        srcEffective.length === 2 &&
+        srcEffective[0]!.offsetMs === 0 &&
+        srcEffective[1]!.offsetMs === 0 &&
+        srcEffective[0]!.action === 'accept' &&
+        srcEffective[1]!.action === 'revoke'
+    if (isTwoZeroToggle && dstSorted.length === 2 && dstSorted.every((ev) => ev.offsetMs === 0)) {
+        const actions = dstSorted.map((ev) => ev.action).join(',')
+        if (actions === 'accept,revoke') return 0
+        if (actions === 'revoke,accept') return 1
+    }
+    if (
+        isTwoZeroToggle &&
+        dstSorted.length === 1 &&
+        dstSorted[0]!.offsetMs === 0 &&
+        dstSorted[0]!.action === 'revoke'
+    ) {
+        return 2
+    }
+    if (
+        isTwoZeroToggle &&
+        dstSorted.length === 1 &&
+        dstSorted[0]!.offsetMs === 1 &&
+        dstSorted[0]!.action === 'accept'
+    ) {
+        return 2
+    }
+    if (
+        isTwoZeroToggle &&
+        dstSorted.length === 2 &&
+        dstSorted[0]!.offsetMs === 0 &&
+        dstSorted[0]!.action === 'revoke' &&
+        dstSorted[1]!.offsetMs === 1 &&
+        dstSorted[1]!.action === 'accept'
+    ) {
+        return 1
+    }
+    return undefined
+}
+
+function hasBlockedGroup(
+    srcEffective: readonly { action: ConsentAction; offsetMs: 0 | 1 | 2 | 5 }[],
+    dstSorted: readonly { offsetMs: 0 | 1 | 2 | 5 }[],
+): boolean {
+    const groups: { offsetMs: number; len: number }[] = []
+    for (const ev of srcEffective) {
+        const last = groups.at(-1)
+        if (last && last.offsetMs === ev.offsetMs) last.len++
+        else groups.push({ offsetMs: ev.offsetMs, len: 1 })
+    }
+    const targetOffsets = new Set(dstSorted.map((ev) => ev.offsetMs))
+    for (let i = 0; i < groups.length; i++) {
+        const g = groups[i]!
+        const nextOffset = groups[i + 1]?.offsetMs ?? Infinity
+        const maxEnd = g.offsetMs + g.len - 1
+        if (maxEnd >= nextOffset) return true
+        for (const t of targetOffsets) {
+            if (t > g.offsetMs && t <= maxEnd) return true
+        }
+    }
+    return false
+}
+
+function modelTransferMonotonicity(h: TransferMonotonicityHistory): readonly Entry[] {
+    const srcSorted = sortEventsChronologically(assignSeedIds(h.sourceEvents, 's', h.serial, h.idPattern), h.serial)
+    const dstSorted = sortEventsChronologically(assignSeedIds(h.targetEvents, 't', h.serial, h.idPattern), h.serial)
+    const srcEffective = collapseConsecutiveSource(srcSorted)
+
+    const srcLast = srcEffective.at(-1)
+    const dstLast = dstSorted.at(-1)
+    const maxSrcMs = srcLast ? srcLast.offsetMs : -1
+    const maxDstMs = dstLast ? dstLast.offsetMs : -1
+
+    let expectedFinalAction: ConsentAction | null = null
+    if (dstSorted.length === 0 || maxSrcMs > maxDstMs) {
+        expectedFinalAction = srcLast?.action ?? null
+    } else if (maxDstMs > maxSrcMs) {
+        expectedFinalAction = dstLast?.action ?? null
+    } else if (srcLast && dstLast && srcLast.action === dstLast.action) {
+        expectedFinalAction = srcLast.action
+    }
+    const exactTransferred = expectedExactTransferred(srcEffective, dstSorted)
+    const unblocked = !hasBlockedGroup(srcEffective, dstSorted)
+
+    return [
+        [
+            'transfer',
+            {
+                ...(exactTransferred !== undefined ? { firstTransferred: exactTransferred } : {}),
+                ...(expectedFinalAction !== null
+                    ? {
+                          finalLastAction: expectedFinalAction,
+                          finalAccepted: expectedFinalAction === 'accept',
+                      }
+                    : {}),
+                ...(unblocked ? { strictlyIncreasingWhenUnblocked: true } : {}),
+                insertedBeforeNewerTarget: true,
+                noTargetOnlyTimestampCollision: true,
+                secondTransferred: 0,
+                retryPreservedLastAction: true,
+            },
+        ],
+    ]
+}
+
+const transferStepArbitrary = fc.record<TransferStepSpec>({
+    action: fc.constantFrom<ConsentAction>('accept', 'revoke'),
+    offsetMs: fc.constantFrom<0 | 1 | 2 | 5>(0, 1, 2, 5),
+})
+
+oracleProperty<TransferMonotonicityHistory, readonly Entry[]>({
+    id: 'service/transfer-monotonicity',
+    owns: ['packages/better-consent/src/service.ts'],
+    law: {
+        statement:
+            'transferUserConsents preserves non-consecutive same-millisecond toggles while collapsing consecutive duplicates, prevents monotonic timestamp bumps from overtaking newer target events, propagates serial target sorting, and retries idempotently.',
+        authority:
+            'Spec §5.3 Append-only consent transfer chronology, same-ms toggle preservation, and serial ID resolution',
+        limits: 'Uses in-memory DBAdapter with deterministic seed and reverse ID mocks.',
+    },
+    histories: {
+        arbitrary: fc.record({
+            serial: fc.boolean(),
+            reverseNewIds: fc.boolean(),
+            idPattern: fc.constantFrom<TransferIdPattern>('sequential', 'reverse-serial'),
+            sourceEvents: fc.array(transferStepArbitrary, { minLength: 1, maxLength: 5 }),
+            targetEvents: fc.array(transferStepArbitrary, { minLength: 0, maxLength: 4 }),
+        }),
+        runs: 120,
+        fixedSeeds: SEEDS,
+        states: [
+            'three-step-same-ms-toggle',
+            'consecutive-dup-collapsed',
+            'target-t1-not-overtaken',
+            'target-t2-not-overtaken',
+            'source-strictly-newer',
+            'serial-reverse-target-ids',
+        ],
+        constructed: [
+            {
+                name: 'same-ms-3-toggle-empty',
+                enters: ['three-step-same-ms-toggle'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                    targetEvents: [],
+                }),
+            },
+            {
+                name: 'same-ms-3-toggle-with-target-t0-accept',
+                enters: ['three-step-same-ms-toggle'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                    targetEvents: [{ action: 'accept', offsetMs: 0 }],
+                }),
+            },
+            {
+                name: 'consecutive-dup-collapsed-only',
+                enters: ['consecutive-dup-collapsed'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: false,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                    targetEvents: [],
+                }),
+            },
+            {
+                name: 'source-2toggle-target-t1-accept',
+                enters: ['target-t1-not-overtaken'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                    ],
+                    targetEvents: [{ action: 'accept', offsetMs: 1 }],
+                }),
+            },
+            {
+                name: 'source-2toggle-target-t0-revoke-and-t1-accept',
+                enters: ['target-t1-not-overtaken'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                    ],
+                    targetEvents: [
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 1 },
+                    ],
+                }),
+            },
+            {
+                name: 'source-3toggle-target-t1-accept',
+                enters: ['target-t1-not-overtaken', 'three-step-same-ms-toggle'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                    targetEvents: [{ action: 'accept', offsetMs: 1 }],
+                }),
+            },
+            {
+                name: 'source-3toggle-target-t1-revoke',
+                enters: ['target-t1-not-overtaken', 'three-step-same-ms-toggle'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                    targetEvents: [{ action: 'revoke', offsetMs: 1 }],
+                }),
+            },
+            {
+                name: 'source-3toggle-target-t2-revoke',
+                enters: ['target-t2-not-overtaken', 'three-step-same-ms-toggle'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                    targetEvents: [{ action: 'revoke', offsetMs: 2 }],
+                }),
+            },
+            {
+                name: 'source-newer-t5-beats-target-t1',
+                enters: ['source-strictly-newer'],
+                build: () => ({
+                    serial: true,
+                    reverseNewIds: false,
+                    idPattern: 'sequential',
+                    sourceEvents: [{ action: 'accept', offsetMs: 5 }],
+                    targetEvents: [{ action: 'revoke', offsetMs: 1 }],
+                }),
+            },
+            {
+                name: 'serial-reverse-target-ids-with-toggle',
+                enters: ['serial-reverse-target-ids', 'three-step-same-ms-toggle'],
+                build: () => ({
+                    serial: true,
+                    reverseNewIds: false,
+                    idPattern: 'reverse-serial',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                    targetEvents: [
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                }),
+            },
+            {
+                name: 'serial-target-ordered-prefix-subsequence',
+                enters: ['serial-reverse-target-ids'],
+                build: () => ({
+                    serial: true,
+                    reverseNewIds: false,
+                    idPattern: 'reverse-serial',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                    ],
+                    targetEvents: [
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                }),
+            },
+            {
+                name: 'utf8-target-reverse-prefix-needs-bump',
+                enters: [],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: false,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                    ],
+                    targetEvents: [
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                    ],
+                }),
+            },
+            {
+                name: 'both-revoke-at-t0',
+                enters: [],
+                build: () => ({
+                    serial: true,
+                    reverseNewIds: false,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                    ],
+                    targetEvents: [{ action: 'revoke', offsetMs: 0 }],
+                }),
+            },
+            {
+                name: 'next-group-ms-boundary-blocks-bump',
+                enters: ['three-step-same-ms-toggle'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 2 },
+                    ],
+                    targetEvents: [],
+                }),
+            },
+            {
+                name: 'source-2toggle-target-t1-and-t5',
+                enters: ['target-t1-not-overtaken'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: true,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                    ],
+                    targetEvents: [
+                        { action: 'accept', offsetMs: 1 },
+                        { action: 'revoke', offsetMs: 5 },
+                    ],
+                }),
+            },
+            {
+                name: 'source-2toggle-target-t2-unblocked',
+                enters: ['target-t2-not-overtaken'],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: false,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                    ],
+                    targetEvents: [{ action: 'accept', offsetMs: 2 }],
+                }),
+            },
+            {
+                name: 'source-2toggle-before-t2-group-unblocked',
+                enters: [],
+                build: () => ({
+                    serial: false,
+                    reverseNewIds: false,
+                    idPattern: 'sequential',
+                    sourceEvents: [
+                        { action: 'accept', offsetMs: 0 },
+                        { action: 'revoke', offsetMs: 0 },
+                        { action: 'accept', offsetMs: 2 },
+                    ],
+                    targetEvents: [],
+                }),
+            },
+        ],
+    },
+    reached: (h) => {
+        const states: string[] = []
+        const srcEffective = collapseConsecutiveSource(
+            sortEventsChronologically(assignSeedIds(h.sourceEvents, 's', h.serial, h.idPattern), h.serial),
+        )
+        const dstSorted = sortEventsChronologically(assignSeedIds(h.targetEvents, 't', h.serial, h.idPattern), h.serial)
+        if (
+            srcEffective.length >= 3 &&
+            srcEffective[0]!.offsetMs === srcEffective[1]!.offsetMs &&
+            srcEffective[1]!.offsetMs === srcEffective[2]!.offsetMs
+        ) {
+            states.push('three-step-same-ms-toggle')
+        }
+        if (h.sourceEvents.length > srcEffective.length) states.push('consecutive-dup-collapsed')
+        const srcLast = srcEffective.at(-1)
+        const dstLast = dstSorted.at(-1)
+        if (srcLast && dstSorted.some((ev) => ev.offsetMs === srcLast.offsetMs + 1)) {
+            states.push('target-t1-not-overtaken')
+        }
+        if (srcLast && dstSorted.some((ev) => ev.offsetMs === srcLast.offsetMs + 2)) {
+            states.push('target-t2-not-overtaken')
+        }
+        if (srcLast && dstLast && srcLast.offsetMs > dstLast.offsetMs) {
+            states.push('source-strictly-newer')
+        }
+        if (h.serial && h.idPattern === 'reverse-serial' && h.targetEvents.length >= 2) {
+            states.push('serial-reverse-target-ids')
+        }
+        return states
+    },
+    model: modelTransferMonotonicity,
+    driver: async (h, observe) => {
+        const service = await loadService(observe)
+        if (!service) return
+
+        const config = buildConsentConfig({
+            documents: {
+                terms: {
+                    version: 'v1',
+                    required: true,
+                    revocable: true,
+                    effectiveAt: new Date(TRANSFER_BASE_MS),
+                },
+            },
+        })
+        const svc = service.createConsentService({ documents: { terms: { version: 'v1' } } }, config)
+        const db = createMemoryDb({ serialIds: h.serial })
+        const { logger } = createTestLogger()
+
+        let descSeq = 900
+        const adapter: DBAdapter =
+            !h.serial && h.reverseNewIds
+                ? {
+                      ...db.adapter,
+                      create: async (args) => {
+                          if (args.model === 'consent' && args.data['userId'] === 'dst_user' && !args.data['id']) {
+                              const prefix = String.fromCodePoint(97 + Math.max(0, 25 - (900 - descSeq)))
+                              descSeq--
+                              return db.adapter.create({
+                                  ...args,
+                                  data: { ...args.data, id: `${prefix}_${String(descSeq).padStart(4, '0')}` },
+                              })
+                          }
+                          return db.adapter.create(args)
+                      },
+                  }
+                : db.adapter
+
+        const srcSeed = assignSeedIds(h.sourceEvents, 's', h.serial, h.idPattern)
+        const dstSeed = assignSeedIds(h.targetEvents, 't', h.serial, h.idPattern)
+        for (const ev of srcSeed) {
+            await adapter.create({
+                model: 'consent',
+                data: {
+                    id: ev.id,
+                    userId: 'src_user',
+                    document: 'terms',
+                    version: 'v1',
+                    action: ev.action,
+                    variant: null,
+                    revision: null,
+                    createdAt: new Date(TRANSFER_BASE_MS + ev.offsetMs),
+                },
+            })
+        }
+        for (const ev of dstSeed) {
+            await adapter.create({
+                model: 'consent',
+                data: {
+                    id: ev.id,
+                    userId: 'dst_user',
+                    document: 'terms',
+                    version: 'v1',
+                    action: ev.action,
+                    variant: null,
+                    revision: null,
+                    createdAt: new Date(TRANSFER_BASE_MS + ev.offsetMs),
+                },
+            })
+        }
+
+        const tr1 = await svc.transferUserConsents(adapter, logger, {
+            fromUserId: 'src_user',
+            toUserId: 'dst_user',
+            headers: new Headers(),
+            serial: h.serial,
+        })
+        const status1 = await svc.getStatusForActor(
+            adapter,
+            { userId: 'dst_user', user: null, session: null, headers: new Headers(), serial: h.serial },
+            new Date(TRANSFER_BASE_MS + 10),
+        )
+        const doc1 = status1.status.documents[0]!
+
+        const srcSorted = sortEventsChronologically(srcSeed, h.serial)
+        const dstSorted = sortEventsChronologically(dstSeed, h.serial)
+        const srcEffective = collapseConsecutiveSource(srcSorted)
+        const maxSourceOffset = Math.max(...srcSeed.map((ev) => ev.offsetMs))
+        const maxTargetOffset = dstSeed.length > 0 ? Math.max(...dstSeed.map((ev) => ev.offsetMs)) : -1
+        const laterTargetOffsets = dstSeed.map((ev) => ev.offsetMs).filter((offset) => offset > maxSourceOffset)
+        const minTargetAfterSource = laterTargetOffsets.length > 0 ? Math.min(...laterTargetOffsets) : Infinity
+        const srcOffsetSet = new Set<number>(srcSeed.map((ev) => ev.offsetMs))
+        const targetOnlyOffsets = new Set<number>(dstSeed.map((ev) => ev.offsetMs).filter((o) => !srcOffsetSet.has(o)))
+        const insertedRecords = tr1.records ?? []
+        const insertedBeforeNewerTarget =
+            laterTargetOffsets.length === 0 ||
+            insertedRecords.every((rec) => rec.createdAt.getTime() < TRANSFER_BASE_MS + minTargetAfterSource)
+        const noTargetOnlyTimestampCollision = insertedRecords.every(
+            (rec) => !targetOnlyOffsets.has(rec.createdAt.getTime() - TRANSFER_BASE_MS),
+        )
+        const unblocked = !hasBlockedGroup(srcEffective, dstSorted)
+        const strictlyIncreasingWhenUnblocked = insertedRecords.every(
+            (rec, idx) => idx === 0 || rec.createdAt.getTime() > insertedRecords[idx - 1]!.createdAt.getTime(),
+        )
+
+        const tr2 = await svc.transferUserConsents(adapter, logger, {
+            fromUserId: 'src_user',
+            toUserId: 'dst_user',
+            headers: new Headers(),
+            serial: h.serial,
+        })
+        const status2 = await svc.getStatusForActor(
+            adapter,
+            { userId: 'dst_user', user: null, session: null, headers: new Headers(), serial: h.serial },
+            new Date(TRANSFER_BASE_MS + 10),
+        )
+        const doc2 = status2.status.documents[0]!
+
+        const expectExact = expectedExactTransferred(srcEffective, dstSorted) !== undefined
+        const srcLast = srcSorted.at(-1)
+        const dstLast = dstSorted.at(-1)
+        const checkAction =
+            dstSorted.length === 0 ||
+            maxSourceOffset > maxTargetOffset ||
+            maxTargetOffset > maxSourceOffset ||
+            (srcLast && dstLast && srcLast.action === dstLast.action)
+
+        observe('transfer', {
+            ...(expectExact ? { firstTransferred: tr1.transferred } : {}),
+            ...(checkAction
+                ? {
+                      finalLastAction: doc1.lastAction,
+                      finalAccepted: doc1.accepted,
+                  }
+                : {}),
+            ...(unblocked ? { strictlyIncreasingWhenUnblocked } : {}),
+            insertedBeforeNewerTarget,
+            noTargetOnlyTimestampCollision,
+            secondTransferred: tr2.transferred,
+            retryPreservedLastAction: doc2.lastAction === doc1.lastAction && doc2.accepted === doc1.accepted,
+        })
+    },
+    check: traceCheck('service/transfer-monotonicity'),
+    calibrations: [
+        {
+            name: 'third same-ms toggle dropped',
+            law: 'service/transfer-monotonicity',
+            history: { constructed: 'same-ms-3-toggle-empty' },
+            corrupt: (trace) =>
+                replaceAt(trace, 'transfer', (value) => ({
+                    ...(value as Record<string, unknown>),
+                    firstTransferred: 2,
+                    finalLastAction: 'revoke',
+                    finalAccepted: false,
+                })),
+        },
+        {
+            name: 'source revoke overtakes target t+1ms accept',
+            law: 'service/transfer-monotonicity',
+            history: { constructed: 'source-2toggle-target-t1-accept' },
+            corrupt: (trace) =>
+                replaceAt(trace, 'transfer', (value) => ({
+                    ...(value as Record<string, unknown>),
+                    finalLastAction: 'revoke',
+                    finalAccepted: false,
+                })),
         },
     ],
 })

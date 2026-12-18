@@ -33,10 +33,20 @@ Limits.
 Real Better Auth request dispatch is also covered in `test/integration/enforce.test.ts`.
 */
 import { oracleProperty } from '@tanstack/oracles'
-import * as fc from 'fast-check'
 
 import type { ConsentEnforceOptions, ConsentSession } from '../../packages/better-consent/src/types'
-import { createMemoryDb, outcome, replaceAt, SEEDS, settled, traceCheck, type Entry, type Observe } from './support'
+import {
+    createMemoryDb,
+    fc,
+    outcome,
+    replaceAt,
+    SEEDS,
+    settled,
+    traceCheck,
+    type Arbitrary,
+    type Entry,
+    type Observe,
+} from './support'
 
 type EnforceModule = typeof import('../../packages/better-consent/src/enforce')
 async function loadEnforce(observe: Observe): Promise<EnforceModule | undefined> {
@@ -131,7 +141,7 @@ const RAW_PATHS: readonly (string | undefined)[] = [
     '/sign-in/a%00b',
 ]
 
-const patternSpecArb: fc.Arbitrary<PatternSpec> = fc.oneof(
+const patternSpecArb: Arbitrary<PatternSpec> = fc.oneof(
     fc.record({
         kind: fc.constant<'exact'>('exact'),
         value: fc.constantFrom('/update-user', '/billing/checkout', '/admin', '//bad-exact'),
@@ -151,7 +161,7 @@ const patternSpecArb: fc.Arbitrary<PatternSpec> = fc.oneof(
     }),
 )
 
-const enforcePathHistoryArb: fc.Arbitrary<EnforcePathHistory> = fc.record({
+const enforcePathHistoryArb: Arbitrary<EnforcePathHistory> = fc.record({
     rawPath: fc.constantFrom(...RAW_PATHS),
     enforceMode: fc.constantFrom<EnforceMode>('undefined', 'disabled', 'enabled'),
     hasExclude: fc.boolean(),
@@ -607,6 +617,8 @@ interface RequestScenario {
     readonly reqKind: 'omitted' | 'empty-url' | 'url'
     readonly reqUrl?: string | undefined
     readonly baseUrl?: string | undefined
+    readonly basePath?: string | undefined
+    readonly contextShape?: 'default' | 'empty' | 'empty-options'
     readonly includePaths?: readonly string[] | undefined
     readonly excludePaths?: readonly string[] | undefined
 }
@@ -730,6 +742,64 @@ const REQUEST_SCENARIOS: readonly RequestScenario[] = [
         reqUrl: 'http://localhost:3000/api/auth/workspace/a%2F..%2F..%2Fget-session',
         includePaths: ['/other'],
     },
+    {
+        name: 'custom-basepath-no-baseurl-enforced',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/custom/auth/workspace/secret',
+        basePath: '/custom/auth',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'custom-basepath-no-baseurl-root',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/custom/auth',
+        basePath: '/custom/auth',
+        includePaths: ['/'],
+    },
+    {
+        name: 'custom-basepath-empty-string-fallback',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/secret',
+        basePath: '',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'custom-basepath-malformed-baseurl',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/custom/auth/workspace/secret',
+        baseUrl: 'http://[bad',
+        basePath: '/custom/auth',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'custom-basepath-baseurl-overrides',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/v2/workspace/secret',
+        baseUrl: 'http://localhost:3000/api/v2',
+        basePath: '/custom/auth',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'context-empty-without-options',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/update-user',
+        contextShape: 'empty',
+        includePaths: ['/update-user'],
+    },
+    {
+        name: 'context-empty-options-without-basepath',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/update-user',
+        contextShape: 'empty-options',
+        includePaths: ['/update-user'],
+    },
 ]
 
 interface PluginAndHookHistory {
@@ -748,7 +818,7 @@ const pluginOrderArb = fc.shuffledSubarray(['consent', 'bearer', 'admin', 'unnam
     maxLength: 4,
 })
 
-const pluginAndHookHistoryArb: fc.Arbitrary<PluginAndHookHistory> = fc.record({
+const pluginAndHookHistoryArb: Arbitrary<PluginAndHookHistory> = fc.record({
     pluginsUndefined: fc.boolean(),
     pluginOrder: pluginOrderArb,
     enforceMode: fc.constantFrom<EnforceMode>('undefined', 'disabled', 'enabled'),
@@ -774,7 +844,7 @@ function modelExtractRawUrlPathname(url: string): string {
 function modelExtractReqAuthPath(scenario: RequestScenario): string | null {
     if (scenario.reqKind !== 'url' || !scenario.reqUrl) return null
     const rawPathname = modelExtractRawUrlPathname(scenario.reqUrl)
-    let basePath = '/api/auth'
+    let basePath = scenario.basePath || '/api/auth'
     if (scenario.baseUrl) {
         try {
             basePath = new URL(scenario.baseUrl, 'http://consent.invalid').pathname
@@ -1116,13 +1186,24 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                 : h.scenario.reqKind === 'empty-url'
                   ? { url: h.scenario.reqUrl }
                   : { url: h.scenario.reqUrl }
+        const matcherContext =
+            h.scenario.contextShape === 'empty'
+                ? {}
+                : h.scenario.contextShape === 'empty-options'
+                  ? { options: {} }
+                  : h.scenario.baseUrl !== undefined || h.scenario.basePath !== undefined
+                    ? {
+                          ...(h.scenario.baseUrl !== undefined ? { baseURL: h.scenario.baseUrl } : {}),
+                          ...(h.scenario.basePath !== undefined ? { options: { basePath: h.scenario.basePath } } : {}),
+                      }
+                    : undefined
         observe(
             'matched',
             outcome(() =>
                 createdHook.matcher({
                     path: h.scenario.ctxPath,
                     ...(requestObj !== undefined ? { request: requestObj } : {}),
-                    context: h.scenario.baseUrl !== undefined ? { baseURL: h.scenario.baseUrl } : undefined,
+                    context: matcherContext,
                 } as Parameters<typeof createdHook.matcher>[0]),
             ),
         )

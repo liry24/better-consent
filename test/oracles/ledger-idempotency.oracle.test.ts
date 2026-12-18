@@ -44,7 +44,6 @@ encoding internals also live in `context-and-releases.oracle.test.ts`.
 import type { DBAdapter, Where } from '@better-auth/core/db/adapter'
 import { oracleProperty } from '@tanstack/oracles'
 import { APIError } from 'better-auth/api'
-import * as fc from 'fast-check'
 import * as v from 'valibot'
 import * as z from 'zod'
 
@@ -60,11 +59,13 @@ import {
     createMemoryDb,
     createTestLogger,
     errorClass,
+    fc,
     replaceAt,
     SEEDS,
     settled,
     traceCheck,
     weighted,
+    type Arbitrary,
     type Entry,
     type Observe,
 } from './support'
@@ -357,7 +358,7 @@ const revokeItemArb = fc.record({
     invalidVariant: fc.boolean(),
 })
 
-const opSpecArb: fc.Arbitrary<OpSpec> = weighted(
+const opSpecArb: Arbitrary<OpSpec> = weighted(
     [
         4,
         fc.record({
@@ -415,7 +416,7 @@ const opSpecArb: fc.Arbitrary<OpSpec> = weighted(
     ],
 )
 
-const ledgerHistoryArb: fc.Arbitrary<LedgerHistory> = fc.record({
+const ledgerHistoryArb: Arbitrary<LedgerHistory> = fc.record({
     allowImpersonation: fc.constantFrom<boolean | undefined>(undefined, false, true),
     region: fc.constantFrom<'EU' | 'US'>('EU', 'US'),
     ops: fc.array(opSpecArb, { minLength: 1, maxLength: 5 }),
@@ -1881,7 +1882,7 @@ const SERVICE_BOUNDARY_STATES = [
 
 type ServiceBoundaryState = (typeof SERVICE_BOUNDARY_STATES)[number]
 
-const serviceBoundaryArb: fc.Arbitrary<ServiceBoundaryHistory> = weighted(
+const serviceBoundaryArb: Arbitrary<ServiceBoundaryHistory> = weighted(
     [
         3,
         fc.record({
@@ -5037,7 +5038,7 @@ const FIELD_STATES = [
 
 type FieldState = (typeof FIELD_STATES)[number]
 
-const fieldsHistoryArb: fc.Arbitrary<FieldsHistory> = weighted(
+const fieldsHistoryArb: Arbitrary<FieldsHistory> = weighted(
     [
         4,
         fc.record({
@@ -6492,7 +6493,7 @@ oracleProperty<FieldsHistory, readonly Entry[]>({
                 optJsonTransformNull: await settledField(() => tfBuilt.logical.jOpt!.transform!.input!(null)),
                 jsonTransformStripsUndefined: await settledField(async () => {
                     const res = await tfBuilt.logical.jOk!.transform!.input!({ ok: true, dropMe: undefined })
-                    const obj = res as unknown as Record<string, unknown>
+                    const obj = res as Record<string, unknown>
                     return { ok: obj.ok, hasDropMe: Object.hasOwn(obj, 'dropMe') }
                 }),
                 transformJsonValid: await settledField(() => tfBuilt.logical.jOk!.transform!.input!({ ok: true })),
@@ -6597,7 +6598,7 @@ interface LifecycleHistory {
     readonly hookName: ConsentAfterHook
 }
 
-const lifecycleHistoryArb: fc.Arbitrary<LifecycleHistory> = fc.record({
+const lifecycleHistoryArb: Arbitrary<LifecycleHistory> = fc.record({
     contextKind: fc.constantFrom<ContextKind>('absent', 'cloneable', 'non-cloneable'),
     beforeHook: fc.constantFrom<BeforeHookBehavior>('none', 'ok-mutate', 'return-bool', 'throw-error', 'throw-api'),
     afterHook: fc.constantFrom<AfterHookBehavior>('none', 'ok-mutate', 'return-bool', 'throw-error', 'throw-non-error'),

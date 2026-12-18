@@ -343,4 +343,162 @@ describe('consentClient Nanostores & session isolation', () => {
         })
         expect(statusSearches.at(-1)).toBe('')
     })
+
+    it('sends a single HTTP request and settles data on unmounted refetch under non-zero latency', async () => {
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '2026-01', path: '/legal/terms', effectiveAt: new Date('2026-01-01T00:00:00.000Z') },
+            },
+        })
+        cleanups.push(app.close)
+
+        const user = await app.createUserSession('delayed-refetch')
+        await app.auth.api.acceptConsent({
+            headers: user.headers,
+            body: { documents: [{ document: 'terms', version: '2026-01' }] },
+        })
+        const cookie = user.headers.get('cookie') ?? ''
+
+        const makeDelayedClient = () => {
+            let statusCount = 0
+            const searches: string[] = []
+            const customFetchImpl: typeof fetch = async (input, init) => {
+                const request = new Request(input, init)
+                request.headers.set('origin', 'http://localhost:3000')
+                request.headers.set('cookie', cookie)
+                const url = new URL(request.url)
+                if (url.pathname.endsWith('/consent/status')) {
+                    statusCount++
+                    searches.push(url.search)
+                    await new Promise<void>((resolve) => {
+                        setTimeout(resolve, 10)
+                    })
+                }
+                return app.auth.handler(request)
+            }
+            const client = createAuthClient({
+                baseURL: 'http://localhost:3000',
+                plugins: [consentClient<typeof app.auth>()],
+                fetchOptions: { customFetchImpl, retry: 0 },
+                sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+            })
+            return { client, getStatusCount: () => statusCount, searches }
+        }
+
+        const actionCase = makeDelayedClient()
+        await actionCase.client.consent.refetch({ query: { locale: 'ja' } })
+        expect(actionCase.getStatusCount()).toBe(1)
+        expect(actionCase.searches).toEqual(['?locale=ja'])
+        const actionState = actionCase.client.useConsentStatus.get()
+        expect(actionState.data).not.toBeNull()
+        expect(actionState.data?.needsConsent).toBe(false)
+        expect(actionState.isPending).toBe(false)
+        expect(actionState.isRefetching).toBe(false)
+
+        const atomCase = makeDelayedClient()
+        await atomCase.client.useConsentStatus.get().refetch({ query: { locale: 'ja' } })
+        expect(atomCase.getStatusCount()).toBe(1)
+        expect(atomCase.searches).toEqual(['?locale=ja'])
+        const atomState = atomCase.client.useConsentStatus.get()
+        expect(atomState.data).not.toBeNull()
+        expect(atomState.data?.needsConsent).toBe(false)
+        expect(atomState.isPending).toBe(false)
+        expect(atomState.isRefetching).toBe(false)
+    })
+
+    it('synchronizes >3s unmounted sign-out and same-user new-session re-login without leaking cached consent', async () => {
+        const app = await setupConsent({
+            documents: {
+                terms: { version: '2026-01', path: '/legal/terms', effectiveAt: new Date('2026-01-01T00:00:00.000Z') },
+            },
+        })
+        cleanups.push(app.close)
+
+        const sessionOne = await app.createUserSession('same-user-relogin')
+        await app.auth.api.acceptConsent({
+            headers: sessionOne.headers,
+            body: { documents: [{ document: 'terms', version: '2026-01' }] },
+        })
+        const { test } = await app.auth.$context
+        const sessionTwo = await test.login({ userId: sessionOne.id })
+
+        let activeCookie = sessionOne.headers.get('cookie') ?? ''
+        let statusFetches = 0
+        let failStatus = false
+
+        const customFetchImpl: typeof fetch = async (input, init) => {
+            const request = new Request(input, init)
+            request.headers.set('origin', 'http://localhost:3000')
+            if (activeCookie) request.headers.set('cookie', activeCookie)
+            else request.headers.delete('cookie')
+
+            if (new URL(request.url).pathname.endsWith('/consent/status')) {
+                statusFetches++
+                if (failStatus) {
+                    return new Response(JSON.stringify({ message: 'Service Unavailable' }), {
+                        status: 503,
+                        headers: { 'content-type': 'application/json' },
+                    })
+                }
+            }
+            return app.auth.handler(request)
+        }
+
+        const client = createAuthClient({
+            baseURL: 'http://localhost:3000',
+            plugins: [consentClient<typeof app.auth>()],
+            fetchOptions: { customFetchImpl, retry: 0 },
+            sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+        })
+        const statusAtom = client.$store.atoms.consentStatus as ConsentStatusAtom<'terms'>
+        const unsub1 = statusAtom.subscribe(() => {})
+        await vi.waitFor(() => {
+            expect(statusAtom.get().data?.needsConsent).toBe(false)
+        })
+
+        // Unmount for >3s so Better Auth's session atom also unmounts and keeps sessionOne in session.value.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+            unsub1()
+            await vi.advanceTimersByTimeAsync(3500)
+        } finally {
+            vi.useRealTimers()
+        }
+
+        // Sign out while both atoms are unmounted, then notify $sessionSignal.
+        activeCookie = ''
+        const fetchesBeforeSignoutRefetch = statusFetches
+        client.$store.notify('$sessionSignal')
+        await client.consent.refetch()
+        expect(statusFetches).toBe(fetchesBeforeSignoutRefetch)
+        expect(statusAtom.get().data).toBeNull()
+        expect(statusAtom.get().isPending).toBe(false)
+
+        // Log back in as the SAME userId (new session.id) via sessionTwo, load status, unmount >3s, then externally
+        // re-login with a third session for the same userId without firing $sessionSignal.
+        const sessionThree = await test.login({ userId: sessionOne.id })
+        activeCookie = sessionTwo.headers.get('cookie') ?? ''
+        client.$store.notify('$sessionSignal')
+        const unsub2 = statusAtom.subscribe(() => {})
+        await vi.waitFor(() => {
+            expect(statusAtom.get().data?.needsConsent).toBe(false)
+        })
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+            unsub2()
+            await vi.advanceTimersByTimeAsync(3500)
+        } finally {
+            vi.useRealTimers()
+        }
+
+        activeCookie = sessionThree.headers.get('cookie') ?? ''
+        await client.$store.atoms.session!.get().refetch()
+        expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
+
+        // Calling useConsentStatus.get().refetch() directly while /consent/status returns 503 must not retain sessionTwo cache.
+        failStatus = true
+        await client.useConsentStatus.get().refetch()
+        expect(statusAtom.get().data).toBeNull()
+        expect(client.consent.isExemptPath('/legal/terms')).toBe(false)
+    })
 })
