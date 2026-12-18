@@ -66,6 +66,11 @@ export default defineConfig({
                                     name: '@fast-check/vitest',
                                     message: 'Oracle files register tests only through oracleProperty().',
                                 },
+                                {
+                                    name: 'fast-check',
+                                    importNames: ['assert', 'check', 'pre'],
+                                    message: 'Oracle files run campaigns only through oracleProperty().',
+                                },
                             ],
                         },
                     ],

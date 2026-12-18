@@ -35,7 +35,6 @@ import type { DBAdapter } from '@better-auth/core/db/adapter'
 import { oracleProperty } from '@tanstack/oracles'
 import type { BetterAuthPlugin } from 'better-auth'
 import { createAuthMiddleware } from 'better-auth/api'
-import * as fc from 'fast-check'
 
 import {
     isHardcodedSafelistPath,
@@ -48,11 +47,13 @@ import { consentDateHeader } from '../../packages/better-consent/src/wire'
 import {
     createMemoryDb,
     errorClass,
+    fc,
     replaceAt,
     SEEDS,
     serializeValue,
     traceCheck,
     weighted,
+    type Arbitrary,
     type Entry,
     type Observe,
 } from './support'
@@ -151,7 +152,7 @@ const ASSEMBLY_STATES = [
 ] as const
 type AssemblyState = (typeof ASSEMBLY_STATES)[number]
 
-const assemblyArb: fc.Arbitrary<AssemblyAndSchemaHistory> = fc.record({
+const assemblyArb: Arbitrary<AssemblyAndSchemaHistory> = fc.record({
     op: weighted([3, fc.constant<'schemas'>('schemas')], [2, fc.constant<'assembly'>('assembly')]),
     target: fc.constantFrom<SchemaTarget>(
         'accept',
@@ -794,7 +795,7 @@ const RUNTIME_STATES = [
 ] as const
 type RuntimeState = (typeof RUNTIME_STATES)[number]
 
-const endpointRuntimeArb: fc.Arbitrary<EndpointRuntimeHistory> = weighted(
+const endpointRuntimeArb: Arbitrary<EndpointRuntimeHistory> = weighted(
     [
         1,
         fc.record({

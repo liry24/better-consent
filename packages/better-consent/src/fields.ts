@@ -107,7 +107,7 @@ export function normalizeRevisionsMap(value: unknown): Record<string, string> | 
     return out
 }
 
-export function matchesFieldType(value: unknown, field: DBFieldAttribute): boolean {
+export function matchesFieldType(value: unknown, field: Pick<DBFieldAttribute, 'type' | 'required'>): boolean {
     if (value === null || value === undefined) return field.required === false
     if (Array.isArray(field.type)) return typeof value === 'string' && field.type.includes(value)
     switch (field.type) {
@@ -266,13 +266,13 @@ export function validateAndWrapCustomFields<TContext>(
             const transformInput = field.transform.input
             field.transform = {
                 ...field.transform,
-                input: async (value: DBPrimitive): Promise<DBPrimitive> => {
+                input: async (value: unknown): Promise<unknown> => {
                     if (value === null && !required) return null
                     let next = await transformInput(value)
                     if (field.type === 'json' && next !== null && next !== undefined) {
                         const normalized = normalizeJsonContainer(next)
                         if (normalized === undefined) invalidFields(`Invalid transformed ${label} field: ${key}`)
-                        next = normalized as DBPrimitive
+                        next = normalized
                     } else if (!matchesFieldType(next, field)) {
                         invalidFields(`Invalid transformed ${label} field: ${key}`)
                     }
@@ -284,7 +284,7 @@ export function validateAndWrapCustomFields<TContext>(
             const transformOutput = field.transform.output
             field.transform = {
                 ...field.transform,
-                output: (value: DBPrimitive) => (value === null ? null : transformOutput(value)),
+                output: (value: unknown) => (value === null ? null : transformOutput(value)),
             }
         }
         logical[key] = field
@@ -312,8 +312,7 @@ async function finalizePreparedValue<TContext>(
         return null
     }
     if (field.transform?.input) {
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Better Auth DBFieldAttribute transform expects DBPrimitive while runtime values are validated by the transform wrapper.
-        return field.transform.input(rawValue as DBPrimitive)
+        return field.transform.input(rawValue)
     }
     const value = field.type === 'date' && typeof rawValue === 'string' ? new Date(rawValue) : rawValue
     if (field.type === 'json') {
@@ -418,8 +417,7 @@ export async function presentFields<TContext>(
         let value: unknown = row[key] ?? null
         try {
             if (field.transform?.output) {
-                // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Better Auth DBFieldAttribute transform expects DBPrimitive at runtime.
-                value = await field.transform.output(value as DBPrimitive)
+                value = await field.transform.output(value)
             }
             if (field.validator?.output) {
                 const validated = await field.validator.output['~standard'].validate(value)

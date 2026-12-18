@@ -31,7 +31,6 @@ Real SQLite/D1 release persistence is covered in `test/integration/releases.test
 import type { DBAdapter } from '@better-auth/core/db/adapter'
 import { oracleProperty } from '@tanstack/oracles'
 import { APIError } from 'better-auth/api'
-import * as fc from 'fast-check'
 import { vi } from 'vitest'
 
 import type {
@@ -39,7 +38,18 @@ import type {
     EvaluatedDocumentState,
     NormalizedConsentDocument,
 } from '../../packages/better-consent/src/types'
-import { createMemoryDb, errorClass, replaceAt, SEEDS, traceCheck, weighted, type Entry, type Observe } from './support'
+import {
+    createMemoryDb,
+    errorClass,
+    fc,
+    replaceAt,
+    SEEDS,
+    traceCheck,
+    weighted,
+    type Arbitrary,
+    type Entry,
+    type Observe,
+} from './support'
 
 function failSource503(message: string) {
     return {
@@ -157,7 +167,7 @@ interface ReleaseHistory {
     readonly steps: readonly ReleaseStep[]
 }
 
-const releaseStepArb: fc.Arbitrary<ReleaseStep> = weighted(
+const releaseStepArb: Arbitrary<ReleaseStep> = weighted(
     [
         5,
         fc.record({
@@ -192,7 +202,7 @@ const releaseStepArb: fc.Arbitrary<ReleaseStep> = weighted(
     ],
 )
 
-const releaseHistoryArb: fc.Arbitrary<ReleaseHistory> = fc.record({
+const releaseHistoryArb: Arbitrary<ReleaseHistory> = fc.record({
     serialIds: fc.boolean(),
     enforceReleaseUnique: fc.boolean(),
     nowMs: fc.constantFrom(5000),
@@ -828,7 +838,7 @@ const RELEASE_BOUNDARY_STATES = [
 
 type ReleaseBoundaryState = (typeof RELEASE_BOUNDARY_STATES)[number]
 
-const releaseBoundaryArb: fc.Arbitrary<ReleaseBoundaryHistory> = weighted(
+const releaseBoundaryArb: Arbitrary<ReleaseBoundaryHistory> = weighted(
     [
         4,
         fc.record({
@@ -2577,7 +2587,7 @@ interface CacheHistory {
     }[]
 }
 
-const cacheHistoryArb: fc.Arbitrary<CacheHistory> = fc.record({
+const cacheHistoryArb: Arbitrary<CacheHistory> = fc.record({
     contextThrows: fc.boolean(),
     staleIfError: fc.boolean(),
     ttlMs: fc.constantFrom(100, 1000),
@@ -3235,7 +3245,7 @@ const MERGE_VARIANTS: readonly MergeOverrideVariant[] = [
     'null-revs-keeps-rev',
 ]
 
-const contextBoundaryArb: fc.Arbitrary<ContextBoundaryHistory> = weighted(
+const contextBoundaryArb: Arbitrary<ContextBoundaryHistory> = weighted(
     [
         2,
         fc.record({

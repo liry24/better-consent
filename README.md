@@ -91,7 +91,7 @@ const bypassGate = isConsentExemptPath('/ja/legal/terms', status)
 
 // Reactive subscription (Better Auth exposes the `consentStatus` atom as `useConsentStatus`)
 // e.g. in framework clients: const { data: reactiveStatus } = authClient.useConsentStatus()
-// or in vanilla stores: authClient.$store.atoms.consentStatus.get()
+// or in vanilla stores: authClient.useConsentStatus.get()
 // Pass optional query params to refetch(); they persist across subsequent `$consentSignal` resyncs until cleared
 // via `refetch({})`, sign-out, or account switch:
 // await authClient.consent.refetch({ query: { locale: 'ja' } })
@@ -145,10 +145,6 @@ Resolve versions and hashes from an external CMS, file catalog, or content packa
 
 ```ts
 consent({
-  documents: {
-    terms: {},
-    euNotice: { version: '1.0.0', when: (ctx) => ctx.region === 'EU' },
-  },
   context: ({ user, headers }) => ({
     // Prefer persisted user attributes over volatile IP headers to avoid travel/VPN lockouts
     // and keep background/admin checks consistent with HTTP requests.
@@ -156,6 +152,10 @@ consent({
       ? user.billingRegion
       : (headers.get('cf-ipcountry') ?? 'US'),
   }),
+  documents: {
+    terms: {},
+    euNotice: { version: '1.0.0', when: (ctx) => ctx.region === 'EU' },
+  },
   resolve: async ({ context, documents }) => loadPolicyManifest(context.region, documents),
   resolveCache: {
     ttlMs: 60_000,
@@ -165,7 +165,7 @@ consent({
 })
 ```
 
-Note on TypeScript inference: when using `documents.when` before `context` or passing pre-declared hook/resolver functions, annotate `context: ({ user, headers }: ConsentContextInput) => ...` so `TContext` is inferred on the first pass regardless of property order.
+Note on TypeScript inference: place `context` before `documents` so `documents.when` infers `TContext` automatically on the first pass, or annotate `context: ({ user, headers }: ConsentContextInput) => ...` when declaring `documents` first or passing pre-declared hook/resolver functions.
 
 ## Localized Revisions & Legacy Migration
 
@@ -190,7 +190,7 @@ betterAuth({
 ```
 
 - `better-consent` verifies plugin order at initialization and throws a `BetterAuthError` if `bearer` is registered after `consent`.
-- Deadlock-prevention routes (`/get-session`, `/sign-out`, `/revoke-session*`, `/delete-user*`, `/delete-anonymous-user`, `/admin/stop-impersonating`, `/sign-in/*`, `/sign-up/*`, `/callback/*`, `/oauth2/*`, `/verify-email`, `/two-factor/*`, `/error`, `/ok`, `/consent/*`) are always exempt from `enforce`.
+- Deadlock-prevention routes are always exempt from `enforce`: exact matches (`/get-session`, `/sign-out`, `/revoke-sessions`, `/revoke-other-sessions`, `/delete-anonymous-user`, `/admin/stop-impersonating`, `/verify-email`, `/send-verification-email`, `/request-password-reset`, `/magic-link/verify`, `/one-time-token/verify`, `/error`, `/ok`) and segment prefixes matching the exact path or `/*` (`/revoke-session`, `/delete-user`, `/sign-in`, `/sign-up`, `/callback`, `/oauth2`, `/two-factor`, `/multi-session`, `/reset-password`, `/email-otp`, `/phone-number`, `/consent`).
 - Set `enforce: { enabled: true, authoritativeSession: true }` to bypass Better Auth's `cookieCache` via `getAuthoritativeSessionFromCtx` when user attributes driving `context` / `when` rules can change mid-session (e.g., billing country updates) and must be enforced immediately.
 - Writes from impersonated sessions are rejected with `403 CONSENT_IMPERSONATION_FORBIDDEN` unless `allowImpersonation: true`.
 - Actively banned users (`user.banned === true` with no expiry or future `banExpires`) cannot accept documents (`403 CONSENT_USER_BANNED`), while `POST /consent/revoke` remains permitted to preserve GDPR Art. 7(3) withdrawal rights.

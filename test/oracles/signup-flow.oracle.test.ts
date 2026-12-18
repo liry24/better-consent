@@ -44,7 +44,6 @@ import { oracleProperty } from '@tanstack/oracles'
 import { betterAuth } from 'better-auth'
 import { memoryAdapter } from 'better-auth/adapters/memory'
 import { APIError } from 'better-auth/api'
-import * as fc from 'fast-check'
 import { vi } from 'vitest'
 import * as z from 'zod'
 
@@ -53,11 +52,13 @@ import {
     createMemoryDb,
     createTestLogger,
     errorClass,
+    fc,
     replaceAt,
     SEEDS,
     settled,
     traceCheck,
     weighted,
+    type Arbitrary,
     type Entry,
     type Observe,
 } from './support'
@@ -256,7 +257,7 @@ const ALL_PAYLOADS: readonly PayloadKind[] = [
     'after-hook-fail',
 ]
 
-const signupHistoryArb: fc.Arbitrary<SignupHistory> = fc.record({
+const signupHistoryArb: Arbitrary<SignupHistory> = fc.record({
     mode: fc.constantFrom<SignupMode>('off', 'accept', 'require'),
     transport: fc.constantFrom<Transport>('http', 'direct-api'),
     emailState: fc.constantFrom<EmailState>('fresh', 'duplicate-synthetic'),
@@ -1619,7 +1620,7 @@ function modelSignupBoundary(h: SignupBoundaryHistory): readonly Entry[] {
     ]
 }
 
-const signupBoundaryArb: fc.Arbitrary<SignupBoundaryHistory> = weighted(
+const signupBoundaryArb: Arbitrary<SignupBoundaryHistory> = weighted(
     [
         3,
         fc.record({

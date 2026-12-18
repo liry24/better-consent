@@ -35,12 +35,22 @@ Uses stubbed `window`/`document` event targets and simulated fetches inside Node
 import { oracleProperty } from '@tanstack/oracles'
 import { createAuthClient } from 'better-auth/client'
 import type { AuthQueryAtom, AuthQueryState } from 'better-auth/client'
-import * as fc from 'fast-check'
 import { atom, cleanStores, onSet } from 'nanostores'
 import { vi } from 'vitest'
 
 import type { ConsentStatus } from '../../packages/better-consent/src/types'
-import { errorClass, outcome, replaceAt, SEEDS, traceCheck, weighted, type Entry, type Observe } from './support'
+import {
+    errorClass,
+    fc,
+    outcome,
+    replaceAt,
+    SEEDS,
+    traceCheck,
+    weighted,
+    type Arbitrary,
+    type Entry,
+    type Observe,
+} from './support'
 
 async function loadWireAndClient(observe: Observe) {
     try {
@@ -228,7 +238,7 @@ const PARSE_FAULTS: readonly ParseFaultKind[] = [
     'no-dates-matched',
 ]
 
-const wireHistoryArb: fc.Arbitrary<WireHistory> = weighted(
+const wireHistoryArb: Arbitrary<WireHistory> = weighted(
     [
         4,
         fc.record({
@@ -1067,7 +1077,7 @@ interface TransportHistory {
     readonly responseOk: boolean
 }
 
-const transportHistoryArb: fc.Arbitrary<TransportHistory> = fc.record({
+const transportHistoryArb: Arbitrary<TransportHistory> = fc.record({
     reqUrl: fc.constantFrom(
         '/consent/status',
         '/api/auth/consent/status',
@@ -1432,7 +1442,7 @@ type ControllerTransitionHistory =
           readonly useRootExempt: boolean
       }
 
-const controllerTransitionArb: fc.Arbitrary<ControllerTransitionHistory> = weighted(
+const controllerTransitionArb: Arbitrary<ControllerTransitionHistory> = weighted(
     [
         3,
         fc.record({
@@ -3538,7 +3548,7 @@ interface ClientHistory {
 
 const VALID_BCP47_MODEL_TAGS = new Set(['ja', 'en-us', 'es-419', 'zh-hans-cn', 'pt_br'])
 
-const clientHistoryArb: fc.Arbitrary<ClientHistory> = fc.record({
+const clientHistoryArb: Arbitrary<ClientHistory> = fc.record({
     pathname: fc.constantFrom(
         '/legal/terms',
         '/ja/legal/terms?tab=1',

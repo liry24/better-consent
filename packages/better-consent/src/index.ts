@@ -59,6 +59,7 @@ export type {
     ConsentFieldOutput,
     ConsentFields,
     ConsentFieldsConstraint,
+    ConsentFieldTransform,
     ConsentHookBeforeItem,
     ConsentHookErrorEvent,
     ConsentHookResult,

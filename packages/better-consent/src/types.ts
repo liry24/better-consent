@@ -74,19 +74,32 @@ export interface ConsentResolveContext<TContext = undefined, TDoc extends string
     changes: Readonly<Record<string, unknown>>
 }
 
-export type ConsentField<TContext = undefined> = DBFieldAttribute & {
+type BivariantTransformFn = {
+    bivarianceHack(this: void, value: unknown): unknown
+}['bivarianceHack']
+
+export type ConsentFieldTransform = {
+    input?: BivariantTransformFn | undefined
+    output?: BivariantTransformFn | undefined
+}
+
+type ConsentFieldBase = Omit<DBFieldAttribute, 'transform'> & {
+    transform?: ConsentFieldTransform | undefined
+}
+
+export type ConsentField<TContext = undefined> = ConsentFieldBase & {
     validate?: StandardSchemaV1 | undefined
     resolve?: ((context: ConsentResolveContext<TContext>) => unknown) | undefined
 }
 
-export type ConsentFieldConstraint = DBFieldAttribute & {
+export type ConsentFieldConstraint = ConsentFieldBase & {
     validate?: StandardSchemaV1 | undefined
     resolve?: unknown
 }
 
 export type ConsentFieldsConstraint = Record<string, ConsentFieldConstraint>
 
-type DecodedOutput<A extends DBFieldAttribute, R> = A extends { references: { field: 'id' } }
+type DecodedOutput<A extends ConsentFieldBase, R> = A extends { references: { field: 'id' } }
     ? R extends null | undefined
         ? R
         : string
@@ -104,23 +117,24 @@ type DecodedOutput<A extends DBFieldAttribute, R> = A extends { references: { fi
               : R
           : R
 
-type AdapterOutput<A extends DBFieldAttribute> = DecodedOutput<
-    A,
-    A extends { transform: { output: (...args: never[]) => infer R } } ? Awaited<R> : ConsentNativeValue<A['type']>
->
+type AdapterOutput<A extends ConsentFieldBase> = A extends {
+    transform: { output: (...args: never[]) => infer R }
+}
+    ? Awaited<R>
+    : DecodedOutput<A, ConsentNativeValue<A['type']>>
 
-type ValidatedOutput<A extends DBFieldAttribute, V extends StandardSchemaV1> = A['type'] extends 'date'
+type ValidatedOutput<A extends ConsentFieldBase, V extends StandardSchemaV1> = A['type'] extends 'date'
     ? | Exclude<StandardSchemaV1.InferOutput<V>, string>
       | (Extract<StandardSchemaV1.InferOutput<V>, string> extends never ? never : Date)
     : StandardSchemaV1.InferOutput<V>
 
-type TransformInputValue<A extends DBFieldAttribute> = A extends {
+type TransformInputValue<A extends ConsentFieldBase> = A extends {
     transform: { input: (value: infer I) => unknown }
 }
     ? Exclude<I, null | undefined>
     : ConsentNativeValue<A['type']>
 
-type InputValue<A extends DBFieldAttribute> =
+type InputValue<A extends ConsentFieldBase> =
     | (A extends { validate: infer V extends StandardSchemaV1 }
           ? StandardSchemaV1.InferInput<V>
           : A extends { validator: { input: infer V extends StandardSchemaV1 } }
@@ -128,7 +142,7 @@ type InputValue<A extends DBFieldAttribute> =
             : TransformInputValue<A>)
     | (A['required'] extends false ? null : never)
 
-type OutputValue<A extends DBFieldAttribute> = A extends { validator: { output: infer V extends StandardSchemaV1 } }
+type OutputValue<A extends ConsentFieldBase> = A extends { validator: { output: infer V extends StandardSchemaV1 } }
     ? StandardSchemaV1.InferOutput<V>
     : A extends { validate: infer V extends StandardSchemaV1 }
       ? A extends { transform: { input: unknown } } | { transform: { output: unknown } }
@@ -146,7 +160,7 @@ type HasDefault<A> = A extends { defaultValue: infer D }
         : true
     : false
 
-type OptionalInputKey<A extends DBFieldAttribute> =
+type OptionalInputKey<A extends ConsentFieldBase> =
     HasDefault<A> extends true
         ? true
         : A['required'] extends false
@@ -157,7 +171,7 @@ type OptionalInputKey<A extends DBFieldAttribute> =
 
 type ConcreteKey<K> = string extends K ? never : K
 
-type RequiredInputKeys<F extends Record<string, DBFieldAttribute>> = {
+type RequiredInputKeys<F extends Record<string, ConsentFieldBase>> = {
     [K in keyof F]: ConcreteKey<K> extends never
         ? never
         : F[K]['input'] extends false
@@ -167,7 +181,7 @@ type RequiredInputKeys<F extends Record<string, DBFieldAttribute>> = {
             : K
 }[keyof F]
 
-export type ConsentFieldInput<F extends Record<string, DBFieldAttribute>> = {
+export type ConsentFieldInput<F extends Record<string, ConsentFieldBase>> = {
     [K in keyof F as K extends RequiredInputKeys<F> ? K : never]: Exclude<InputValue<F[K]>, undefined>
 } & {
     [
@@ -181,7 +195,7 @@ export type ConsentFieldInput<F extends Record<string, DBFieldAttribute>> = {
     ]?: InputValue<F[K]> | undefined
 }
 
-export type ConsentFieldOutput<F extends Record<string, DBFieldAttribute>> = {
+export type ConsentFieldOutput<F extends Record<string, ConsentFieldBase>> = {
     [
         K in keyof F as ConcreteKey<K> extends never ? never : F[K]['returned'] extends false ? never : K
     ]: F[K]['required'] extends false ? OutputValue<F[K]> | null : OutputValue<F[K]>
@@ -198,7 +212,7 @@ export type ConsentUserIdType<TSchema extends ConsentSchemaOptions | undefined> 
       : string
 
 export type ConsentRecord<
-    F extends Record<string, DBFieldAttribute> = {},
+    F extends Record<string, ConsentFieldBase> = {},
     TDoc extends string = string,
     TUserId extends string | null = string,
 > = {
@@ -231,7 +245,7 @@ export interface ConsentUpcomingRelease {
     enforceAt: Date
 }
 
-export type ConsentReleaseRecord<RF extends Record<string, DBFieldAttribute> = {}, TDoc extends string = string> = {
+export type ConsentReleaseRecord<RF extends Record<string, ConsentFieldBase> = {}, TDoc extends string = string> = {
     id: string
     document: TDoc
     version: string
@@ -255,7 +269,7 @@ export type StoredConsentReleaseRecord = {
 
 export type ConsentFields<TContext = undefined> = Record<string, ConsentField<TContext>>
 
-export type ConsentReleaseField = DBFieldAttribute & {
+export type ConsentReleaseField = ConsentFieldBase & {
     validate?: StandardSchemaV1 | undefined
     resolve?: never
 }
@@ -364,24 +378,24 @@ export interface ConsentHookResult {
     failed: ConsentAfterHook[]
 }
 
-export type ConsentItemFieldsProp<F extends Record<string, DBFieldAttribute>> = [RequiredInputKeys<F>] extends [never]
+export type ConsentItemFieldsProp<F extends Record<string, ConsentFieldBase>> = [RequiredInputKeys<F>] extends [never]
     ? { fields?: ConsentFieldInput<F> | undefined }
     : { fields: ConsentFieldInput<F> }
 
-export type ConsentAcceptItem<TDoc extends string = string, F extends Record<string, DBFieldAttribute> = {}> = {
+export type ConsentAcceptItem<TDoc extends string = string, F extends Record<string, ConsentFieldBase> = {}> = {
     document: TDoc
     version: string
     variant?: string | null | undefined
     revision?: string | null | undefined
 } & ConsentItemFieldsProp<F>
 
-export type ConsentAcceptBody<TDoc extends string = string, F extends Record<string, DBFieldAttribute> = {}> = {
+export type ConsentAcceptBody<TDoc extends string = string, F extends Record<string, ConsentFieldBase> = {}> = {
     documents: ConsentAcceptItem<TDoc, F>[]
 }
 
 export interface ConsentAcceptResult<
     TDoc extends string = string,
-    F extends Record<string, DBFieldAttribute> = {},
+    F extends Record<string, ConsentFieldBase> = {},
     TUserId extends string | null = string,
 > {
     records: ConsentRecord<F, TDoc, TUserId>[] | null
@@ -391,20 +405,20 @@ export interface ConsentAcceptResult<
     hooks: ConsentHookResult
 }
 
-export type ConsentRevokeItem<TDoc extends string = string, F extends Record<string, DBFieldAttribute> = {}> = {
+export type ConsentRevokeItem<TDoc extends string = string, F extends Record<string, ConsentFieldBase> = {}> = {
     document: TDoc
     version?: string | undefined
     variant?: string | null | undefined
     revision?: string | null | undefined
 } & ConsentItemFieldsProp<F>
 
-export type ConsentRevokeBody<TDoc extends string = string, F extends Record<string, DBFieldAttribute> = {}> = {
+export type ConsentRevokeBody<TDoc extends string = string, F extends Record<string, ConsentFieldBase> = {}> = {
     documents: ConsentRevokeItem<TDoc, F>[]
 }
 
 export interface ConsentRevokeResult<
     TDoc extends string = string,
-    F extends Record<string, DBFieldAttribute> = {},
+    F extends Record<string, ConsentFieldBase> = {},
     TUserId extends string | null = string,
 > {
     records: ConsentRecord<F, TDoc, TUserId>[] | null
@@ -541,7 +555,7 @@ export interface ConsentMutationBeforeContext<TDoc extends string = string, TCon
 export interface ConsentMutationAfterContext<
     TDoc extends string = string,
     TContext = undefined,
-    F extends Record<string, DBFieldAttribute> = {},
+    F extends Record<string, ConsentFieldBase> = {},
     TUserId extends string | null = string,
 > {
     operation: ConsentAction
@@ -556,7 +570,7 @@ export interface ConsentMutationAfterContext<
 
 export interface ConsentTransferContext<
     TContext = undefined,
-    F extends Record<string, DBFieldAttribute> = {},
+    F extends Record<string, ConsentFieldBase> = {},
     TDoc extends string = string,
     TUserId extends string | null = string,
 > {
@@ -571,7 +585,7 @@ export interface ConsentTransferContext<
 export interface ConsentHooks<
     TDoc extends string = string,
     TContext = undefined,
-    F extends Record<string, DBFieldAttribute> = {},
+    F extends Record<string, ConsentFieldBase> = {},
     TUserId extends string | null = string,
 > {
     accept?:
@@ -719,7 +733,7 @@ export type ListUserConsentsBody<TDoc extends string = string> = {
 }
 
 export interface ListUserConsentsResult<
-    F extends Record<string, DBFieldAttribute> = {},
+    F extends Record<string, ConsentFieldBase> = {},
     TDoc extends string = string,
     TUserId extends string | null = string,
 > {
@@ -735,7 +749,7 @@ export type TransferUserConsentsBody<TDoc extends string = string> = {
 }
 
 export interface TransferUserConsentsResult<
-    F extends Record<string, DBFieldAttribute> = {},
+    F extends Record<string, ConsentFieldBase> = {},
     TDoc extends string = string,
     TUserId extends string | null = string,
 > {
@@ -747,7 +761,7 @@ export interface TransferUserConsentsResult<
 
 export type PublishConsentReleaseBody<
     TDoc extends string = string,
-    RF extends Record<string, DBFieldAttribute> = {},
+    RF extends Record<string, ConsentFieldBase> = {},
 > = {
     document: TDoc
     version: string
@@ -758,7 +772,7 @@ export type PublishConsentReleaseBody<
 } & ConsentItemFieldsProp<RF>
 
 export interface PublishConsentReleaseResult<
-    RF extends Record<string, DBFieldAttribute> = {},
+    RF extends Record<string, ConsentFieldBase> = {},
     TDoc extends string = string,
 > {
     release: ConsentReleaseRecord<RF, TDoc>
@@ -773,7 +787,7 @@ export type ListConsentReleasesBody<TDoc extends string = string> = {
 }
 
 export interface ListConsentReleasesResult<
-    RF extends Record<string, DBFieldAttribute> = {},
+    RF extends Record<string, ConsentFieldBase> = {},
     TDoc extends string = string,
 > {
     releases: ConsentReleaseRecord<RF, TDoc>[]

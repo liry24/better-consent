@@ -4,7 +4,21 @@ import type { DBAdapter, Where } from '@better-auth/core/db/adapter'
 import type { InternalLogger } from '@better-auth/core/env'
 import { differs, pass, type Observation, type Verdict } from '@tanstack/oracles'
 import { APIError } from 'better-auth/api'
-import * as fc from 'fast-check'
+import {
+    array,
+    boolean,
+    constant,
+    constantFrom,
+    integer,
+    oneof,
+    record,
+    shuffledSubarray,
+    tuple,
+    type Arbitrary,
+} from 'fast-check'
+
+export type { Arbitrary }
+export const fc = { array, boolean, constant, constantFrom, integer, oneof, record, shuffledSubarray, tuple }
 
 export type Entry = readonly [checkpoint: string, value: unknown]
 export type Observe = (checkpoint: string, value: unknown) => void
@@ -125,9 +139,9 @@ export function replaceAt(
 }
 
 export function weighted<Ts extends unknown[]>(
-    ...entries: { [K in keyof Ts]: readonly [weight: number, arbitrary: fc.Arbitrary<Ts[K]>] }
-): fc.Arbitrary<Ts[number]> {
-    return fc.oneof(...entries.map(([weight, arbitrary]) => ({ weight, arbitrary })))
+    ...entries: { [K in keyof Ts]: readonly [weight: number, arbitrary: Arbitrary<Ts[K]>] }
+): Arbitrary<Ts[number]> {
+    return oneof(...entries.map(([weight, arbitrary]) => ({ weight, arbitrary })))
 }
 
 export interface MemoryAdapterOptions {
