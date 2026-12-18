@@ -607,6 +607,8 @@ interface RequestScenario {
     readonly reqKind: 'omitted' | 'empty-url' | 'url'
     readonly reqUrl?: string | undefined
     readonly baseUrl?: string | undefined
+    readonly basePath?: string | undefined
+    readonly contextShape?: 'default' | 'empty' | 'empty-options'
     readonly includePaths?: readonly string[] | undefined
     readonly excludePaths?: readonly string[] | undefined
 }
@@ -730,6 +732,64 @@ const REQUEST_SCENARIOS: readonly RequestScenario[] = [
         reqUrl: 'http://localhost:3000/api/auth/workspace/a%2F..%2F..%2Fget-session',
         includePaths: ['/other'],
     },
+    {
+        name: 'custom-basepath-no-baseurl-enforced',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/custom/auth/workspace/secret',
+        basePath: '/custom/auth',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'custom-basepath-no-baseurl-root',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/custom/auth',
+        basePath: '/custom/auth',
+        includePaths: ['/'],
+    },
+    {
+        name: 'custom-basepath-empty-string-fallback',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/workspace/secret',
+        basePath: '',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'custom-basepath-malformed-baseurl',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/custom/auth/workspace/secret',
+        baseUrl: 'http://[bad',
+        basePath: '/custom/auth',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'custom-basepath-baseurl-overrides',
+        ctxPath: '/workspace/:slug',
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/v2/workspace/secret',
+        baseUrl: 'http://localhost:3000/api/v2',
+        basePath: '/custom/auth',
+        includePaths: ['/workspace/secret'],
+    },
+    {
+        name: 'context-empty-without-options',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/update-user',
+        contextShape: 'empty',
+        includePaths: ['/update-user'],
+    },
+    {
+        name: 'context-empty-options-without-basepath',
+        ctxPath: undefined,
+        reqKind: 'url',
+        reqUrl: 'http://localhost:3000/api/auth/update-user',
+        contextShape: 'empty-options',
+        includePaths: ['/update-user'],
+    },
 ]
 
 interface PluginAndHookHistory {
@@ -774,7 +834,7 @@ function modelExtractRawUrlPathname(url: string): string {
 function modelExtractReqAuthPath(scenario: RequestScenario): string | null {
     if (scenario.reqKind !== 'url' || !scenario.reqUrl) return null
     const rawPathname = modelExtractRawUrlPathname(scenario.reqUrl)
-    let basePath = '/api/auth'
+    let basePath = scenario.basePath || '/api/auth'
     if (scenario.baseUrl) {
         try {
             basePath = new URL(scenario.baseUrl, 'http://consent.invalid').pathname
@@ -1116,13 +1176,24 @@ oracleProperty<PluginAndHookHistory, readonly Entry[]>({
                 : h.scenario.reqKind === 'empty-url'
                   ? { url: h.scenario.reqUrl }
                   : { url: h.scenario.reqUrl }
+        const matcherContext =
+            h.scenario.contextShape === 'empty'
+                ? {}
+                : h.scenario.contextShape === 'empty-options'
+                  ? { options: {} }
+                  : h.scenario.baseUrl !== undefined || h.scenario.basePath !== undefined
+                    ? {
+                          ...(h.scenario.baseUrl !== undefined ? { baseURL: h.scenario.baseUrl } : {}),
+                          ...(h.scenario.basePath !== undefined ? { options: { basePath: h.scenario.basePath } } : {}),
+                      }
+                    : undefined
         observe(
             'matched',
             outcome(() =>
                 createdHook.matcher({
                     path: h.scenario.ctxPath,
                     ...(requestObj !== undefined ? { request: requestObj } : {}),
-                    context: h.scenario.baseUrl !== undefined ? { baseURL: h.scenario.baseUrl } : undefined,
+                    context: matcherContext,
                 } as Parameters<typeof createdHook.matcher>[0]),
             ),
         )

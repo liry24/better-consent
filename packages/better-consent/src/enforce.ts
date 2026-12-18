@@ -108,11 +108,12 @@ function extractRawUrlPathname(url: string): string {
 function extractRequestAuthPath(
     request: { url?: string | undefined } | undefined,
     baseURL: string | undefined,
+    configuredBasePath?: string,
 ): string | undefined {
     const rawUrl = request?.url
     if (!rawUrl) return undefined
     const rawPathname = extractRawUrlPathname(rawUrl)
-    let basePath = '/api/auth'
+    let basePath = configuredBasePath || '/api/auth'
     if (baseURL) {
         try {
             basePath = new URL(baseURL, 'http://consent.invalid').pathname
@@ -192,7 +193,11 @@ export function createEnforceHook(
         matcher: (ctx) => {
             const candidates: string[] = []
             if (ctx.path) candidates.push(ctx.path)
-            const requestPath = extractRequestAuthPath(ctx.request, ctx.context?.baseURL)
+            const requestPath = extractRequestAuthPath(
+                ctx.request,
+                ctx.context?.baseURL,
+                ctx.context?.options?.basePath,
+            )
             if (requestPath) candidates.push(requestPath)
             return shouldEnforceCandidates(candidates, enforce)
         },
