@@ -19,9 +19,11 @@ The laws.
    and `{ status: null }` without discarding `changed: true`.
 2. `client/transport-helpers-and-isolation`: `isConsentRequest` enforces strict origin equality (rejecting external URLs
    even when `baseURL` is relative in SSR), `consentFetchPlugin` attaches `jsonParser` only on ok consent responses,
-   `hasConsent` and `isConsentExemptPath` respect locale prefixes, path traversal normalization, and wildcard boundaries,
-   and `consentClient` drops stale in-flight fetches whenever `$sessionSignal` or user ID switches while refreshing on
-   `/consent/accept` and `/consent/revoke`.
+   `hasConsent` and `isConsentExemptPath` respect locale prefixes, path traversal normalization, and wildcard boundaries
+   (rejecting invalid prefixes such as `//admin/*`), and `consentClient` isolates cached state by composite
+   `(userId, sessionId)` auth keys, tracks `staleUnmountedSession` across unmounted `$sessionSignal` and `onSet(session)`
+   transitions, completes unmounted `refetch()` in a single request without duplicate mount timers on both
+   `consent.refetch()` and `useConsentStatus.get().refetch()`, and refreshes on `/consent/accept` and `/consent/revoke`.
 
 How the oracle knows.
 Independent pure models compute exact revived payload structures, degraded fallback shapes, origin matches, and
@@ -34,7 +36,7 @@ import { oracleProperty } from '@tanstack/oracles'
 import { createAuthClient } from 'better-auth/client'
 import type { AuthQueryAtom, AuthQueryState } from 'better-auth/client'
 import * as fc from 'fast-check'
-import { atom, cleanStores } from 'nanostores'
+import { atom, cleanStores, onSet } from 'nanostores'
 import { vi } from 'vitest'
 
 import type { ConsentStatus } from '../../packages/better-consent/src/types'
@@ -1404,6 +1406,7 @@ type ControllerTransitionHistory =
               | 'en-doc'
               | 'root-star'
               | 'traversal-root-star'
+              | 'invalid-wildcard'
               | 'invalid-doc-path'
               | 'regex-hit'
               | 'regex-miss'
@@ -1444,6 +1447,7 @@ const controllerTransitionArb: fc.Arbitrary<ControllerTransitionHistory> = weigh
                 'en-doc' as const,
                 'root-star' as const,
                 'traversal-root-star' as const,
+                'invalid-wildcard' as const,
                 'invalid-doc-path' as const,
                 'regex-hit' as const,
                 'regex-miss' as const,
@@ -1567,6 +1571,14 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
                     ...(h.checkMountAutoSkip ? { pendingAutoSkipped: true } : {}),
                     refetchAwaitsResult: true,
                     fetchMethodIsGet: true,
+                    ...(h.checkMountAutoSkip
+                        ? {
+                              authQuerySymbol: true,
+                              mountImmediateRefetchSingleFetch: true,
+                              autoMountFetchesWithoutSignal: true,
+                              getDuringUnmountDelaySkipsAutoFetch: true,
+                          }
+                        : {}),
                     queryPersistence: {
                         actionQuerySent: { locale: 'ja', tag: 'a' },
                         signalResyncKeepsQuery: { locale: 'ja', tag: 'a' },
@@ -1588,8 +1600,13 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
                 'race',
                 {
                     onRequestSetsRefetching: true,
+                    onRequestSetsPendingOnlyWhenNull: true,
+                    afterFetchClean: true,
+                    directSuccessClearsError: true,
                     fetchError: expectedFetchError,
                     fetchHasData: h.fetchMode === 'resolve',
+                    unauthorizedClearsData: true,
+                    serverErrorKeepsData: true,
                     raceClean: true,
                     actionExemptExplicit: true,
                     actionExemptFallback: h.fetchMode === 'resolve',
@@ -1601,13 +1618,20 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
         [
             'lifecycle',
             h.phase === 'unmounted-signal'
-                ? { unmountedSignalIgnoredWhenPendingFalse: true }
+                ? {
+                      staleSignalResetsAndWaitsUntilSettled: true,
+                      unmountedErrorSessionKeepsStale: true,
+                      unmountedManualRefetchSyncsSession: true,
+                      unmountedManualRefetchFailsClosedOnError: true,
+                      unmountedManualRefetchSignoutSkipsConsentFetch: true,
+                  }
                 : h.phase === 'mount-switch-signout-refresh'
                   ? {
                         firstMountDoesNotReset: true,
                         dupSameUserSkipped: true,
                         pendingIgnored: true,
                         switchUserResetsAndNotifies: true,
+                        sameUserNewSessionIdResetsAndNotifies: true,
                         signOutClearsWithoutNotify: true,
                         dupNullSkippedClear: true,
                         nullRefreshClearsBackToNotPending: true,
@@ -1623,12 +1647,15 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
                           remountSameUserNoReset: true,
                           unmountedSwitchBlocksExemptLeak: true,
                           unmountedRefetchSwitchResetsMidFlightAndDropsOn503: true,
+                          sameUserNewSessionIdResetsAndDropsOn503: true,
+                          atomRefetchSameUserNewSessionIdDropsOn503: true,
                           remountAfterSwitchWithoutSignalResets: true,
                           unmountedSignoutRefetchClearsWithoutFetch: true,
                           unauthNullDoesNotMatchNullCacheExempt: true,
                       }
                     : h.phase === 'ssr-isolation'
                       ? {
+                            ssrOnMountSkippedSignal: true,
                             ssrActionRefetchNoop: true,
                             ssrScopedFetchNoop: true,
                             ssrColdStaysNull: true,
@@ -1637,7 +1664,7 @@ function modelControllerTransitions(h: ControllerTransitionHistory): readonly En
                             ssrExemptFallbackBlocked: true,
                             ssrExplicitStatusAllowed: true,
                         }
-                      : { unmountCleansUpSync: true },
+                      : { unmountCleansUpAndWaitsForStaleRefresh: true },
         ],
     ]
 }
@@ -1669,7 +1696,7 @@ function reachController(h: ControllerTransitionHistory): readonly ControllerSta
     return ['lifecycle-transitions']
 }
 
-type MockSessionState = AuthQueryState<{ user: { id: string } }>
+type MockSessionState = AuthQueryState<{ user: { id: string }; session?: { id: string } }>
 type MockError = NonNullable<MockSessionState['error']>
 const makeError = (status: number, message: string): MockError => new BetterFetchError(status, 'Err', { message })
 const makeRequest = (): Parameters<NonNullable<BetterFetchOption['onError']>>[0]['request'] => ({
@@ -1716,6 +1743,17 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     useRegexExempt: false,
                     docAccepted: true,
                     routeKind: 'traversal-root-star',
+                }),
+            },
+            {
+                name: 'invalid-wildcard-prefix',
+                enters: [],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'meta-and-helpers',
+                    useRootExempt: false,
+                    useRegexExempt: false,
+                    docAccepted: false,
+                    routeKind: 'invalid-wildcard',
                 }),
             },
             {
@@ -1815,8 +1853,27 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     useRootExempt: false,
                 }),
             },
+            {
+                name: 'lifecycle-unmounted-signal',
+                enters: ['lifecycle-transitions'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'store-lifecycle',
+                    phase: 'unmounted-signal',
+                    useRootExempt: false,
+                }),
+            },
+            {
+                name: 'lifecycle-unmount-cleanup',
+                enters: ['lifecycle-transitions'],
+                build: (): ControllerTransitionHistory => ({
+                    op: 'store-lifecycle',
+                    phase: 'unmount-cleanup',
+                    useRootExempt: false,
+                }),
+            },
         ],
     },
+    work: { ratio: 1.1 },
     reached: reachController,
     model: modelControllerTransitions,
     driver: async (h, observe) => {
@@ -1909,6 +1966,13 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     return mods.client.isConsentExemptPath('/anything/here', null, {
                         exemptPaths: h.useRootExempt ? ['/a/../*'] : [],
                     })
+                if (h.routeKind === 'invalid-wildcard') {
+                    return (
+                        mods.client.isConsentExemptPath('/en/legal/terms', null, {
+                            exemptPaths: [...Array.from({ length: 60 }, () => '//admin/*'), 'admin/*', '/a/%2e%2e/*'],
+                        }) || mods.client.isConsentExemptPath('/admin/users', null, { exemptPaths: ['//admin/*'] })
+                    )
+                }
                 if (h.routeKind === 'invalid-doc-path') {
                     const badDocStatus: ConsentStatus<'terms'> = {
                         ...statusObj,
@@ -1985,9 +2049,13 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     observe('unauth', { unauthInit })
                     return
                 }
-                const bindAuthUnauth =
-                    !atomsUnauth.consentStatus.value.isPending && (atomsUnauth.$consentEpoch?.value ?? -1) === 1
                 const unauthAtom = atomsUnauth.consentStatus
+                const bindAuthUnauth =
+                    !unauthAtom.value.isPending &&
+                    typeof unauthAtom.value.isRefetching === 'boolean' &&
+                    !unauthAtom.value.isRefetching &&
+                    typeof unauthAtom.value.refetch === 'function' &&
+                    (atomsUnauth.$consentEpoch?.value ?? -1) === 1
                 const unsubUnauth = unauthAtom.subscribe(() => {})
                 unauthAtom.set({
                     ...unauthAtom.get(),
@@ -2002,7 +2070,9 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     setCount++
                     origSet(val)
                 }
-                await unauthAtom.get().refetch()
+                if (typeof unauthAtom.get().refetch === 'function') {
+                    await unauthAtom.get().refetch()
+                }
                 const after = { ...unauthAtom.value }
                 unsubUnauth()
                 cleanStores(unauthAtom, atomsUnauth.$consentSignal)
@@ -2131,15 +2201,104 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     notify: () => {},
                     listen: () => {},
                 })
-                const bindAuthPending = atoms.consentStatus.value.isPending && (atoms.$consentEpoch?.value ?? -1) === 0
+                const initialAtom = atoms.consentStatus.value
+                const bindAuthPending =
+                    initialAtom.data === null &&
+                    initialAtom.error === null &&
+                    initialAtom.isPending &&
+                    typeof initialAtom.isRefetching === 'boolean' &&
+                    !initialAtom.isRefetching &&
+                    typeof initialAtom.refetch === 'function' &&
+                    (atoms.$consentEpoch?.value ?? -1) === 0
                 let pendingAutoSkipped: boolean | undefined
+                let mountImmediateRefetchSingleFetch: boolean | undefined
+                let autoMountFetchesWithoutSignal: boolean | undefined
+                let getDuringUnmountDelaySkipsAutoFetch: boolean | undefined
                 if (h.checkMountAutoSkip) {
                     const unsub = atoms.consentStatus.subscribe(() => {})
                     atoms.$consentSignal.set(!atoms.$consentSignal.get())
                     await Promise.resolve()
+                    await Promise.resolve()
                     pendingAutoSkipped = fetchCount === 0
                     unsub()
                     cleanStores(atoms.consentStatus)
+
+                    let immediateFetches = 0
+                    const immFetch = (async (_url: string, opts?: BetterFetchOption) => {
+                        immediateFetches++
+                        await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
+                        await opts?.onSuccess?.({
+                            data: sampleTermsStatus,
+                        } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                        return { data: sampleTermsStatus, error: null }
+                    }) as unknown as FetchFn
+                    const immAtoms = plugin.getAtoms(immFetch)
+                    const immSess = atom<MockSessionState>({
+                        data: { user: { id: 'u_imm' }, session: { id: 's_imm' } },
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                        refetch: async () => {},
+                    })
+                    const immActions = plugin.getActions(immFetch, {
+                        atoms: { ...immAtoms, session: immSess, $sessionSignal: atom(false) },
+                        notify: () => {},
+                        listen: () => {},
+                    })
+                    const unsubImm = immAtoms.consentStatus.subscribe(() => {})
+                    await immActions.consent.refetch()
+                    await Promise.resolve()
+                    await Promise.resolve()
+                    mountImmediateRefetchSingleFetch = immediateFetches === 1
+                    unsubImm()
+                    cleanStores(immAtoms.consentStatus, immAtoms.$consentSignal)
+
+                    let autoFetches = 0
+                    const autoFetch = (async (_url: string, opts?: BetterFetchOption) => {
+                        autoFetches++
+                        await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
+                        await opts?.onSuccess?.({
+                            data: sampleTermsStatus,
+                        } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                        return { data: sampleTermsStatus, error: null }
+                    }) as unknown as FetchFn
+                    const autoAtoms = plugin.getAtoms(autoFetch)
+                    plugin.getActions(autoFetch, {
+                        atoms: { ...autoAtoms, session: immSess, $sessionSignal: atom(false) },
+                        notify: () => {},
+                        listen: () => {},
+                    })
+                    const unsubAuto = autoAtoms.consentStatus.subscribe(() => {})
+                    await Promise.resolve()
+                    await Promise.resolve()
+                    await Promise.resolve()
+                    await Promise.resolve()
+                    autoMountFetchesWithoutSignal = autoFetches === 1 && autoAtoms.consentStatus.value.data !== null
+                    unsubAuto()
+                    cleanStores(autoAtoms.consentStatus, autoAtoms.$consentSignal)
+
+                    let getFetches = 0
+                    const getFetch = (async (_url: string, opts?: BetterFetchOption) => {
+                        getFetches++
+                        await opts?.onSuccess?.({
+                            data: sampleTermsStatus,
+                        } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                        return { data: sampleTermsStatus, error: null }
+                    }) as unknown as FetchFn
+                    const getAtoms = plugin.getAtoms(getFetch)
+                    plugin.getActions(getFetch, {
+                        atoms: { ...getAtoms, session: immSess, $sessionSignal: atom(false) },
+                        notify: () => {},
+                        listen: () => {},
+                    })
+                    void getAtoms.consentStatus.get()
+                    await Promise.resolve()
+                    await Promise.resolve()
+                    getAtoms.$consentSignal.set(!getAtoms.$consentSignal.get())
+                    await Promise.resolve()
+                    await Promise.resolve()
+                    getDuringUnmountDelaySkipsAutoFetch = getFetches === 0
+                    cleanStores(getAtoms.consentStatus, getAtoms.$consentSignal)
                 }
                 let settledBeforeGate = false
                 const manualPromise = actions.consent.refetch().then(() => {
@@ -2249,6 +2408,15 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     ...(pendingAutoSkipped !== undefined ? { pendingAutoSkipped } : {}),
                     refetchAwaitsResult: !settledBeforeGate && resolvedInMock,
                     fetchMethodIsGet: lastMethod === 'GET',
+                    ...(h.checkMountAutoSkip
+                        ? {
+                              authQuerySymbol:
+                                  Reflect.get(atoms.consentStatus, Symbol.for('better-auth:auth-query')) === true,
+                              mountImmediateRefetchSingleFetch,
+                              autoMountFetchesWithoutSignal,
+                              getDuringUnmountDelaySkipsAutoFetch,
+                          }
+                        : {}),
                     queryPersistence: {
                         actionQuerySent,
                         signalResyncKeepsQuery,
@@ -2263,12 +2431,12 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             }
 
             if (h.op === 'fetch-and-race') {
-                let mode: 'resolve' | 'hold' | 'http-error' | 'reject' = h.fetchMode
+                let mode: 'resolve' | 'resolve-direct' | 'hold' | 'http-error' | 'http-401' | 'reject' = h.fetchMode
                 let cbEvents: string[] = []
-                let holdFireRequest!: () => Promise<void>
-                let holdResolve!: (v: { data: ConsentStatus<'terms'>; error: null }) => void
-                let holdReject!: (e: Error) => void
-                let holdRejectPlain!: (e: Error) => void
+                let holdFireRequest: (() => Promise<void>) | undefined
+                let holdResolve: ((v: { data: ConsentStatus<'terms'>; error: null }) => void) | undefined
+                let holdReject: ((e: Error) => void) | undefined
+                let holdRejectPlain: ((e: Error) => void) | undefined
                 let skipErrCb = false
 
                 const cbFetch = (async (_url: string, opts?: BetterFetchOption) => {
@@ -2310,15 +2478,27 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                             }
                         })
                     }
-                    if (mode === 'http-error') {
+                    if (mode === 'http-error' || mode === 'http-401') {
+                        const status = mode === 'http-401' ? 401 : 500
+                        const msg = mode === 'http-401' ? 'unauth' : 'http boom'
+                        await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
                         await opts?.onError?.({
                             request: makeRequest(),
-                            error: makeError(500, 'http boom'),
-                            response: new Response(null, { status: 500 }),
+                            error: makeError(status, msg),
+                            response: new Response(null, { status }),
                         })
-                        return { data: null, error: makeError(500, 'http boom') }
+                        return { data: null, error: makeError(status, msg) }
                     }
-                    if (mode === 'reject') throw new Error('current boom')
+                    if (mode === 'reject') {
+                        await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
+                        throw new Error('current boom')
+                    }
+                    if (mode === 'resolve-direct') {
+                        await opts?.onSuccess?.({
+                            data: sampleTermsStatus,
+                        } as Parameters<NonNullable<BetterFetchOption['onSuccess']>>[0])
+                        return { data: sampleTermsStatus, error: null }
+                    }
                     await opts?.onRequest?.({} as Parameters<NonNullable<BetterFetchOption['onRequest']>>[0])
                     await opts?.onSuccess?.({
                         data: sampleTermsStatus,
@@ -2347,6 +2527,10 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 mode = h.fetchMode
                 await actions.consent.refetch().catch(() => {})
                 const stAfterFetch = atoms.consentStatus.get()
+                const afterFetchClean =
+                    !stAfterFetch.isPending &&
+                    !stAfterFetch.isRefetching &&
+                    (h.fetchMode !== 'resolve' || stAfterFetch.error === null)
                 let fetchError: string | null = null
                 if (h.fetchMode === 'http-error') {
                     const errObj = stAfterFetch.error as { error?: { message?: unknown } } | null
@@ -2358,17 +2542,69 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 const actionExemptExplicit = actions.consent.isExemptPath('/terms', sampleTermsStatus)
                 const actionExemptFallback = actions.consent.isExemptPath('/terms')
 
-                // Verify onRequest sets isRefetching while in flight and reset clean state
+                // Verify onRequest sets isPending: true when data is null and false when data exists,
+                // plus 500 preserves data while 401 clears data.
+                mode = 'resolve'
+                await actions.consent.refetch()
+                mode = 'http-error'
+                await actions.consent.refetch()
+                const serverErrorKeepsData = atoms.consentStatus.get().data !== null
+                mode = 'http-401'
+                await actions.consent.refetch()
+                const unauthorizedClearsData = atoms.consentStatus.get().data === null
+                mode = 'resolve-direct'
+                await actions.consent.refetch()
+                const directSuccessState = atoms.consentStatus.value
+                const directSuccessClearsError =
+                    directSuccessState.data !== null &&
+                    directSuccessState.error === null &&
+                    !directSuccessState.isPending &&
+                    !directSuccessState.isRefetching
+                mode = 'http-401'
+                await actions.consent.refetch()
+
+                holdFireRequest = undefined
+                holdResolve = undefined
+                mode = 'hold'
+                const curDoneNull = actions.consent.refetch()
+                await Promise.resolve()
+                let pendingWhenNull = false
+                if (typeof holdFireRequest === 'function') {
+                    await (holdFireRequest as () => Promise<void>)()
+                    const pendingSt = atoms.consentStatus.get()
+                    pendingWhenNull = pendingSt.isPending && pendingSt.isRefetching && pendingSt.error === null
+                }
+                if (typeof holdResolve === 'function') {
+                    ;(holdResolve as (v: { data: ConsentStatus<'terms'>; error: null }) => void)({
+                        data: sampleTermsStatus,
+                        error: null,
+                    })
+                }
+                await curDoneNull
+
+                holdFireRequest = undefined
+                holdResolve = undefined
                 mode = 'hold'
                 const curDone = actions.consent.refetch()
                 await Promise.resolve()
-                await holdFireRequest()
-                const onRequestSetsRefetching = atoms.consentStatus.get().isRefetching
-                holdResolve({ data: sampleTermsStatus, error: null })
+                let onRequestSetsRefetching = false
+                let onRequestSetsPendingOnlyWhenNull = false
+                if (typeof holdFireRequest === 'function') {
+                    await (holdFireRequest as () => Promise<void>)()
+                    onRequestSetsRefetching = atoms.consentStatus.get().isRefetching
+                    onRequestSetsPendingOnlyWhenNull = pendingWhenNull && !atoms.consentStatus.get().isPending
+                }
+                if (typeof holdResolve === 'function') {
+                    ;(holdResolve as (v: { data: ConsentStatus<'terms'>; error: null }) => void)({
+                        data: sampleTermsStatus,
+                        error: null,
+                    })
+                }
                 await curDone
 
                 let raceClean = false
                 if (h.raceMode === 'overlap-success') {
+                    holdResolve = undefined
                     mode = 'hold'
                     const req1Done = actions.consent.refetch().catch(() => {})
                     const req1Resolve = holdResolve
@@ -2379,19 +2615,30 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     const req2Won = atoms.consentStatus.get().data?.documents[0]?.document === 'terms'
                     cbEvents = []
                     const beforeStale = cbEvents.length
-                    req1Resolve({ data: sampleTermsStatus, error: null })
+                    if (typeof req1Resolve === 'function') {
+                        ;(req1Resolve as (v: { data: ConsentStatus<'terms'>; error: null }) => void)({
+                            data: sampleTermsStatus,
+                            error: null,
+                        })
+                    }
                     await req1Done
-                    raceClean = req2Ran && req2Won && cbEvents.length === beforeStale
+                    raceClean =
+                        typeof req1Resolve === 'function' && req2Ran && req2Won && cbEvents.length === beforeStale
                 } else if (h.raceMode === 'overlap-reject') {
+                    holdReject = undefined
                     mode = 'hold'
                     const reqADone = atoms.consentStatus.get().refetch()
                     const rejectA = holdReject
                     mode = 'resolve'
                     await actions.consent.refetch()
-                    rejectA(new Error('late reject'))
+                    if (typeof rejectA === 'function') {
+                        ;(rejectA as (e: Error) => void)(new Error('late reject'))
+                    }
                     await reqADone
-                    raceClean = atoms.consentStatus.get().error === null
+                    raceClean = typeof rejectA === 'function' && atoms.consentStatus.get().error === null
                 } else if (h.raceMode === 'epoch-stale-success') {
+                    holdFireRequest = undefined
+                    holdResolve = undefined
                     mode = 'hold'
                     const done = actions.consent.refetch()
                     const fire = holdFireRequest
@@ -2403,12 +2650,26 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                         isRefetching: false,
                         refetch: async () => {},
                     })
-                    await fire()
-                    resolve({ data: sampleTermsStatus, error: null })
+                    if (typeof fire === 'function') {
+                        await (fire as () => Promise<void>)()
+                    }
+                    if (typeof resolve === 'function') {
+                        ;(resolve as (v: { data: ConsentStatus<'terms'>; error: null }) => void)({
+                            data: sampleTermsStatus,
+                            error: null,
+                        })
+                    }
                     await done
                     const st = atoms.consentStatus.get()
-                    raceClean = st.data === null && st.error === null && !st.isPending && !st.isRefetching
+                    raceClean =
+                        typeof fire === 'function' &&
+                        typeof resolve === 'function' &&
+                        st.data === null &&
+                        st.error === null &&
+                        !st.isPending &&
+                        !st.isRefetching
                 } else if (h.raceMode === 'epoch-stale-error') {
+                    holdReject = undefined
                     mode = 'hold'
                     const done = actions.consent.refetch()
                     const reject = holdReject
@@ -2419,10 +2680,13 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                         isRefetching: false,
                         refetch: async () => {},
                     })
-                    reject(new Error('epoch stale onError'))
+                    if (typeof reject === 'function') {
+                        ;(reject as (e: Error) => void)(new Error('epoch stale onError'))
+                    }
                     await done
-                    raceClean = atoms.consentStatus.get().error === null
+                    raceClean = typeof reject === 'function' && atoms.consentStatus.get().error === null
                 } else if (h.raceMode === 'epoch-stale-throw') {
+                    holdRejectPlain = undefined
                     mode = 'hold'
                     skipErrCb = true
                     const done = actions.consent.refetch()
@@ -2434,9 +2698,11 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                         isRefetching: false,
                         refetch: async () => {},
                     })
-                    reject(new Error('epoch stale throw'))
+                    if (typeof reject === 'function') {
+                        ;(reject as (e: Error) => void)(new Error('epoch stale throw'))
+                    }
                     await done
-                    raceClean = atoms.consentStatus.get().error === null
+                    raceClean = typeof reject === 'function' && atoms.consentStatus.get().error === null
                 } else {
                     atoms.consentStatus.set({
                         ...atoms.consentStatus.get(),
@@ -2472,8 +2738,13 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 cleanStores(atoms.$consentSignal)
                 observe('race', {
                     onRequestSetsRefetching,
+                    onRequestSetsPendingOnlyWhenNull,
+                    afterFetchClean,
+                    directSuccessClearsError,
                     fetchError,
                     fetchHasData,
+                    unauthorizedClearsData,
+                    serverErrorKeepsData,
                     raceClean,
                     actionExemptExplicit,
                     actionExemptFallback,
@@ -2486,29 +2757,129 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 const unmAtoms = plugin.getAtoms(okFetch)
                 const unmHooks = new Set<() => void>()
                 let unmNotify = 0
-                const unmSession = atom<MockSessionState>({
-                    data: { user: { id: 'u1' } },
+                let consentFetches = 0
+                let sessionRefreshMode: 'ok-u2' | 'signout' | 'fail-error' | 'reject' = 'ok-u2'
+                let unmSession!: ReturnType<typeof atom<MockSessionState>>
+                const unmSessionRefetch = async () => {
+                    if (sessionRefreshMode === 'reject') {
+                        throw new Error('session refresh failed')
+                    }
+                    if (sessionRefreshMode === 'fail-error') {
+                        unmSession.set({
+                            data: { user: { id: 'u1' }, session: { id: 's1' } },
+                            error: makeError(500, 'session error'),
+                            isPending: false,
+                            isRefetching: false,
+                            refetch: unmSessionRefetch,
+                        })
+                        return
+                    }
+                    if (sessionRefreshMode === 'signout') {
+                        unmSession.set({
+                            data: null,
+                            error: null,
+                            isPending: false,
+                            isRefetching: false,
+                            refetch: unmSessionRefetch,
+                        })
+                        return
+                    }
+                    unmSession.set({
+                        data: { user: { id: 'u2' }, session: { id: 's2' } },
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                        refetch: unmSessionRefetch,
+                    })
+                }
+                unmSession = atom<MockSessionState>({
+                    data: { user: { id: 'u1' }, session: { id: 's1' } },
                     error: null,
                     isPending: false,
                     isRefetching: true,
-                    refetch: async () => {},
+                    refetch: unmSessionRefetch,
                 })
-                plugin.getActions(okFetch, {
-                    atoms: { ...unmAtoms, session: unmSession, $sessionSignal: atom(false) },
+                const countingFetch = (async (_url: string, opts?: BetterFetchOption) => {
+                    consentFetches++
+                    return okFetch('/consent/status', opts)
+                }) as unknown as FetchFn
+                const unmStatusAtoms = plugin.getAtoms(countingFetch)
+                const unmActions = plugin.getActions(countingFetch, {
+                    atoms: { ...unmStatusAtoms, session: unmSession, $sessionSignal: atom(false) },
                     notify: (n: string) => {
                         if (n === '$consentSignal') unmNotify++
                     },
                     listen: (_n: string, fn: () => void) => unmHooks.add(fn),
                 })
+
+                // Unmounted $sessionSignal marks session stale, resets cache, and blocks remount notification until settled
                 for (const fn of unmHooks) fn()
                 for (const fn of unmHooks) fn()
-                const epBefore = unmAtoms.$consentEpoch?.get() ?? -1
-                const unsubUnm = unmAtoms.$consentSignal.subscribe(() => {})
-                const unmountedSignalIgnoredWhenPendingFalse =
-                    unmNotify === 1 && (unmAtoms.$consentEpoch?.get() ?? -1) === epBefore
+                const epAfterSignal = unmStatusAtoms.$consentEpoch?.get() ?? -1
+                const unsubUnm = unmStatusAtoms.$consentSignal.subscribe(() => {})
+                const blockedWhileRefetching =
+                    unmNotify === 0 && (unmStatusAtoms.$consentEpoch?.get() ?? -1) === epAfterSignal
+                unmSession.set({
+                    data: { user: { id: 'u1' }, session: { id: 's1' } },
+                    error: makeError(500, 'err'),
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: unmSessionRefetch,
+                })
+                const unmountedErrorSessionKeepsStale = unmNotify === 0
+                unmSession.set({
+                    data: { user: { id: 'u1' }, session: { id: 's1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: unmSessionRefetch,
+                })
+                const staleSignalResetsAndWaitsUntilSettled =
+                    blockedWhileRefetching &&
+                    epAfterSignal === 1 &&
+                    unmNotify === 1 &&
+                    (unmStatusAtoms.$consentEpoch?.get() ?? -1) === 2
                 unsubUnm()
-                cleanStores(unmAtoms.$consentSignal)
-                observe('lifecycle', { unmountedSignalIgnoredWhenPendingFalse })
+                cleanStores(unmStatusAtoms.consentStatus, unmStatusAtoms.$consentSignal)
+
+                // Manual refetch after unmounted $sessionSignal fails closed on session refresh error/throw
+                for (const fn of unmHooks) fn()
+                sessionRefreshMode = 'fail-error'
+                await unmActions.consent.refetch()
+                sessionRefreshMode = 'reject'
+                await unmStatusAtoms.consentStatus.value.refetch()
+                cleanStores(unmStatusAtoms.consentStatus, unmStatusAtoms.$consentSignal)
+                const unmountedManualRefetchFailsClosedOnError =
+                    consentFetches === 0 && unmStatusAtoms.consentStatus.value.data === null
+
+                // Manual refetch after unmounted $sessionSignal sign-out skips /consent/status fetch and clears pending
+                sessionRefreshMode = 'signout'
+                await unmStatusAtoms.consentStatus.value.refetch()
+                cleanStores(unmStatusAtoms.consentStatus, unmStatusAtoms.$consentSignal)
+                const unmountedManualRefetchSignoutSkipsConsentFetch =
+                    consentFetches === 0 &&
+                    unmStatusAtoms.consentStatus.value.data === null &&
+                    !unmStatusAtoms.consentStatus.value.isPending
+
+                // Manual refetch after unmounted $sessionSignal switch refreshes session then fetches new user consent
+                for (const fn of unmHooks) fn()
+                sessionRefreshMode = 'ok-u2'
+                await unmActions.consent.refetch({ query: { locale: 'ja' } })
+                const syncedExemptAfterRefetch = unmActions.consent.isExemptPath('/terms')
+                const unmountedManualRefetchSyncsSession =
+                    consentFetches === 1 &&
+                    syncedExemptAfterRefetch &&
+                    unmStatusAtoms.consentStatus.value.data !== null &&
+                    !unmStatusAtoms.consentStatus.value.isPending
+
+                cleanStores(unmAtoms.$consentSignal, unmStatusAtoms.consentStatus, unmStatusAtoms.$consentSignal)
+                observe('lifecycle', {
+                    staleSignalResetsAndWaitsUntilSettled,
+                    unmountedErrorSessionKeepsStale,
+                    unmountedManualRefetchSyncsSession,
+                    unmountedManualRefetchFailsClosedOnError,
+                    unmountedManualRefetchSignoutSkipsConsentFetch,
+                })
                 return
             }
 
@@ -2560,10 +2931,19 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     refetch: async () => {},
                 })
                 const unsub2 = lifeAtoms.$consentSignal.subscribe(() => {})
-                const unmountCleansUpSync = unsubWorked && ep() === epBeforeRemount && lifeNotify === notifyBefore + 1
+                const waitedWhileStale = ep() === epBeforeRemount && lifeNotify === notifyBefore
+                lifeSession.set({
+                    data: { user: { id: 'after_unmount' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const unmountCleansUpAndWaitsForStaleRefresh =
+                    unsubWorked && waitedWhileStale && ep() === epBeforeRemount + 1 && lifeNotify === notifyBefore + 1
                 unsub2()
                 cleanStores(lifeAtoms.$consentSignal)
-                observe('lifecycle', { unmountCleansUpSync })
+                observe('lifecycle', { unmountCleansUpAndWaitsForStaleRefresh })
                 return
             }
 
@@ -2678,6 +3058,7 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 cleanStores(swAtoms.$consentSignal)
 
                 // Switch to u2 while unmounted without $sessionSignal -> isExemptPath blocks u1 leak
+                const epBeforeU2Switch = swEp()
                 swSession.set({
                     data: { user: { id: 'u2' } },
                     error: null,
@@ -2706,17 +3087,110 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 await refetchPromise
                 const unmountedRefetchSwitchResetsMidFlightAndDropsOn503 =
                     midFlightResetPending &&
-                    swEp() === epBeforeUnmRefetch + 1 &&
+                    swEp() === epBeforeU2Switch + 1 &&
+                    swEp() === epBeforeUnmRefetch &&
                     swAtoms.consentStatus.get().data === null &&
                     !swActions.consent.isExemptPath('/terms')
 
-                // Restore sample data for u2, unmount, silent switch to u3, remount clears data & bumps epoch
+                // Same user with new session.id while unmounted resets on 503 via both action refetch and atom refetch
+                failFetch = false
+                const sameUserAtoms = plugin.getAtoms(switchFetch)
+                const sameUserSess = atom<MockSessionState>({
+                    data: { user: { id: 'u1' }, session: { id: 's1' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const sameUserActions = plugin.getActions(switchFetch, {
+                    atoms: { ...sameUserAtoms, session: sameUserSess, $sessionSignal: atom(false) },
+                    notify: () => {},
+                    listen: () => {},
+                })
+                await sameUserActions.consent.refetch()
+                const loadedS1 = sameUserAtoms.consentStatus.get().data !== null
+                sameUserSess.set({
+                    data: { user: { id: 'u1' }, session: { id: 's2' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                const blockedOnSessionSwitch = !sameUserActions.consent.isExemptPath('/terms')
+                failFetch = true
+                await sameUserActions.consent.refetch()
+                const sameUserNewSessionIdResetsAndDropsOn503 =
+                    loadedS1 &&
+                    blockedOnSessionSwitch &&
+                    sameUserAtoms.consentStatus.get().data === null &&
+                    !sameUserActions.consent.isExemptPath('/terms')
+
+                // Restore data on s2, mutate session value in place (without onSet), then call useConsentStatus.get().refetch() directly
+                failFetch = false
+                await sameUserActions.consent.refetch()
+                cleanStores(sameUserAtoms.consentStatus, sameUserAtoms.$consentSignal)
+                const loadedS2 = sameUserAtoms.consentStatus.value.data !== null
+                const epBeforeInPlaceSwitch = sameUserAtoms.$consentEpoch?.get() ?? -1
+                let sawPendingOnInPlaceSwitch = false
+                const unsubPendingInPlace = onSet(sameUserAtoms.consentStatus, ({ newValue }) => {
+                    if (newValue.isPending) sawPendingOnInPlaceSwitch = true
+                })
+                ;(sameUserSess as { value: MockSessionState }).value = {
+                    data: { user: { id: 'u1' }, session: { id: 's3' } },
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                }
+                failFetch = true
+                await sameUserAtoms.consentStatus.value.refetch()
+                unsubPendingInPlace()
+                const droppedInPlace503 =
+                    sawPendingOnInPlaceSwitch &&
+                    (sameUserAtoms.$consentEpoch?.get() ?? -1) === epBeforeInPlaceSwitch + 1 &&
+                    sameUserAtoms.consentStatus.value.data === null &&
+                    !sameUserActions.consent.isExemptPath('/terms')
+                // Restore data on s3, then transition to errorful null session (ignored by onSet) and refetch to exercise controller.clear()
+                failFetch = false
+                await sameUserAtoms.consentStatus.value.refetch()
+                cleanStores(sameUserAtoms.consentStatus, sameUserAtoms.$consentSignal)
+                const loadedS3 = sameUserAtoms.consentStatus.value.data !== null
+                const epBeforeErrorSignout = sameUserAtoms.$consentEpoch?.get() ?? -1
+                const fetchesBeforeErrorSignout = fetchCalls
+                let sawPendingOnErrorSignout = false
+                const unsubPendingClear = onSet(sameUserAtoms.consentStatus, ({ newValue }) => {
+                    if (newValue.isPending) sawPendingOnErrorSignout = true
+                })
+                sameUserSess.set({
+                    data: null,
+                    error: makeError(401, 'unauth'),
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
+                })
+                await sameUserActions.consent.refetch()
+                unsubPendingClear()
+                const atomRefetchSameUserNewSessionIdDropsOn503 =
+                    loadedS2 &&
+                    droppedInPlace503 &&
+                    loadedS3 &&
+                    !sawPendingOnErrorSignout &&
+                    (sameUserAtoms.$consentEpoch?.get() ?? -1) === epBeforeErrorSignout + 1 &&
+                    fetchCalls === fetchesBeforeErrorSignout &&
+                    sameUserAtoms.consentStatus.value.data === null &&
+                    !sameUserAtoms.consentStatus.value.isPending &&
+                    !sameUserActions.consent.isExemptPath('/terms')
+                failFetch = false
+                cleanStores(sameUserAtoms.consentStatus, sameUserAtoms.$consentSignal)
+
+                // Restore sample data for u2, unmount, silent switch to u3 -> onSet resets immediately before remount
                 failFetch = false
                 unsubSw = swAtoms.$consentSignal.subscribe(() => {})
                 await swActions.consent.refetch()
                 const loadedU2 = swAtoms.consentStatus.get().data !== null
                 unsubSw()
-                cleanStores(swAtoms.$consentSignal)
+                cleanStores(swAtoms.consentStatus, swAtoms.$consentSignal)
+                const epBeforeU3Switch = swEp()
                 swSession.set({
                     data: { user: { id: 'u3' } },
                     error: null,
@@ -2724,15 +3198,21 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     isRefetching: false,
                     refetch: async () => {},
                 })
-                const epBeforeU3Remount = swEp()
+                const resetImmediatelyOnSwitch =
+                    swEp() === epBeforeU3Switch + 1 && swAtoms.consentStatus.value.data === null
                 unsubSw = swAtoms.$consentSignal.subscribe(() => {})
                 const remountAfterSwitchWithoutSignalResets =
-                    loadedU2 && swEp() === epBeforeU3Remount + 1 && swAtoms.consentStatus.get().data === null
+                    loadedU2 && resetImmediatelyOnSwitch && swAtoms.consentStatus.get().data === null
                 await swActions.consent.refetch()
                 unsubSw()
-                cleanStores(swAtoms.$consentSignal)
+                cleanStores(swAtoms.consentStatus, swAtoms.$consentSignal)
 
-                // Silent sign-out while unmounted followed by manual refetch clears without issuing HTTP fetch
+                // Silent sign-out while unmounted clears immediately via onSet, and manual refetch emits zero fetches
+                const epBeforeUnmSignout = swEp()
+                let signoutSawPendingFlash = false
+                const unsubFlash = onSet(swAtoms.consentStatus, ({ newValue }) => {
+                    if (newValue.isPending) signoutSawPendingFlash = true
+                })
                 swSession.set({
                     data: null,
                     error: null,
@@ -2740,20 +3220,29 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     isRefetching: false,
                     refetch: async () => {},
                 })
-                const fetchesBeforeSignout = fetchCalls
-                const epBeforeUnmSignout = swEp()
-                let signoutSawPendingFlash = false
-                const unsubFlash = swAtoms.consentStatus.listen((s) => {
-                    if (s.isPending) signoutSawPendingFlash = true
+                const clearedImmediatelyOnSet =
+                    swEp() === epBeforeUnmSignout + 1 &&
+                    !swAtoms.consentStatus.value.isPending &&
+                    swAtoms.consentStatus.value.data === null
+                swSession.set({
+                    data: null,
+                    error: null,
+                    isPending: false,
+                    isRefetching: false,
+                    refetch: async () => {},
                 })
+                const dupNullDidNotReset = swEp() === epBeforeUnmSignout + 1
+                const fetchesBeforeSignout = fetchCalls
                 await swActions.consent.refetch()
                 unsubFlash()
                 const unmountedSignoutRefetchClearsWithoutFetch =
                     !signoutSawPendingFlash &&
+                    clearedImmediatelyOnSet &&
+                    dupNullDidNotReset &&
                     fetchCalls === fetchesBeforeSignout &&
                     swEp() === epBeforeUnmSignout + 1 &&
-                    !swAtoms.consentStatus.get().isPending &&
-                    swAtoms.consentStatus.get().data === null
+                    !swAtoms.consentStatus.value.isPending &&
+                    swAtoms.consentStatus.value.data === null
 
                 observe('lifecycle', {
                     firstUnmountedUnauthRefetchKeepsEpochZero,
@@ -2764,6 +3253,8 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                     remountSameUserNoReset,
                     unmountedSwitchBlocksExemptLeak,
                     unmountedRefetchSwitchResetsMidFlightAndDropsOn503,
+                    sameUserNewSessionIdResetsAndDropsOn503,
+                    atomRefetchSameUserNewSessionIdDropsOn503,
                     remountAfterSwitchWithoutSignalResets,
                     unmountedSignoutRefetchClearsWithoutFetch,
                     unauthNullDoesNotMatchNullCacheExempt,
@@ -2806,8 +3297,13 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 ssrAtoms.$consentSignal.set(!ssrAtoms.$consentSignal.get())
                 await ssrActions.consent.refetch()
                 const fetchesAfterPrime = ssrFetches
-                // Switch to SSR (window === undefined) and fire $consentSignal -> exercises scopedFetch isServer() guard
+                // Switch to SSR (window === undefined) and verify onMount(consentStatus) and scopedFetch isServer() guards
                 vi.stubGlobal('window', undefined)
+                const ssrMountAtoms = plugin.getAtoms(ssrFetch)
+                const unsubSsrMount = ssrMountAtoms.consentStatus.subscribe(() => {})
+                const ssrOnMountSkippedSignal = ssrMountAtoms.$consentSignal.lc === 0
+                unsubSsrMount()
+                cleanStores(ssrMountAtoms.consentStatus, ssrMountAtoms.$consentSignal)
                 ssrAtoms.$consentSignal.set(!ssrAtoms.$consentSignal.get())
                 await Promise.resolve()
                 unsubSsrStatus()
@@ -2876,6 +3372,7 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 const ssrQueryNotStored = lastColdSsrQuery
 
                 observe('lifecycle', {
+                    ssrOnMountSkippedSignal,
                     ssrActionRefetchNoop,
                     ssrScopedFetchNoop,
                     ssrColdStaysNull,
@@ -2907,13 +3404,22 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
             const pendingIgnored = lifeNotify === 1 && ep() === 0
 
             lifeSession.set({
-                data: { user: { id: 'u2' } },
+                data: { user: { id: 'u2' }, session: { id: 's2a' } },
                 error: null,
                 isPending: false,
                 isRefetching: false,
                 refetch: async () => {},
             })
             const switchUserResetsAndNotifies = ep() === 1 && lifeNotify === 2
+
+            lifeSession.set({
+                data: { user: { id: 'u2' }, session: { id: 's2b' } },
+                error: null,
+                isPending: false,
+                isRefetching: false,
+                refetch: async () => {},
+            })
+            const sameUserNewSessionIdResetsAndNotifies = ep() === 2 && lifeNotify === 3
 
             lifeSession.set({
                 data: null,
@@ -2923,7 +3429,7 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 refetch: async () => {},
             })
             const signOutClearsWithoutNotify =
-                ep() === 2 && !lifeAtoms.consentStatus.get().isPending && lifeNotify === 2
+                ep() === 3 && !lifeAtoms.consentStatus.get().isPending && lifeNotify === 3
 
             lifeSession.set({
                 data: null,
@@ -2932,11 +3438,11 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 isRefetching: false,
                 refetch: async () => {},
             })
-            const dupNullSkippedClear = ep() === 2 && lifeNotify === 2
+            const dupNullSkippedClear = ep() === 3 && lifeNotify === 3
 
             emitSig()
             emitSig()
-            const nullResetPending = ep() === 3 && lifeAtoms.consentStatus.get().isPending
+            const nullResetPending = ep() === 4 && lifeAtoms.consentStatus.get().isPending
             lifeSession.set({
                 data: null,
                 error: null,
@@ -2945,7 +3451,7 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 refetch: async () => {},
             })
             const nullRefreshClearsBackToNotPending =
-                nullResetPending && ep() === 4 && !lifeAtoms.consentStatus.get().isPending && lifeNotify === 2
+                nullResetPending && ep() === 5 && !lifeAtoms.consentStatus.get().isPending && lifeNotify === 3
 
             lifeSession.set({
                 data: { user: { id: 'u1' } },
@@ -2982,6 +3488,7 @@ oracleProperty<ControllerTransitionHistory, readonly Entry[]>({
                 dupSameUserSkipped,
                 pendingIgnored,
                 switchUserResetsAndNotifies,
+                sameUserNewSessionIdResetsAndNotifies,
                 signOutClearsWithoutNotify,
                 dupNullSkippedClear,
                 nullRefreshClearsBackToNotPending,
@@ -3026,6 +3533,7 @@ interface ClientHistory {
     readonly triggerAccountSwitchRace: boolean
     readonly triggerSignOut: boolean
     readonly triggerAcceptRefetch: boolean
+    readonly testDelayedUnmountedRefetch: boolean
 }
 
 const VALID_BCP47_MODEL_TAGS = new Set(['ja', 'en-us', 'es-419', 'zh-hans-cn', 'pt_br'])
@@ -3076,6 +3584,7 @@ const clientHistoryArb: fc.Arbitrary<ClientHistory> = fc.record({
     triggerAccountSwitchRace: fc.boolean(),
     triggerSignOut: fc.boolean(),
     triggerAcceptRefetch: fc.boolean(),
+    testDelayedUnmountedRefetch: weighted([1, fc.constant(true)], [4, fc.constant(false)]),
 })
 
 function modelExempt(pathname: string, localeMode: LocaleMode, useExemptStatus: boolean): boolean {
@@ -3138,6 +3647,26 @@ function modelClient(h: ClientHistory): readonly Entry[] {
         ['hasConsentAccepted', { returned: h.useExemptStatus }],
         ['hasConsentMarketing', { returned: false }],
         ['finalNeedsConsent', expectedNeeds],
+        ...(h.testDelayedUnmountedRefetch
+            ? ([
+                  [
+                      'unmountedDelayedRefetch',
+                      {
+                          actionRequestCount: 1,
+                          actionQuery: '?locale=ja',
+                          actionDataNonNull: true,
+                          actionIsPending: false,
+                          atomRequestCount: 1,
+                          atomQuery: '?locale=ja',
+                          atomDataNonNull: true,
+                          atomIsPending: false,
+                          longUnmountSignoutFetches: 0,
+                          longUnmountSignoutDataNull: true,
+                          longUnmountSignoutPending: false,
+                      },
+                  ],
+              ] as const)
+            : []),
     ]
 }
 
@@ -3151,6 +3680,7 @@ const CLIENT_STATES = [
     'stale-epoch-discarded',
     'signout-cleared',
     'accept-listener-refetched',
+    'unmounted-delayed-refetch',
 ] as const
 
 function withTimeout<T>(promise: Promise<T>, label: string, ms = 80): Promise<T> {
@@ -3215,6 +3745,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAccountSwitchRace: true,
                     triggerSignOut: false,
                     triggerAcceptRefetch: true,
+                    testDelayedUnmountedRefetch: false,
                 }),
             },
             {
@@ -3228,6 +3759,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAccountSwitchRace: false,
                     triggerSignOut: true,
                     triggerAcceptRefetch: false,
+                    testDelayedUnmountedRefetch: false,
                 }),
             },
             {
@@ -3241,6 +3773,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAccountSwitchRace: false,
                     triggerSignOut: false,
                     triggerAcceptRefetch: false,
+                    testDelayedUnmountedRefetch: false,
                 }),
             },
             {
@@ -3254,6 +3787,21 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAccountSwitchRace: false,
                     triggerSignOut: false,
                     triggerAcceptRefetch: false,
+                    testDelayedUnmountedRefetch: false,
+                }),
+            },
+            {
+                name: 'unmounted-delayed-refetch-and-signout',
+                enters: ['unmounted-delayed-refetch'],
+                build: () => ({
+                    pathname: '/legal/terms',
+                    localeMode: 'default',
+                    useExemptStatus: true,
+                    startSignedIn: false,
+                    triggerAccountSwitchRace: false,
+                    triggerSignOut: false,
+                    triggerAcceptRefetch: false,
+                    testDelayedUnmountedRefetch: true,
                 }),
             },
             ...(
@@ -3279,6 +3827,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAccountSwitchRace: false,
                     triggerSignOut: false,
                     triggerAcceptRefetch: false,
+                    testDelayedUnmountedRefetch: false,
                 }),
             })),
             ...(
@@ -3299,6 +3848,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAccountSwitchRace: false,
                     triggerSignOut: false,
                     triggerAcceptRefetch: false,
+                    testDelayedUnmountedRefetch: false,
                 }),
             })),
             ...(
@@ -3329,6 +3879,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
                     triggerAccountSwitchRace: false,
                     triggerSignOut: false,
                     triggerAcceptRefetch: false,
+                    testDelayedUnmountedRefetch: false,
                 }),
             })),
         ],
@@ -3357,6 +3908,7 @@ oracleProperty<ClientHistory, readonly Entry[]>({
             if (h.triggerAcceptRefetch) states.push('accept-listener-refetched')
         }
         if (h.startSignedIn && h.triggerSignOut) states.push('signout-cleared')
+        if (h.testDelayedUnmountedRefetch) states.push('unmounted-delayed-refetch')
         return states
     },
     model: modelClient,
@@ -3538,6 +4090,138 @@ oracleProperty<ClientHistory, readonly Entry[]>({
             } finally {
                 releaseA()
                 unsub?.()
+            }
+
+            if (h.testDelayedUnmountedRefetch) {
+                vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+                try {
+                    const runDelayedRefetchCheck = async (viaAtom: boolean) => {
+                        let reqCount = 0
+                        let lastSearch = ''
+                        const delayedFetch: typeof fetch = async (input) => {
+                            const url =
+                                typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+                            const parsed = new URL(url, 'http://localhost:3000')
+                            if (parsed.pathname.endsWith('/get-session')) {
+                                return new Response(
+                                    JSON.stringify({
+                                        user: { id: 'A', email: 'A@example.com', name: 'A' },
+                                        session: { id: 's_A', userId: 'A' },
+                                    }),
+                                    { status: 200, headers: { 'content-type': 'application/json' } },
+                                )
+                            }
+                            if (parsed.pathname.endsWith('/consent/status')) {
+                                reqCount++
+                                lastSearch = parsed.search
+                                await new Promise<void>((resolve) => {
+                                    setTimeout(resolve, 10)
+                                })
+                                const payload = makeStatusBody(false)
+                                return new Response(JSON.stringify(payload), {
+                                    status: 200,
+                                    headers: {
+                                        'content-type': 'application/json',
+                                        [mods.wire.consentDateHeader]: mods.wire.encodeConsentDates(payload),
+                                    },
+                                })
+                            }
+                            return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+                        }
+                        const dc = createAuthClient({
+                            baseURL: 'http://localhost:3000',
+                            plugins: [mods.client.consentClient()],
+                            fetchOptions: { customFetchImpl: delayedFetch, retry: 0 },
+                            sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+                        })
+                        let resolvedState = { dataNonNull: false, isPending: true }
+                        const p = (
+                            viaAtom
+                                ? dc.useConsentStatus.get().refetch({ query: { locale: 'ja' } })
+                                : dc.consent.refetch({ query: { locale: 'ja' } })
+                        ).then(() => {
+                            const st = dc.useConsentStatus.get()
+                            resolvedState = { dataNonNull: st.data !== null, isPending: st.isPending }
+                        })
+                        await vi.advanceTimersByTimeAsync(1)
+                        await vi.advanceTimersByTimeAsync(10)
+                        await p
+                        cleanStores(dc.$store.atoms.consentStatus, dc.$store.atoms.$consentSignal)
+                        return {
+                            reqCount,
+                            lastSearch,
+                            dataNonNull: resolvedState.dataNonNull,
+                            isPending: resolvedState.isPending,
+                        }
+                    }
+
+                    const actionRes = await runDelayedRefetchCheck(false)
+                    const atomRes = await runDelayedRefetchCheck(true)
+
+                    let longUser: string | null = 'A'
+                    let longConsentFetches = 0
+                    const longFetch: typeof fetch = async (input) => {
+                        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+                        const parsed = new URL(url, 'http://localhost:3000')
+                        if (parsed.pathname.endsWith('/get-session')) {
+                            const sessionBody = longUser
+                                ? {
+                                      user: { id: longUser, email: `${longUser}@example.com`, name: longUser },
+                                      session: { id: `s_${longUser}`, userId: longUser },
+                                  }
+                                : null
+                            return new Response(JSON.stringify(sessionBody), {
+                                status: 200,
+                                headers: { 'content-type': 'application/json' },
+                            })
+                        }
+                        if (parsed.pathname.endsWith('/consent/status')) {
+                            longConsentFetches++
+                            const payload = makeStatusBody(false)
+                            return new Response(JSON.stringify(payload), {
+                                status: 200,
+                                headers: {
+                                    'content-type': 'application/json',
+                                    [mods.wire.consentDateHeader]: mods.wire.encodeConsentDates(payload),
+                                },
+                            })
+                        }
+                        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+                    }
+                    const lc = createAuthClient({
+                        baseURL: 'http://localhost:3000',
+                        plugins: [mods.client.consentClient()],
+                        fetchOptions: { customFetchImpl: longFetch, retry: 0 },
+                        sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+                    })
+                    const lcAtom = lc.$store.atoms.consentStatus as AuthQueryAtom<ConsentStatus<'terms'>>
+                    const unsubLc = lcAtom.subscribe(() => {})
+                    await vi.advanceTimersByTimeAsync(20)
+                    unsubLc()
+                    await vi.advanceTimersByTimeAsync(3500)
+                    longUser = null
+                    lc.$store.notify('$sessionSignal')
+                    const fetchesBeforeLongRefetch = longConsentFetches
+                    await lc.consent.refetch()
+                    const longState = lc.useConsentStatus.get()
+                    cleanStores(lc.$store.atoms.consentStatus, lc.$store.atoms.$consentSignal)
+
+                    observe('unmountedDelayedRefetch', {
+                        actionRequestCount: actionRes.reqCount,
+                        actionQuery: actionRes.lastSearch,
+                        actionDataNonNull: actionRes.dataNonNull,
+                        actionIsPending: actionRes.isPending,
+                        atomRequestCount: atomRes.reqCount,
+                        atomQuery: atomRes.lastSearch,
+                        atomDataNonNull: atomRes.dataNonNull,
+                        atomIsPending: atomRes.isPending,
+                        longUnmountSignoutFetches: longConsentFetches - fetchesBeforeLongRefetch,
+                        longUnmountSignoutDataNull: longState.data === null,
+                        longUnmountSignoutPending: longState.isPending,
+                    })
+                } finally {
+                    vi.useRealTimers()
+                }
             }
         } finally {
             vi.unstubAllGlobals()

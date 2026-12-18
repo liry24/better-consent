@@ -1,9 +1,7 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- Better Auth inference markers and its untyped client store require narrowing. */
-import type { BetterFetchOption } from '@better-fetch/fetch'
 import type { BetterAuthClientPlugin, BetterAuthPlugin, ClientStore } from 'better-auth'
 import type { AuthQueryState } from 'better-auth/client'
-import { useAuthQuery } from 'better-auth/client'
-import { atom, onMount } from 'nanostores'
+import { atom, onMount, onSet } from 'nanostores'
 import type { PreinitializedWritableAtom, WritableAtom } from 'nanostores'
 
 import { consentFetchPlugin } from './client-transport'
@@ -164,7 +162,10 @@ function matchesExemptEntry(candidates: readonly string[], pattern: string | Reg
         if (pattern === '/*') return true
         const prefix = normalizePathname(pattern.slice(0, -2))
         if (prefix === '/') return true
-        return candidates.some((candidate) => candidate === prefix || candidate.startsWith(`${prefix}/`))
+        return (
+            prefix !== null &&
+            candidates.some((candidate) => candidate === prefix || candidate.startsWith(`${prefix}/`))
+        )
     }
     const target = normalizePathname(pattern)
     return candidates.some((candidate) => candidate === target)
@@ -186,15 +187,18 @@ export function isConsentExemptPath<TDoc extends string = string>(
     return false
 }
 
+type SyncBeforeRefetch = () => Promise<boolean> | undefined
+
 interface ConsentController<TDoc extends string> {
     readonly consentStatus: ConsentStatusAtom<TDoc>
-    readonly bindAuth: (next: () => AuthStatus) => void
+    readonly bindAuth: (next: () => AuthStatus, beforeRefetch: SyncBeforeRefetch) => void
     readonly refetch: (queryParams?: ConsentRefetchParams) => Promise<void>
     readonly reset: () => void
     readonly clear: () => void
 }
 
 const defaultAuthStatus = (): AuthStatus => 'pending'
+const defaultSyncBeforeRefetch: SyncBeforeRefetch = () => undefined
 const isServer = () => typeof window === 'undefined'
 
 function createConsentController<TDoc extends string>(
@@ -202,21 +206,12 @@ function createConsentController<TDoc extends string>(
     signal: WritableAtom<boolean>,
     epoch: WritableAtom<number>,
 ): ConsentController<TDoc> {
-    let manual = 0
     let getAuthStatus: () => AuthStatus = defaultAuthStatus
+    let syncBeforeRefetch: SyncBeforeRefetch = defaultSyncBeforeRefetch
     let requestCounter = 0
     let lastQuery: Record<string, unknown> = {}
 
-    const runManual = <T>(fn: () => T): T => {
-        manual++
-        try {
-            return fn()
-        } finally {
-            manual--
-        }
-    }
-
-    const scopedFetch = (async (url: string, options?: BetterFetchOption) => {
+    const runFetch = async (isManual: boolean, nextQuery?: Record<string, unknown>): Promise<void> => {
         if (isServer()) return
         const authStatus = getAuthStatus()
         if (authStatus === 'unauthenticated') {
@@ -236,36 +231,91 @@ function createConsentController<TDoc extends string>(
             }
             return
         }
-        if (authStatus === 'pending' && manual === 0) return
+        if (authStatus === 'pending' && !isManual) return
+        if (nextQuery !== undefined) {
+            lastQuery = nextQuery
+        }
         const startedEpoch = epoch.get()
         const reqId = ++requestCounter
         const isCurrent = () => startedEpoch === epoch.get() && reqId === requestCounter
 
         try {
-            await $fetch(url, {
-                ...options,
-                onSuccess: (event) => (isCurrent() ? options!.onSuccess!(event) : undefined),
-                onError: (event) => (isCurrent() ? options!.onError!(event) : undefined),
-                onRequest: (event) => (isCurrent() ? options!.onRequest!(event) : undefined),
+            await $fetch('/consent/status', {
+                method: 'GET',
+                query: { ...lastQuery },
+                onRequest: () => {
+                    if (!isCurrent()) return
+                    const current = consentStatus.value
+                    consentStatus.set({
+                        ...current,
+                        isPending: current.data === null,
+                        error: null,
+                        isRefetching: true,
+                    })
+                },
+                onSuccess: (event) => {
+                    if (!isCurrent()) return
+                    consentStatus.set({
+                        ...consentStatus.value,
+                        data: event.data as ConsentStatus<TDoc>,
+                        error: null,
+                        isPending: false,
+                        isRefetching: false,
+                    })
+                },
+                onError: (event) => {
+                    if (!isCurrent()) return
+                    const current = consentStatus.value
+                    consentStatus.set({
+                        ...current,
+                        error: event.error,
+                        data: event.error.status === 401 ? null : current.data,
+                        isPending: false,
+                        isRefetching: false,
+                    })
+                },
             })
         } catch (error: unknown) {
-            if (isCurrent()) throw error
+            if (!isCurrent()) return
+            consentStatus.set({
+                ...consentStatus.value,
+                error: error as AuthQueryState<ConsentStatus<TDoc>>['error'],
+                isPending: false,
+                isRefetching: false,
+            })
         }
-    }) as ClientFetch
+    }
 
-    const consentStatus = useAuthQuery<ConsentStatus<TDoc>>(signal, '/consent/status', scopedFetch, () => ({
-        method: 'GET',
-        query: { ...lastQuery },
-    }))
-    const rawRefetch = consentStatus.value.refetch
     const refetch = async (queryParams?: ConsentRefetchParams): Promise<void> => {
         if (isServer()) return
-        if (queryParams !== undefined) {
-            lastQuery = { ...queryParams.query }
-        }
-        await runManual(() => rawRefetch())
+        const nextQuery = queryParams !== undefined ? { ...queryParams.query } : undefined
+        const ready = syncBeforeRefetch()
+        if (ready instanceof Promise && !(await ready)) return
+        await runFetch(true, nextQuery)
     }
-    consentStatus.value.refetch = refetch
+
+    const consentStatus: ConsentStatusAtom<TDoc> = atom({
+        data: null as ConsentStatus<TDoc> | null,
+        error: null as AuthQueryState<ConsentStatus<TDoc>>['error'],
+        isPending: true,
+        isRefetching: false,
+        refetch,
+    })
+    Object.defineProperty(consentStatus, Symbol.for('better-auth:auth-query'), { value: true })
+
+    onMount(consentStatus, () => {
+        if (isServer()) return undefined
+        const mountedCounter = requestCounter
+        const unlisten = signal.listen(() => {
+            if (consentStatus.lc > 0) void runFetch(false)
+        })
+        queueMicrotask(() => {
+            if (consentStatus.lc > 0 && requestCounter === mountedCounter) {
+                void runFetch(false)
+            }
+        })
+        return unlisten
+    })
 
     const settle = (pending: boolean) => {
         epoch.set(epoch.get() + 1)
@@ -280,9 +330,10 @@ function createConsentController<TDoc extends string>(
     }
 
     return {
-        consentStatus: consentStatus as unknown as ConsentStatusAtom<TDoc>,
-        bindAuth(next) {
+        consentStatus,
+        bindAuth(next, beforeRefetch) {
             getAuthStatus = next
+            syncBeforeRefetch = beforeRefetch
             if (getAuthStatus() === 'unauthenticated') settle(false)
         },
         refetch,
@@ -349,47 +400,113 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
             }
         },
         getActions(_$fetch, store) {
+            type SessionAtomState = AuthQueryState<{
+                user?: { id?: string | null } | null
+                session?: { id?: string | null } | null
+            }>
+
+            const authKeyOf = (state: SessionAtomState | undefined): string | null => {
+                const data = state?.data
+                if (!data?.user?.id) return null
+                const sessionId = data.session?.id
+                return `${data.user.id}\0${typeof sessionId === 'string' ? sessionId : ''}`
+            }
+
             const signal = store.atoms.$consentSignal as WritableAtom<boolean>
             const controller = (store.atoms.$consentController as WritableAtom<ConsentController<TDoc>>).get()
-            const session = store.atoms.session as WritableAtom<
-                AuthQueryState<{ user?: { id?: string } | null }> | undefined
-            >
+            const session = store.atoms.session as WritableAtom<SessionAtomState | undefined>
 
             let signalMounted = false
             let refreshingSession = false
-            let cachedUserId: string | null | undefined
+            let staleUnmountedSession = false
+            let cachedAuthKey: string | null | undefined
 
             const activeAuth = (): string | null | undefined => {
                 const state = session.value
-                if (state?.isPending || refreshingSession) return undefined
-                return state?.data?.user?.id || null
+                if (state?.isPending || refreshingSession || staleUnmountedSession) return undefined
+                return authKeyOf(state)
             }
 
             const authStatus = (): AuthStatus => {
-                const id = activeAuth()
-                return id === undefined ? 'pending' : id ? 'authenticated' : 'unauthenticated'
+                const key = activeAuth()
+                return key === undefined ? 'pending' : key ? 'authenticated' : 'unauthenticated'
             }
 
-            controller.bindAuth(authStatus)
+            const syncCachedAuth = (): void => {
+                const activeKey = activeAuth()
+                if (activeKey !== undefined && activeKey !== cachedAuthKey) {
+                    const switched = cachedAuthKey !== undefined
+                    cachedAuthKey = activeKey
+                    if (switched) {
+                        if (activeKey !== null) controller.reset()
+                        else controller.clear()
+                    }
+                }
+            }
+
+            const syncBeforeRefetch: SyncBeforeRefetch = () => {
+                if (!staleUnmountedSession) {
+                    syncCachedAuth()
+                    return undefined
+                }
+                return (async () => {
+                    try {
+                        await (session.value as SessionAtomState).refetch()
+                    } catch {
+                        // Fail closed if refreshing a stale unmounted session fails.
+                    }
+                    syncCachedAuth()
+                    return !staleUnmountedSession
+                })()
+            }
+
+            controller.bindAuth(authStatus, syncBeforeRefetch)
+
+            onSet(session, ({ newValue }) => {
+                if (isServer()) return
+                if (!newValue || newValue.isPending || newValue.isRefetching || newValue.error) return
+                staleUnmountedSession = false
+                if (signalMounted) return
+                const nextKey = authKeyOf(newValue)
+                if (nextKey === null) {
+                    if (cachedAuthKey !== null) {
+                        cachedAuthKey = null
+                        controller.clear()
+                    }
+                    return
+                }
+                if (cachedAuthKey !== undefined && nextKey !== cachedAuthKey) {
+                    cachedAuthKey = undefined
+                    controller.reset()
+                }
+            })
 
             onMount(signal, () => {
                 if (isServer()) return undefined
                 signalMounted = true
+                if (staleUnmountedSession) refreshingSession = true
                 const unsubscribe = session.subscribe((state) => {
-                    if (!state || state.isPending || (refreshingSession && state.isRefetching)) return
+                    if (
+                        !state ||
+                        state.isPending ||
+                        staleUnmountedSession ||
+                        (refreshingSession && state.isRefetching)
+                    ) {
+                        return
+                    }
                     const wasRefreshing = refreshingSession
                     refreshingSession = false
-                    const nextUserId = state.data?.user?.id ?? null
-                    if (nextUserId === null) {
-                        if (cachedUserId !== null || wasRefreshing) {
-                            cachedUserId = null
+                    const nextKey = authKeyOf(state)
+                    if (nextKey === null) {
+                        if (cachedAuthKey !== null || wasRefreshing) {
+                            cachedAuthKey = null
                             controller.clear()
                         }
                         return
                     }
-                    if (nextUserId !== cachedUserId || wasRefreshing) {
-                        const switched = cachedUserId !== undefined || wasRefreshing
-                        cachedUserId = nextUserId
+                    if (nextKey !== cachedAuthKey || wasRefreshing) {
+                        const switched = cachedAuthKey !== undefined || wasRefreshing
+                        cachedAuthKey = nextKey
                         if (switched) controller.reset()
                         store.notify('$consentSignal')
                     }
@@ -408,29 +525,18 @@ export function consentClient<A extends AuthConstraint = DefaultAuth>(
                     return
                 }
                 if (signalMounted) refreshingSession = true
-                cachedUserId = undefined
+                else staleUnmountedSession = true
+                cachedAuthKey = undefined
                 controller.reset()
             })
 
             return {
                 consent: {
-                    async refetch(queryParams?: ConsentRefetchParams) {
-                        if (isServer()) return
-                        const activeId = activeAuth()
-                        if (activeId !== undefined && activeId !== cachedUserId) {
-                            const switched = cachedUserId !== undefined
-                            cachedUserId = activeId
-                            if (switched) {
-                                if (activeId !== null) controller.reset()
-                                else controller.clear()
-                            }
-                        }
-                        await controller.refetch(queryParams)
-                    },
+                    refetch: controller.refetch,
                     isExemptPath(pathname: string, status?: ConsentStatus<TDoc> | null) {
-                        const activeId = activeAuth()
+                        const activeKey = activeAuth()
                         const fallback =
-                            !isServer() && typeof activeId === 'string' && activeId === cachedUserId
+                            !isServer() && typeof activeKey === 'string' && activeKey === cachedAuthKey
                                 ? controller.consentStatus.value.data
                                 : null
                         return isConsentExemptPath(pathname, status ?? fallback, options)
